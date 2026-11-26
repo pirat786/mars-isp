@@ -8,7 +8,10 @@ from pathlib import Path
 import sys
 import threading
 
-__all__ = ["available", "discover", "NativeBayerStream", "try_apply"]
+__all__ = [
+    "available", "discover", "NativeBayerStream", "try_apply",
+    "demosaic", "unpack_mono10", "preview_tables", "apply_preview",
+]
 
 
 @lru_cache(maxsize=1)
@@ -48,6 +51,108 @@ def _load_stream_isp():
 def available() -> bool:
     """Return whether the native RGB8 ISP can be loaded."""
     return _load_stream_isp() is not None
+
+
+@lru_cache(maxsize=2)
+def _load_bayer_function(symbol):
+    function = getattr(_load_native_mars_library(), symbol, None)
+    if function is not None:
+        size = ctypes.c_size_t
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, size, size, size]
+        if symbol == "mars_isp_demosaic_v1":
+            function.argtypes += [size]
+        function.restype = ctypes.c_int
+    return function
+
+
+_BAYER_PATTERNS = {"RGGB": 0, "BGGR": 1, "GRBG": 2, "GBRG": 3}
+
+
+def demosaic(raw, pattern: str, *, out=None):
+    """Convert 2D uint8 or uint16 Bayer to RGB with the same dtype, or return None if unavailable."""
+    import numpy as np
+
+    code = _BAYER_PATTERNS.get(pattern.upper())
+    if code is None or raw.ndim != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        raise ValueError("Expected a uint8 or uint16 Bayer plane and an RGGB/BGGR/GRBG/GBRG pattern")
+    shape = (*raw.shape, 3)
+    if out is not None and (
+        out.shape != shape or out.dtype != raw.dtype or not out.flags.c_contiguous
+        or not out.flags.aligned or not out.flags.writeable or np.shares_memory(raw, out)
+    ):
+        raise ValueError("Expected a separate, contiguous and writable RGB output buffer")
+    native = _load_bayer_function("mars_isp_demosaic_v1")
+    if native is None:
+        return None
+    if out is None:
+        out = np.empty(shape, dtype=raw.dtype)
+    if not raw.size:
+        return out
+    raw = np.require(raw, requirements=["C", "A"])
+    height, width = raw.shape
+    if native(raw.ctypes.data, out.ctypes.data, width, height, code, raw.itemsize) != 0:
+        raise ValueError("Invalid Bayer frame dimensions")
+    return out
+
+
+def unpack_mono10(data, width: int, height: int, padding: int = 0):
+    """Decode 4-pixel/5-byte Mars Bayer10 rows to uint16, or return None if unavailable."""
+    import numpy as np
+
+    if width <= 0 or width % 4 or height <= 0 or padding < 0:
+        raise ValueError("Expected positive image dimensions, width divisible by four, and nonnegative padding")
+    stride = width // 4 * 5 + padding
+    raw = np.frombuffer(data, dtype=np.uint8)
+    if raw.size < stride * height:
+        raise ValueError("Incomplete packed Bayer10 buffer")
+    native = _load_bayer_function("mars_isp_unpack_mono10_v1")
+    if native is None:
+        return None
+    out = np.empty((height, width), dtype=np.uint16)
+    if native(raw.ctypes.data, out.ctypes.data, width, height, stride) != 0:
+        raise ValueError("Invalid packed Bayer10 buffer")
+    return out
+
+
+@lru_cache(maxsize=32)
+def _srgb_curve(gamma: float):
+    import numpy as np
+
+    x = np.arange(256, dtype=np.float32) / 255.0
+    curve = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1.0 / 2.4) - 0.055)
+    if abs(gamma - 1.0) > 1e-4:
+        curve = np.power(np.clip(curve, 0.0, 1.0), gamma)
+    return np.clip(np.rint(curve * 255.0), 0, 255).astype(np.uint8)
+
+
+def preview_tables(gains, *, lift: float = 1.0, gamma: float = 1.0, curve=None):
+    """Build the RGB white-balance table and the uint8 tone table for a preview."""
+    import numpy as np
+
+    gains = np.asarray(gains, dtype=np.float32)
+    if gains.shape != (3,) or not np.all(np.isfinite(gains) & (gains >= 0)):
+        raise ValueError("Expected three finite nonnegative RGB gains")
+    if not np.isfinite(lift) or lift < 0 or not np.isfinite(gamma) or gamma <= 0:
+        raise ValueError("Expected finite nonnegative lift and positive gamma")
+    if curve is None:
+        curve = _srgb_curve(gamma)
+    elif curve.shape != (256,) or curve.dtype != np.uint8:
+        raise ValueError("Expected a 256-entry uint8 tone curve")
+    x = np.arange(256, dtype=np.float32)
+    wb = np.clip(np.rint(x[:, None] * gains), 0, 255).astype(np.uint8).reshape(256, 1, 3)
+    tone = curve[np.clip(np.rint(x * float(lift)), 0, 255).astype(np.uint8)]
+    return wb, tone
+
+
+def apply_preview(src, dst, matrix, gains, *, lift=1.0, gamma=1.0, curve=None, cv=None, log=None):
+    """Prepare the preview tables and apply the native RGB8 ISP.
+
+    When cv is supplied, apply only after verifying the matrix against OpenCV.
+    Without cv, use native Q10 matrix arithmetic. Return False if unavailable
+    or when the input is unsupported.
+    """
+    wb, tone = preview_tables(gains, lift=lift, gamma=gamma, curve=curve)
+    return try_apply(cv, src, dst, matrix, wb, tone, log=log)
 
 
 def discover() -> list[tuple[str, str, str]] | None:
@@ -244,17 +349,18 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None) -> bool:
 
     if not np.all(np.abs(matrix) < 16):
         return False
-    key = (cv, matrix.tobytes())
     coeff = np.ascontiguousarray(np.rint(matrix * 1024).astype(np.int16))
-    with _STREAM_ISP_LOCK:
-        if _stream_isp_key != key:
-            if not _stream_isp_checking:
-                _stream_isp_checking = True
-                threading.Thread(target=_check_stream_isp, name="mars-isp-check", daemon=True,
-                                 args=(cv, apply, key, matrix.copy(), coeff, log)).start()
-            return False
-        if not _stream_isp_valid:
-            return False
+    if cv is not None:
+        key = (cv, matrix.tobytes())
+        with _STREAM_ISP_LOCK:
+            if _stream_isp_key != key:
+                if not _stream_isp_checking:
+                    _stream_isp_checking = True
+                    threading.Thread(target=_check_stream_isp, name="mars-isp-check", daemon=True,
+                                     args=(cv, apply, key, matrix.copy(), coeff, log)).start()
+                return False
+            if not _stream_isp_valid:
+                return False
 
     tables = np.ascontiguousarray(wb.reshape(256, 3).T)
     if np.shares_memory(dst, tone):

@@ -26,6 +26,12 @@ print(mars_isp.discover())   # [(id, protocol, serial), ...] либо None
 
 `NativeBayerStream.open(stream, width, height)` принимает уже настроенный поток PyGObject Aravis с форматом Bayer8. Перед первым чтением сравните тот же буфер через `reader.verify(arv_buffer, reference, scratch)` и проверьте `reader.verified`. Затем вызывайте `reader.read_into(plane)` из потока захвата. При пересоздании потока понадобится новый reader. Управление камерой и JPEG остаются на стороне вызывающего проекта.
 
+### RAW and preview operations
+
+- `demosaic(raw, pattern, out=None)` converts 2D uint8 or uint16 Bayer into RGB using edge-aware interpolation. The four Bayer patterns are RGGB, BGGR, GRBG and GBRG. No OpenCV import is needed.
+- `unpack_mono10(data, width, height, padding=0)` returns a uint16 Bayer plane for the Mars packed format with four high bytes and one shared low-bit byte. Both Bayer operations return `None` if the corresponding native symbol is unavailable.
+- `apply_preview(src, dst, matrix, gains, *, lift=1.0, gamma=1.0, curve=None, cv=None)` builds the white-balance and tone tables and applies the native RGB8 ISP. Pass `cv=cv2` to preserve the OpenCV parity check. Omit it to use the library's Q10 matrix arithmetic without OpenCV. `preview_tables(...)` also makes the same tables available to callers that implement their own fallback.
+
 ## Сборка на Raspberry Pi (64-битный Linux)
 
 ```sh
