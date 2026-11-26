@@ -82,3 +82,31 @@ call_camera использует Rust для обнаружения и чтен�
 формате. Для сравнения с GI на Raspberry Pi задайте
 CALL_CAMERA_RUST_BAYER_STREAM=0. Управление камерой, уменьшенное превью,
 штатные снимки и сохранение файлов продолжают работать по прежнему пути.
+
+### Управление камерой без PyGObject
+
+На Linux `AravisBackend()` обнаруживает устройства, а `AravisCamera(device_id)` открывает выбранную камеру. Доступны чтение и запись GenICam-полей, размеры сенсора, ROI, binning, настройка программного триггера и создание очереди кадров в Rust. Вызовы к одной камере выполняйте последовательно.
+
+```python
+from mars_isp import AravisBackend
+
+backend = AravisBackend()
+with backend.Camera.new(backend.get_device_id(0)) as camera:
+    camera.set_string("PixelFormat", "BayerRG8")
+    camera.configure_software_trigger(False)
+    with camera.create_capture_stream(8) as stream:
+        camera.start_acquisition()
+        try:
+            frame = stream.timeout_pop_buffer(2_000_000)
+            if frame is not None:
+                with frame:
+                    raw = frame.get_data()
+        finally:
+            camera.stop_acquisition()
+```
+
+Для смены ROI остановите захват и закройте прежнюю очередь, задайте ROI и создайте новую очередь. Linux-тест со встроенной камерой Aravis запускается через `MARS_ISP_TEST_FAKE_ARAVIS=1 python -m unittest discover -s tests`. Укажите путь к собранной библиотеке через `MARS_ISP_LIBRARY`.
+
+### Кодирование JPEG
+
+На Linux `encode_jpeg(frame, quality=70, bgr=False, full_chroma=False)` использует системную `libturbojpeg.so.0`. Для превью предусмотрена субдискретизация 4:2:0, для снимка с `full_chroma=True` — 4:4:4. Функция принимает непрерывный RGB8/BGR8 массив и возвращает JPEG либо `None`, если кодировщик недоступен.

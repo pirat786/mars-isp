@@ -24,7 +24,11 @@ struct Library(NonNull<c_void>);
 
 impl Library {
     fn open() -> Option<Self> {
-        let handle = unsafe { dlopen(c"libaravis-0.8.so.0".as_ptr(), RTLD_NOW | RTLD_NODELETE) };
+        Self::open_named(c"libaravis-0.8.so.0", RTLD_NOW | RTLD_NODELETE)
+    }
+
+    fn open_named(name: &CStr, flags: c_int) -> Option<Self> {
+        let handle = unsafe { dlopen(name.as_ptr(), flags) };
         NonNull::new(handle).map(Self)
     }
 
@@ -184,3 +188,5 @@ pub unsafe extern "C" fn call_camera_aravis_capture_v1(
 }
 
 mod stream;
+mod session;
+mod jpeg;

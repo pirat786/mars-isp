@@ -11,6 +11,7 @@ import threading
 __all__ = [
     "available", "discover", "NativeBayerStream", "try_apply",
     "demosaic", "unpack_mono10", "preview_tables", "apply_preview",
+    "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
 ]
 
 
@@ -173,6 +174,359 @@ def discover() -> list[tuple[str, str, str]] | None:
     return devices if discover(receive, None) == 0 else None
 
 
+
+_JpegVisitor = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+
+
+@lru_cache(maxsize=1)
+def _load_jpeg_encoder():
+    encode = getattr(_load_native_mars_library(), "mars_isp_encode_jpeg_v1", None)
+    if encode is not None:
+        encode.argtypes = [ctypes.c_void_p, *([ctypes.c_int] * 5), _JpegVisitor, ctypes.c_void_p]
+        encode.restype = ctypes.c_int
+    return encode
+
+
+def encode_jpeg(frame, quality=70, *, bgr=False, full_chroma=False):
+    """Encode a contiguous RGB8/BGR8 frame via TurboJPEG, or return None if unavailable."""
+    encode = _load_jpeg_encoder()
+    if encode is None:
+        return None
+    if (frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype.name != "uint8"
+            or not frame.flags.c_contiguous or not 1 <= quality <= 100):
+        raise ValueError("Expected contiguous RGB8 or BGR8 and JPEG quality 1 to 100")
+    height, width = frame.shape[:2]
+    result = None
+
+    @_JpegVisitor
+    def receive(data, size, _context):
+        nonlocal result
+        result = ctypes.string_at(data, size)
+
+    status = encode(frame.ctypes.data, width, height, quality, bgr, full_chroma, receive, None)
+    return result if status == 0 else None
+
+
+class AravisError(RuntimeError):
+    """A native Aravis operation failed."""
+
+
+_C_PTR = ctypes.c_void_p
+_C_INT = ctypes.c_int
+_C_TEXT = ctypes.c_char_p
+_C_INT64 = ctypes.c_int64
+
+
+@lru_cache(maxsize=None)
+def _aravis_function(operation, types, result=_C_INT):
+    name = f"mars_aravis_{operation}_v1"
+    function = getattr(_load_native_mars_library(), name, None)
+    if function is None:
+        raise AravisError(f"Native Aravis operation unavailable: {operation}")
+    function.argtypes = types
+    function.restype = result
+    return function
+
+
+def _aravis_check(operation, status):
+    if status:
+        raise AravisError(f"Aravis {operation} failed ({status})")
+
+
+def _aravis_text(value):
+    if "\0" in value:
+        raise ValueError("Aravis names and feature values cannot contain NUL")
+    return value.encode("utf-8")
+
+
+class _FrameInfo(ctypes.Structure):
+    _fields_ = [
+        ("buffer", _C_PTR), ("data", _C_PTR), ("size", ctypes.c_size_t),
+        ("width", _C_INT), ("height", _C_INT), ("padding", _C_INT),
+        ("status", _C_INT), ("pixel_format", ctypes.c_uint),
+    ]
+
+
+class AravisFrame:
+    """A popped buffer. Copy data before returning it to the stream."""
+
+    def __init__(self, stream, info):
+        self._stream = stream
+        self._info = info
+        self._data = None
+        self._native_aravis_pointer = info.buffer
+
+    def get_status(self):
+        return self._info.status
+
+    def get_image_width(self):
+        return self._info.width
+
+    def get_image_height(self):
+        return self._info.height
+
+    def get_image_padding(self):
+        return self._info.padding
+
+    def get_data_size(self):
+        return self._info.size
+
+    @property
+    def pixel_format(self):
+        return self._info.pixel_format
+
+    def get_data(self):
+        if not self._native_aravis_pointer:
+            raise AravisError("Frame is already recycled")
+        if self._data is None:
+            self._data = ctypes.string_at(self._info.data, self._info.size) if self._info.data else b""
+        return self._data
+
+    def close(self):
+        pointer, self._native_aravis_pointer = self._native_aravis_pointer, None
+        if pointer is not None:
+            self._stream._requeue(pointer)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+class AravisStream:
+    """Rust-owned queue for one acquisition consumer."""
+
+    def __init__(self, camera, pointer):
+        self._camera = camera
+        self._native_aravis_pointer = pointer
+        self._pop = _aravis_function("pop", (_C_PTR, ctypes.c_uint64, _C_INT, ctypes.POINTER(_FrameInfo)))
+        self._push = _aravis_function("requeue", (_C_PTR, _C_PTR), None)
+        self._unref = _aravis_function("unref", (_C_PTR,), None)
+        self._outstanding = 0
+
+    def _pop_frame(self, timeout_us, latest):
+        if not 0 <= timeout_us <= 2**64 - 1:
+            raise ValueError("Invalid frame timeout")
+        if not self._native_aravis_pointer:
+            raise AravisError("Stream is closed")
+        info = _FrameInfo()
+        status = self._pop(self._native_aravis_pointer, timeout_us, latest, ctypes.byref(info))
+        if status == 1:
+            return None
+        _aravis_check("pop", status)
+        self._outstanding += 1
+        return AravisFrame(self, info)
+
+    def timeout_pop_buffer(self, timeout_us):
+        return self._pop_frame(timeout_us, False)
+
+    def pop_latest_buffer(self, timeout_us):
+        return self._pop_frame(timeout_us, True)
+
+    def try_pop_buffer(self):
+        return self.timeout_pop_buffer(0)
+
+    def _requeue(self, pointer):
+        self._push(self._native_aravis_pointer, pointer)
+        self._outstanding -= 1
+
+    def push_buffer(self, buffer):
+        if buffer._stream is not self:
+            raise ValueError("Cannot queue a frame on another stream")
+        buffer.close()
+
+    def close(self):
+        if self._outstanding:
+            raise AravisError("Recycle outstanding frames before closing the stream")
+        pointer, self._native_aravis_pointer = self._native_aravis_pointer, None
+        if pointer:
+            self._unref(pointer)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+class AravisCamera:
+    """An Aravis 0.8 camera session using Rust. Serialize calls to each camera."""
+
+    def __init__(self, device_id):
+        self._pointer = None
+        self._mars_acq = False
+        self._unref = _aravis_function("unref", (_C_PTR,), None)
+        open_camera = _aravis_function("open", (_C_TEXT, ctypes.POINTER(_C_PTR)))
+        pointer = _C_PTR()
+        _aravis_check("open", open_camera(_aravis_text(device_id), ctypes.byref(pointer)))
+        self._pointer = pointer
+
+    @classmethod
+    def new(cls, device_id):
+        return cls(device_id)
+
+    def _call(self, operation, types, *values):
+        if not self._pointer:
+            raise AravisError("Camera is closed")
+        function = _aravis_function(operation, (_C_PTR, *types))
+        _aravis_check(operation, function(self._pointer, *values))
+
+    def _get(self, feature_type, c_type, feature):
+        value = c_type()
+        operation = f"get_{feature_type}" if feature_type != "integer_increment" else feature_type
+        self._call(operation, (_C_TEXT, ctypes.POINTER(c_type)), _aravis_text(feature), ctypes.byref(value))
+        return value.value
+
+    def _set(self, feature_type, c_type, feature, value):
+        self._call(f"set_{feature_type}", (_C_TEXT, c_type), _aravis_text(feature), value)
+
+    def get_string(self, feature):
+        return (self._get("string", _C_TEXT, feature) or b"").decode("utf-8", errors="replace")
+
+    def set_string(self, feature, value):
+        self._set("string", _C_TEXT, feature, _aravis_text(value))
+
+    def get_boolean(self, feature):
+        return bool(self._get("boolean", _C_INT, feature))
+
+    def set_boolean(self, feature, value):
+        self._set("boolean", _C_INT, feature, bool(value))
+
+    def get_integer(self, feature):
+        return self._get("integer", _C_INT64, feature)
+
+    def set_integer(self, feature, value):
+        self._set("integer", _C_INT64, feature, value)
+
+    def get_integer_increment(self, feature):
+        return self._get("integer_increment", _C_INT64, feature)
+
+    def get_float(self, feature):
+        return self._get("float", ctypes.c_double, feature)
+
+    def set_float(self, feature, value):
+        self._set("float", ctypes.c_double, feature, value)
+
+    def execute_command(self, feature):
+        self._call("execute", (_C_TEXT,), _aravis_text(feature))
+
+    def get_device(self):
+        return self
+
+    def get_width(self):
+        return self.get_integer("Width")
+
+    def get_height(self):
+        return self.get_integer("Height")
+
+    def _dimensions(self, operation, size=2):
+        values = (_C_INT * size)()
+        self._call(operation, (ctypes.POINTER(_C_INT),), values)
+        return tuple(values)
+
+    def get_sensor_size(self):
+        return self._dimensions("sensor_size")
+
+    def get_width_bounds(self):
+        return self._dimensions("width_bounds")
+
+    def get_height_bounds(self):
+        return self._dimensions("height_bounds")
+
+    def get_region(self):
+        return self._dimensions("region", 4)
+
+    def set_region(self, x, y, width, height):
+        self._call("set_region", (_C_INT,) * 4, x, y, width, height)
+
+    def set_binning(self, x, y):
+        self._call("set_binning", (_C_INT, _C_INT), x, y)
+
+    def configure_software_trigger(self, enabled):
+        if not self._pointer:
+            raise AravisError("Camera is closed")
+        configure = _aravis_function("configure_trigger", (_C_PTR, _C_INT))
+        result = configure(self._pointer, bool(enabled))
+        if result < 0:
+            _aravis_check("configure_trigger", result)
+        return bool(result)
+
+    def software_trigger(self):
+        self._call("software_trigger", ())
+
+    def start_acquisition(self):
+        if not self._mars_acq:
+            self._call("start", ())
+            self._mars_acq = True
+
+    def stop_acquisition(self):
+        if self._mars_acq:
+            self._call("stop", ())
+            self._mars_acq = False
+
+    def create_capture_stream(self, buffers=8):
+        if not 1 <= buffers <= 64:
+            raise ValueError("Expected 1 to 64 capture buffers")
+        # Validate the release and read API before the native side allocates a queue.
+        _aravis_function("pop", (_C_PTR, ctypes.c_uint64, _C_INT, ctypes.POINTER(_FrameInfo)))
+        _aravis_function("requeue", (_C_PTR, _C_PTR), None)
+        stream = _C_PTR()
+        self._call("stream", (ctypes.c_uint, ctypes.POINTER(_C_PTR)), buffers, ctypes.byref(stream))
+        return AravisStream(self, stream)
+
+    def close(self):
+        if self._pointer:
+            try:
+                self.stop_acquisition()
+            finally:
+                pointer, self._pointer = self._pointer, None
+                self._unref(pointer)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except AravisError:
+            pass
+
+
+class AravisBackend:
+    """Discovery plus camera factory for clients migrating from PyGObject."""
+
+    Camera = AravisCamera
+
+    class BufferStatus:
+        SUCCESS = 0
+
+    def __init__(self):
+        _aravis_function("open", (_C_TEXT, ctypes.POINTER(_C_PTR)))
+        self.update_device_list()
+
+    def update_device_list(self, *, force=False):
+        devices = discover()
+        if devices is None:
+            raise AravisError("Native Aravis discovery unavailable")
+        self._devices = devices
+
+    def get_n_devices(self):
+        return len(self._devices)
+
+    def get_device_id(self, index):
+        return self._devices[index][0]
+
+
 @lru_cache(maxsize=1)
 def _load_bayer_stream_abi():
     setting = os.environ.get("MARS_ISP_BAYER_STREAM", os.environ.get("CALL_CAMERA_RUST_BAYER_STREAM"))
@@ -191,6 +545,8 @@ def _load_bayer_stream_abi():
 
 
 def _aravis_pointer(obj):
+    if isinstance(obj, (AravisStream, AravisFrame)):
+        return obj._native_aravis_pointer
     get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
     get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
     get_pointer.restype = ctypes.c_void_p
@@ -218,10 +574,11 @@ class NativeBayerStream:
         if abi is None or not 0 < min(width, height) <= max(width, height) <= 2**31 - 1:
             return None
         try:
-            from gi.repository import Aravis
+            if not isinstance(stream, AravisStream):
+                from gi.repository import Aravis
 
-            if not isinstance(stream, Aravis.Stream):
-                return None
+                if not isinstance(stream, Aravis.Stream):
+                    return None
             pointer = _aravis_pointer(stream)
         except Exception as exc:
             if log is not None:
