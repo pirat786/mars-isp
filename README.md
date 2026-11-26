@@ -24,7 +24,7 @@ print(mars_isp.discover())   # [(id, protocol, serial), ...] либо None
 
 `mars_isp.try_apply(cv2, src, dst, matrix, wb, tone)` пишет в переданный буфер RGB8. Перед первым применением пакет проверяет цветовую матрицу на всех 16 777 216 входных RGB8 цветах относительно OpenCV. Пока проверка выполняется, при несовпадении или отсутствии нативного модуля метод возвращает `False` и вызывающий может применить свои операции OpenCV. Форматы аргументов описаны в docstring. Можно передать `log=print` для диагностики.
 
-`NativeBayerStream.open(stream, width, height)` принимает уже настроенный поток PyGObject Aravis с форматом Bayer8. Перед первым чтением сравните тот же буфер через `reader.verify(arv_buffer, reference, scratch)` и проверьте `reader.verified`. Затем вызывайте `reader.read_into(plane)` из потока захвата. При пересоздании потока понадобится новый reader. Управление камерой и JPEG остаются на стороне вызывающего проекта.
+`NativeBayerStream.open(stream, width, height)` принимает поток из `AravisCamera.create_capture_stream()` с форматом Bayer8. Перед первым чтением сравните тот же буфер через `reader.verify(arv_buffer, reference, scratch)` и проверьте `reader.verified`. Затем вызывайте `reader.read_into(plane)` из потока захвата. При пересоздании потока понадобится новый reader. Управление камерой и JPEG остаются на стороне вызывающего проекта.
 
 ### RAW and preview operations
 

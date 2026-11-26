@@ -599,17 +599,8 @@ def _load_bayer_stream_abi():
     return read, copy
 
 
-def _aravis_pointer(obj):
-    if isinstance(obj, (AravisStream, AravisFrame)):
-        return obj._native_aravis_pointer
-    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
-    get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-    get_pointer.restype = ctypes.c_void_p
-    return get_pointer(obj.__gpointer__, None)
-
-
 class NativeBayerStream:
-    """Read Bayer8 from an existing PyGObject Aravis stream."""
+    """Read Bayer8 from an existing native AravisStream."""
 
     def __init__(self, pointer, shape, read, copy, *, stream=None, log=None):
         self.pointer = pointer
@@ -625,20 +616,12 @@ class NativeBayerStream:
     @classmethod
     def open(cls, stream, width, height, *, log=None):
         """Use the full dimensions of the configured Bayer8 capture region."""
+        if not isinstance(stream, AravisStream) or not 0 < min(width, height) <= max(width, height) <= 2**31 - 1:
+            return None
         abi = _load_bayer_stream_abi()
-        if abi is None or not 0 < min(width, height) <= max(width, height) <= 2**31 - 1:
+        if abi is None:
             return None
-        try:
-            if not isinstance(stream, AravisStream):
-                from gi.repository import Aravis
-
-                if not isinstance(stream, Aravis.Stream):
-                    return None
-            pointer = _aravis_pointer(stream)
-        except Exception as exc:
-            if log is not None:
-                log(f"stream: native Bayer setup unavailable ({type(exc).__name__})")
-            return None
+        pointer = stream._native_aravis_pointer
         return cls(pointer, (height, width), *abi, stream=stream, log=log) if pointer else None
 
     def _writable_plane(self, plane):
@@ -648,16 +631,19 @@ class NativeBayerStream:
         )
 
     def verify(self, buffer, reference, scratch):
-        """Compare one native read with a trusted copy of the same GI buffer."""
+        """Compare a native read with the copy from the same AravisFrame."""
         import numpy as np
 
         try:
             height, width = self.shape
             self.verified = (
-                reference.shape == self.shape
+                isinstance(buffer, AravisFrame)
+                and buffer._stream is self._stream
+                and bool(buffer._native_aravis_pointer)
+                and reference.shape == self.shape
                 and self._writable_plane(scratch)
                 and not np.shares_memory(reference, scratch)
-                and self._copy(_aravis_pointer(buffer), scratch.ctypes.data, width, height) == 0
+                and self._copy(buffer._native_aravis_pointer, scratch.ctypes.data, width, height) == 0
                 and np.array_equal(reference, scratch)
             )
         except (AttributeError, TypeError, ValueError):
@@ -669,6 +655,8 @@ class NativeBayerStream:
     def read_into(self, plane):
         """Return a frame status and time spent waiting in milliseconds."""
         if self.disabled or not self.verified or not self._writable_plane(plane):
+            return -1, 0.0
+        if self._stream is not None and not self._stream._native_aravis_pointer:
             return -1, 0.0
         height, width = self.shape
         result = self._read(self.pointer, 2_000_000, plane.ctypes.data, width, height, ctypes.byref(self._wait))
