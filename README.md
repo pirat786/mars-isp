@@ -1,8 +1,30 @@
 # Mars Stream ISP
 
-Библиотека объединяет баланс белого, цветовую матрицу и тоновую LUT в один проход по RGB8. На ARM64 используется NEON. Захват кадров, настройки камеры и JPEG выполняет приложение.
+Библиотека объединяет баланс белого, цветовую матрицу и тоновую LUT в один проход по RGB8. На ARM64 используется NEON. Python-пакет также даёт доступ к обнаружению камер Aravis и чтению Bayer8 из открытого потока.
 
-Перед включением расширения приложение сверяет цветовую матрицу с OpenCV на всех 16 777 216 входных RGB8 цветах. Пока проверка идёт, при несовпадении или отсутствии библиотеки работает OpenCV.
+## Подключение из Python
+
+В окружении проекта установите пакет из этого репозитория.
+
+```sh
+python -m pip install .
+cargo build --locked --release
+```
+
+Укажите абсолютный путь к собранной библиотеке через `MARS_ISP_LIBRARY` или установите её в `~/.local/lib` на Linux, как описано ниже. Пакет Python и нативная сборка устанавливаются отдельно.
+
+```python
+import mars_isp
+
+print(mars_isp.available())  # доступен ли нативный RGB8 ISP
+print(mars_isp.discover())   # [(id, protocol, serial), ...] либо None
+```
+
+`discover()` возвращает пустой список, если камер нет, и `None`, если нативное обнаружение недоступно. На Linux для обнаружения нужен системный Aravis 0.8.
+
+`mars_isp.try_apply(cv2, src, dst, matrix, wb, tone)` пишет в переданный буфер RGB8. Перед первым применением пакет проверяет цветовую матрицу на всех 16 777 216 входных RGB8 цветах относительно OpenCV. Пока проверка выполняется, при несовпадении или отсутствии нативного модуля метод возвращает `False` и вызывающий может применить свои операции OpenCV. Форматы аргументов описаны в docstring. Можно передать `log=print` для диагностики.
+
+`NativeBayerStream.open(stream, width, height)` принимает уже настроенный поток PyGObject Aravis с форматом Bayer8. Перед первым чтением сравните тот же буфер через `reader.verify(arv_buffer, reference, scratch)` и проверьте `reader.verified`. Затем вызывайте `reader.read_into(plane)` из потока захвата. При пересоздании потока понадобится новый reader. Управление камерой и JPEG остаются на стороне вызывающего проекта.
 
 ## Сборка на Raspberry Pi (64-битный Linux)
 
@@ -11,13 +33,14 @@ cargo build --locked --release
 install -Dm755 target/release/libcall_camera_isp.so "$HOME/.local/lib/libcall_camera_isp.so"
 ```
 
-Собирать можно на отдельном ARM64 Linux. Файл `libcall_camera_isp.so` должен находиться в `~/.local/lib` пользователя, под которым приложение подключается к Raspberry Pi. Библиотека загружается при следующем запуске стрима. Для отдельного тестового процесса можно задать абсолютный путь через `CALL_CAMERA_ISP_LIBRARY`.
+Собирать можно на отдельном ARM64 Linux. Файл `libcall_camera_isp.so` должен находиться в `~/.local/lib` пользователя, под которым приложение подключается к Raspberry Pi. Библиотека загружается при следующем запуске стрима. Для отдельного процесса можно задать абсолютный путь через `MARS_ISP_LIBRARY`. Прежняя переменная `CALL_CAMERA_ISP_LIBRARY` также поддерживается.
 
 ## Проверка на Windows
 
 ```powershell
+python -m pip install .
 cargo build --locked --release
-$env:CALL_CAMERA_ISP_LIBRARY = (Resolve-Path target/release/call_camera_isp.dll).Path
+$env:MARS_ISP_LIBRARY = (Resolve-Path target/release/call_camera_isp.dll).Path
 ```
 
 В том же PowerShell из корня `call_camera`:
