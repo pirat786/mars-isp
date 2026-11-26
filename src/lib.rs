@@ -8,6 +8,9 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod aravis;
+
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
