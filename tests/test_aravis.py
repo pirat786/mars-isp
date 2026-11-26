@@ -19,10 +19,11 @@ class FakeAravisSessionTest(unittest.TestCase):
         )
 
         with backend.Camera.new(device_id) as camera:
-            camera.set_string("PixelFormat", "BayerRG8")
+            self.assertTrue(camera.supports_native_policy)
+            self.assertEqual(camera.pick_capture_format(False), ("rggb", 8, "8", "BayerRG8"))
             self.assertEqual(camera.get_string("PixelFormat"), "BayerRG8")
             camera.set_region(0, 0, 320, 240)
-            camera.set_float("ExposureTimeAbs", 3000)
+            camera.apply_capture_controls(shutter=3000)
             self.assertAlmostEqual(camera.get_float("ExposureTimeAbs"), 3000.0)
             self.assertEqual(camera.get_region(), (0, 0, 320, 240))
             self.assertFalse(camera.configure_software_trigger(False))
@@ -40,8 +41,13 @@ class FakeAravisSessionTest(unittest.TestCase):
                     frame.get_data()
                 camera.stop_acquisition()
 
-            camera.set_region(8, 4, 160, 120)
-            self.assertEqual(camera.get_region(), (8, 4, 160, 120))
+            self.assertIsNone(camera.apply_normalized_roi((0.0, 0.0, 1.0, 1.0)))
+            roi = camera.apply_normalized_roi((0.025, 0.02, 0.525, 0.52))
+            self.assertIsNotNone(roi)
+            self.assertEqual(roi[:2], (8, 4))
+            self.assertLess(roi[2], 320)
+            self.assertLess(roi[3], 240)
+            self.assertEqual(camera.get_region(), roi)
             self.assertTrue(camera.configure_software_trigger(True))
             with camera.create_capture_stream(4) as stream:
                 camera.start_acquisition()
@@ -53,6 +59,6 @@ class FakeAravisSessionTest(unittest.TestCase):
                 self.assertIsNotNone(frame)
                 with frame:
                     self.assertEqual(frame.get_status(), backend.BufferStatus.SUCCESS)
-                    self.assertEqual((frame.get_image_width(), frame.get_image_height()), (160, 120))
-                    self.assertEqual(len(frame.get_data()), 160 * 120)
+                    self.assertEqual((frame.get_image_width(), frame.get_image_height()), roi[2:])
+                    self.assertEqual(len(frame.get_data()), roi[2] * roi[3])
                 camera.stop_acquisition()

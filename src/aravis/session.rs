@@ -240,3 +240,4 @@ pub unsafe extern "C" fn mars_aravis_configure_trigger_v1(camera: Object, enable
 }
 
 mod frames;
+mod policy;

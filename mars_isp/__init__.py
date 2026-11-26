@@ -239,6 +239,15 @@ def _aravis_text(value):
     return value.encode("utf-8")
 
 
+class _AravisControls(ctypes.Structure):
+    _fields_ = [("exposure_mode", _C_TEXT), ("test_image", _C_TEXT), ("values", ctypes.c_double * 7)]
+
+
+class _AravisFrameFormat(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char * 64), ("kind", ctypes.c_uint8),
+                ("bits", ctypes.c_uint8), ("packing", ctypes.c_uint8)]
+
+
 class _FrameInfo(ctypes.Structure):
     _fields_ = [
         ("buffer", _C_PTR), ("data", _C_PTR), ("size", ctypes.c_size_t),
@@ -448,6 +457,52 @@ class AravisCamera:
 
     def set_binning(self, x, y):
         self._call("set_binning", (_C_INT, _C_INT), x, y)
+
+    @property
+    def supports_native_policy(self):
+        library = _load_native_mars_library()
+        return all(hasattr(library, f"mars_aravis_{name}_v1") for name in
+                   ("apply_controls", "pick_format", "apply_roi"))
+
+    def apply_capture_controls(self, *, exposure_auto=None, shutter=None, gain=None,
+                               test_image="off", brightness=None, contrast=None,
+                               saturation=None, sharpness=None, ev=None):
+        """Apply the Mars exposure, gain and raw-capture controls."""
+        mode = _aravis_text(exposure_auto.capitalize()) if exposure_auto is not None else None
+        test_image = test_image or "off"
+        pattern = "Off" if test_image == "off" else f"TestImage{test_image}"
+        values = (shutter, gain, brightness, contrast, saturation, sharpness, ev)
+        controls = _AravisControls(mode, _aravis_text(pattern), (ctypes.c_double * 7)(
+            *(float(value) if value is not None else float("nan") for value in values)
+        ))
+        self._call("apply_controls", (ctypes.POINTER(_AravisControls),), ctypes.byref(controls))
+
+    def pick_capture_format(self, prefer_10bit=True):
+        """Return (kind, bits, packing, name), or None if no candidate is accepted."""
+        if not self._pointer:
+            raise AravisError("Camera is closed")
+        select = _aravis_function("pick_format", (_C_PTR, _C_INT, ctypes.POINTER(_AravisFrameFormat)))
+        selected = _AravisFrameFormat()
+        status = select(self._pointer, bool(prefer_10bit), ctypes.byref(selected))
+        if status == 1:
+            return None
+        _aravis_check("pick_format", status)
+        return (("rggb", "bggr", "grbg", "gbrg", "rgb8", "bgr8")[selected.kind],
+                selected.bits, ("8", "16", "packed10")[selected.packing],
+                selected.name.decode("utf-8", errors="replace"))
+
+    def apply_normalized_roi(self, roi):
+        """Apply (x0, y0, x1, y1) and return its actual pixel region, or None."""
+        if not self._pointer:
+            raise AravisError("Camera is closed")
+        coords = (ctypes.c_double * 4)(*roi)
+        result = (_C_INT * 4)()
+        apply = _aravis_function("apply_roi", (_C_PTR, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(_C_INT)))
+        status = apply(self._pointer, coords, result)
+        if status == 1:
+            return None
+        _aravis_check("apply_roi", status)
+        return tuple(result)
 
     def configure_software_trigger(self, enabled):
         if not self._pointer:

@@ -105,6 +105,8 @@ with backend.Camera.new(backend.get_device_id(0)) as camera:
             camera.stop_acquisition()
 ```
 
+Для настройки Mars вызовите `camera.pick_capture_format(prefer_10bit=True)` для снимка или с `False` для превью. `camera.apply_capture_controls(shutter=10000, gain=1.0)` применяет параметры. `camera.apply_normalized_roi((x0, y0, x1, y1))` выравнивает область по инкрементам сенсора, сохраняет фазу Bayer и возвращает фактический ROI в пикселях. При неподдерживаемом ROI возвращается `None`.
+
 Для смены ROI остановите захват и закройте прежнюю очередь, задайте ROI и создайте новую очередь. Linux-тест со встроенной камерой Aravis запускается через `MARS_ISP_TEST_FAKE_ARAVIS=1 python -m unittest discover -s tests`. Укажите путь к собранной библиотеке через `MARS_ISP_LIBRARY`.
 
 ### Кодирование JPEG
