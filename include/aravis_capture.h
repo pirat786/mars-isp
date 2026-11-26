@@ -10,12 +10,14 @@ extern "C" {
 
 enum CallCameraAravisStatus {
     CALL_CAMERA_ARAVIS_OK = 0,
+    CALL_CAMERA_ARAVIS_NO_FRAME = 1,
     CALL_CAMERA_ARAVIS_UNAVAILABLE = -1,
     CALL_CAMERA_ARAVIS_BUSY = -2,
     CALL_CAMERA_ARAVIS_INVALID_ARGUMENT = -3,
     CALL_CAMERA_ARAVIS_OPEN_FAILED = -4,
     CALL_CAMERA_ARAVIS_ACQUISITION_FAILED = -5,
-    CALL_CAMERA_ARAVIS_RESTORE_FAILED = -6
+    CALL_CAMERA_ARAVIS_RESTORE_FAILED = -6,
+    CALL_CAMERA_ARAVIS_UNSUPPORTED_FRAME = -7
 };
 
 /* Copy the nullable strings before returning from the visitor. */
@@ -30,6 +32,14 @@ typedef void (*CallCameraFrameVisitor)(
 int call_camera_aravis_capture_v1(
     const char *id, uint64_t timeout_us, CallCameraFrameVisitor visitor, void *context);
 
+/* The destination must have room for width * height bytes.
+ * The Aravis objects are borrowed for the duration of the call.
+ * read_bayer8 returns the newest available frame and requeues
+ * every ArvBuffer it pops. On success, wait_ns measures waiting
+ * and draining the ArvStream, before copying the Bayer pixels. */
+int call_camera_aravis_copy_bayer8_v1(void *arv_buffer, uint8_t *dst, int width, int height);
+int call_camera_aravis_read_bayer8_v1(
+    void *arv_stream, uint64_t timeout_us, uint8_t *dst, int width, int height, uint64_t *wait_ns);
 #ifdef __cplusplus
 }
 #endif

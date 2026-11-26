@@ -182,3 +182,5 @@ pub unsafe extern "C" fn call_camera_aravis_capture_v1(
         }
     })
 }
+
+mod stream;
