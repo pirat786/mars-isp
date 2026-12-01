@@ -61,16 +61,42 @@ fn process_defringe_band(
         let rm = &lum[y * bw..(y + 1) * bw];
         let rb = &lum[yp * bw..(yp + 1) * bw];
         let e_row = &mut edge[y * bw..(y + 1) * bw];
-        for x in 0..bw {
-            let xm = clamp_idx(x as isize - 1, bw);
-            let xp = clamp_idx(x as isize + 1, bw);
-            let gx = (rt[xp] + 2.0 * rm[xp] + rb[xp]) - (rt[xm] + 2.0 * rm[xm] + rb[xm]);
-            let gy = (rb[xm] + 2.0 * rb[x] + rb[xp]) - (rt[xm] + 2.0 * rt[x] + rt[xp]);
-            let contrast = (gx * gx + gy * gy).sqrt() * inv_gain;
-            let e = ((contrast - DEFRINGE_CONTRAST_LO) * inv_span).clamp(0.0, 1.0);
-            if e > 0.0 {
+        if bw > 2 {
+            let mut gx = (rt[1] + 2.0 * rm[1] + rb[1]) - (rt[0] + 2.0 * rm[0] + rb[0]);
+            let mut gy = (rb[0] + 2.0 * rb[0] + rb[1]) - (rt[0] + 2.0 * rt[0] + rt[1]);
+            let e0 = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+            if e0 > 0.0 {
                 any_edge = true;
-                e_row[x] = e;
+                e_row[0] = e0.min(1.0);
+            }
+            for x in 1..bw - 1 {
+                let gxx = (rt[x + 1] + 2.0 * rm[x + 1] + rb[x + 1]) - (rt[x - 1] + 2.0 * rm[x - 1] + rb[x - 1]);
+                let gyy = (rb[x - 1] + 2.0 * rb[x] + rb[x + 1]) - (rt[x - 1] + 2.0 * rt[x] + rt[x + 1]);
+                let e = ((gxx * gxx + gyy * gyy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+                if e > 0.0 {
+                    any_edge = true;
+                    e_row[x] = e.min(1.0);
+                }
+            }
+            let lx = bw - 1;
+            gx = (rt[lx] + 2.0 * rm[lx] + rb[lx]) - (rt[lx - 1] + 2.0 * rm[lx - 1] + rb[lx - 1]);
+            gy = (rb[lx - 1] + 2.0 * rb[lx] + rb[lx]) - (rt[lx - 1] + 2.0 * rt[lx] + rt[lx]);
+            let el = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+            if el > 0.0 {
+                any_edge = true;
+                e_row[lx] = el.min(1.0);
+            }
+        } else {
+            for x in 0..bw {
+                let xm = clamp_idx(x as isize - 1, bw);
+                let xp = clamp_idx(x as isize + 1, bw);
+                let gx = (rt[xp] + 2.0 * rm[xp] + rb[xp]) - (rt[xm] + 2.0 * rm[xm] + rb[xm]);
+                let gy = (rb[xm] + 2.0 * rb[x] + rb[xp]) - (rt[xm] + 2.0 * rt[x] + rt[xp]);
+                let e = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+                if e > 0.0 {
+                    any_edge = true;
+                    e_row[x] = e.min(1.0);
+                }
             }
         }
     }
@@ -78,25 +104,63 @@ fn process_defringe_band(
         return false;
     }
 
-    // 5x5 ellipse dilation (all offsets with |dx| + |dy| <= 3, matching MORPH_ELLIPSE(5,5))
-    let mut dil = vec![0.0f32; n];
+    // Separable 5x5 ellipse dilation (|dx| + |dy| <= 3)
+    let mut hmax3 = vec![0.0f32; n];
+    let mut hmax5 = vec![0.0f32; n];
     for y in 0..bh {
+        let er = &edge[y * bw..(y + 1) * bw];
+        let h3 = &mut hmax3[y * bw..(y + 1) * bw];
+        let h5 = &mut hmax5[y * bw..(y + 1) * bw];
+        if bw > 4 {
+            for x in 0..2 {
+                let xm2 = clamp_idx(x as isize - 2, bw);
+                let xm1 = clamp_idx(x as isize - 1, bw);
+                let xp1 = clamp_idx(x as isize + 1, bw);
+                let xp2 = clamp_idx(x as isize + 2, bw);
+                let m3 = er[xm1].max(er[x]).max(er[xp1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[xm2]).max(er[xp2]);
+            }
+            for x in 2..bw - 2 {
+                let m3 = er[x - 1].max(er[x]).max(er[x + 1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[x - 2]).max(er[x + 2]);
+            }
+            for x in bw - 2..bw {
+                let xm2 = clamp_idx(x as isize - 2, bw);
+                let xm1 = clamp_idx(x as isize - 1, bw);
+                let xp1 = clamp_idx(x as isize + 1, bw);
+                let xp2 = clamp_idx(x as isize + 2, bw);
+                let m3 = er[xm1].max(er[x]).max(er[xp1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[xm2]).max(er[xp2]);
+            }
+        } else {
+            for x in 0..bw {
+                let xm2 = clamp_idx(x as isize - 2, bw);
+                let xm1 = clamp_idx(x as isize - 1, bw);
+                let xp1 = clamp_idx(x as isize + 1, bw);
+                let xp2 = clamp_idx(x as isize + 2, bw);
+                let m3 = er[xm1].max(er[x]).max(er[xp1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[xm2]).max(er[xp2]);
+            }
+        }
+    }
+    let mut dil = edge;
+    for y in 0..bh {
+        let ym2 = clamp_idx(y as isize - 2, bh);
+        let ym1 = clamp_idx(y as isize - 1, bh);
+        let yp1 = clamp_idx(y as isize + 1, bh);
+        let yp2 = clamp_idx(y as isize + 2, bh);
+        let r_m2 = &hmax3[ym2 * bw..(ym2 + 1) * bw];
+        let r_m1 = &hmax5[ym1 * bw..(ym1 + 1) * bw];
+        let r_0 = &hmax5[y * bw..(y + 1) * bw];
+        let r_p1 = &hmax5[yp1 * bw..(yp1 + 1) * bw];
+        let r_p2 = &hmax3[yp2 * bw..(yp2 + 1) * bw];
         let d_row = &mut dil[y * bw..(y + 1) * bw];
         for x in 0..bw {
-            let mut mx = 0.0f32;
-            for dy in -2..=2isize {
-                let yy = clamp_idx(y as isize + dy, bh);
-                let row = &edge[yy * bw..(yy + 1) * bw];
-                let x_lim = if dy.abs() == 2 { 1 } else { 2 };
-                for dx in -x_lim..=x_lim {
-                    let xx = clamp_idx(x as isize + dx, bw);
-                    let v = row[xx];
-                    if v > mx {
-                        mx = v;
-                    }
-                }
-            }
-            d_row[x] = mx;
+            d_row[x] = r_m2[x].max(r_m1[x]).max(r_0[x]).max(r_p1[x]).max(r_p2[x]);
         }
     }
 
@@ -104,34 +168,86 @@ fn process_defringe_band(
     const KERNEL: [f32; 9] = [
         0.007614, 0.036075, 0.109586, 0.213445, 0.266560, 0.213445, 0.109586, 0.036075, 0.007614,
     ];
-    let mut tmp = vec![0.0f32; n];
+    let mut tmp = hmax3;
     for y in 0..bh {
         let s_row = &dil[y * bw..(y + 1) * bw];
         let t_row = &mut tmp[y * bw..(y + 1) * bw];
-        for x in 0..bw {
-            let mut acc = 0.0f32;
-            for (k_i, &kw) in KERNEL.iter().enumerate() {
-                let xx = clamp_idx(x as isize + k_i as isize - 4, bw);
-                acc += s_row[xx] * kw;
+        if bw > 8 {
+            for x in 0..4 {
+                let mut acc = 0.0f32;
+                for (k_i, &kw) in KERNEL.iter().enumerate() {
+                    acc += s_row[clamp_idx(x as isize + k_i as isize - 4, bw)] * kw;
+                }
+                t_row[x] = acc;
             }
-            t_row[x] = acc;
+            for x in 4..bw - 4 {
+                t_row[x] = s_row[x - 4] * KERNEL[0]
+                    + s_row[x - 3] * KERNEL[1]
+                    + s_row[x - 2] * KERNEL[2]
+                    + s_row[x - 1] * KERNEL[3]
+                    + s_row[x] * KERNEL[4]
+                    + s_row[x + 1] * KERNEL[5]
+                    + s_row[x + 2] * KERNEL[6]
+                    + s_row[x + 3] * KERNEL[7]
+                    + s_row[x + 4] * KERNEL[8];
+            }
+            for x in bw - 4..bw {
+                let mut acc = 0.0f32;
+                for (k_i, &kw) in KERNEL.iter().enumerate() {
+                    acc += s_row[clamp_idx(x as isize + k_i as isize - 4, bw)] * kw;
+                }
+                t_row[x] = acc;
+            }
+        } else {
+            for x in 0..bw {
+                let mut acc = 0.0f32;
+                for (k_i, &kw) in KERNEL.iter().enumerate() {
+                    acc += s_row[clamp_idx(x as isize + k_i as isize - 4, bw)] * kw;
+                }
+                t_row[x] = acc;
+            }
         }
     }
 
     // Separable 9x9 max for near_bright
-    let mut lum_hmax = vec![0.0f32; n];
+    let mut lum_hmax = hmax5;
     for y in 0..bh {
         let l_row = &lum[y * bw..(y + 1) * bw];
         let h_row = &mut lum_hmax[y * bw..(y + 1) * bw];
-        for x in 0..bw {
-            let mut mx = 0.0f32;
-            for dx in -4..=4isize {
-                let v = l_row[clamp_idx(x as isize + dx, bw)];
-                if v > mx {
-                    mx = v;
+        if bw > 8 {
+            for x in 0..4 {
+                let mut mx = 0.0f32;
+                for dx in -4..=4isize {
+                    mx = mx.max(l_row[clamp_idx(x as isize + dx, bw)]);
                 }
+                h_row[x] = mx;
             }
-            h_row[x] = mx;
+            for x in 4..bw - 4 {
+                h_row[x] = l_row[x - 4]
+                    .max(l_row[x - 3])
+                    .max(l_row[x - 2])
+                    .max(l_row[x - 1])
+                    .max(l_row[x])
+                    .max(l_row[x + 1])
+                    .max(l_row[x + 2])
+                    .max(l_row[x + 3])
+                    .max(l_row[x + 4]);
+            }
+            for x in bw - 4..bw {
+                let mut mx = 0.0f32;
+                for dx in -4..=4isize {
+                    mx = mx.max(l_row[clamp_idx(x as isize + dx, bw)]);
+                }
+                h_row[x] = mx;
+            }
+        } else {
+            for x in 0..bw {
+                let mut mx = 0.0f32;
+                for dx in -4..=4isize {
+                    mx = mx.max(l_row[clamp_idx(x as isize + dx, bw)]);
+                }
+                h_row[x] = mx;
+            }
         }
     }
 
@@ -145,22 +261,56 @@ fn process_defringe_band(
         let by = y - a;
         let m_row = &m_buf[by * bw..(by + 1) * bw];
         let s_row = &mut out_shifts[local_y * bw..(local_y + 1) * bw];
+        let ym4 = clamp_idx(by as isize - 4, bh);
+        let ym3 = clamp_idx(by as isize - 3, bh);
+        let ym2 = clamp_idx(by as isize - 2, bh);
+        let ym1 = clamp_idx(by as isize - 1, bh);
+        let yp1 = clamp_idx(by as isize + 1, bh);
+        let yp2 = clamp_idx(by as isize + 2, bh);
+        let yp3 = clamp_idx(by as isize + 3, bh);
+        let yp4 = clamp_idx(by as isize + 4, bh);
+        let t0 = &tmp[ym4 * bw..(ym4 + 1) * bw];
+        let t1 = &tmp[ym3 * bw..(ym3 + 1) * bw];
+        let t2 = &tmp[ym2 * bw..(ym2 + 1) * bw];
+        let t3 = &tmp[ym1 * bw..(ym1 + 1) * bw];
+        let t4 = &tmp[by * bw..(by + 1) * bw];
+        let t5 = &tmp[yp1 * bw..(yp1 + 1) * bw];
+        let t6 = &tmp[yp2 * bw..(yp2 + 1) * bw];
+        let t7 = &tmp[yp3 * bw..(yp3 + 1) * bw];
+        let t8 = &tmp[yp4 * bw..(yp4 + 1) * bw];
+        let l0 = &lum_hmax[ym4 * bw..(ym4 + 1) * bw];
+        let l1 = &lum_hmax[ym3 * bw..(ym3 + 1) * bw];
+        let l2 = &lum_hmax[ym2 * bw..(ym2 + 1) * bw];
+        let l3 = &lum_hmax[ym1 * bw..(ym1 + 1) * bw];
+        let l4 = &lum_hmax[by * bw..(by + 1) * bw];
+        let l5 = &lum_hmax[yp1 * bw..(yp1 + 1) * bw];
+        let l6 = &lum_hmax[yp2 * bw..(yp2 + 1) * bw];
+        let l7 = &lum_hmax[yp3 * bw..(yp3 + 1) * bw];
+        let l8 = &lum_hmax[yp4 * bw..(yp4 + 1) * bw];
         for x in 0..bw {
             let m = m_row[x];
             if m <= 0.0 {
                 s_row[x] = 0.0;
                 continue;
             }
-            let mut blur_e = 0.0f32;
-            let mut mx_lum = 0.0f32;
-            for (k_i, &kw) in KERNEL.iter().enumerate() {
-                let yy = clamp_idx(by as isize + k_i as isize - 4, bh);
-                blur_e += tmp[yy * bw + x] * kw;
-                let lv = lum_hmax[yy * bw + x];
-                if lv > mx_lum {
-                    mx_lum = lv;
-                }
-            }
+            let blur_e = t0[x] * KERNEL[0]
+                + t1[x] * KERNEL[1]
+                + t2[x] * KERNEL[2]
+                + t3[x] * KERNEL[3]
+                + t4[x] * KERNEL[4]
+                + t5[x] * KERNEL[5]
+                + t6[x] * KERNEL[6]
+                + t7[x] * KERNEL[7]
+                + t8[x] * KERNEL[8];
+            let mx_lum = l0[x]
+                .max(l1[x])
+                .max(l2[x])
+                .max(l3[x])
+                .max(l4[x])
+                .max(l5[x])
+                .max(l6[x])
+                .max(l7[x])
+                .max(l8[x]);
             let near_bright = ((mx_lum * inv_top - DEFRINGE_BRIGHT_LO) * inv_bright_span).clamp(0.0, 1.0);
             let weak = ((2.0 * limit - m) * inv_limit).clamp(0.0, 1.0);
             s_row[x] = scale_k * blur_e * near_bright * weak * m;
@@ -256,18 +406,29 @@ pub unsafe extern "C" fn mars_isp_defringe_v1(
         return -1;
     };
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(height);
+    let band_rows = if pixels >= 131_072 && threads > 1 {
+        height.div_ceil(threads).max(64)
+    } else {
+        DEFRINGE_BAND_ROWS
+    };
+
     match sample_bytes {
         1 if samples <= isize::MAX as usize => {
             let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
             let src_copy = buf.to_vec();
             let stride = width * 3;
-            let band_bytes = DEFRINGE_BAND_ROWS * stride;
-            let num_bands = height.div_ceil(DEFRINGE_BAND_ROWS);
+            let band_bytes = band_rows * stride;
+            let num_bands = height.div_ceil(band_rows);
             if num_bands > 1 && pixels >= 131_072 {
                 std::thread::scope(|scope| {
                     for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                        let y0 = b_idx * DEFRINGE_BAND_ROWS;
-                        let y1 = (y0 + DEFRINGE_BAND_ROWS).min(height);
+                        let y0 = b_idx * band_rows;
+                        let y1 = (y0 + band_rows).min(height);
                         let src_ref = &src_copy;
                         scope.spawn(move || {
                             defringe_band_u8(chunk, src_ref, y0, y1, width, height, strength);
@@ -276,8 +437,8 @@ pub unsafe extern "C" fn mars_isp_defringe_v1(
                 });
             } else {
                 for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                    let y0 = b_idx * DEFRINGE_BAND_ROWS;
-                    let y1 = (y0 + DEFRINGE_BAND_ROWS).min(height);
+                    let y0 = b_idx * band_rows;
+                    let y1 = (y0 + band_rows).min(height);
                     defringe_band_u8(chunk, &src_copy, y0, y1, width, height, strength);
                 }
             }
@@ -287,13 +448,13 @@ pub unsafe extern "C" fn mars_isp_defringe_v1(
             let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
             let src_copy = buf.to_vec();
             let stride = width * 3;
-            let band_bytes = DEFRINGE_BAND_ROWS * stride;
-            let num_bands = height.div_ceil(DEFRINGE_BAND_ROWS);
+            let band_bytes = band_rows * stride;
+            let num_bands = height.div_ceil(band_rows);
             if num_bands > 1 && pixels >= 131_072 {
                 std::thread::scope(|scope| {
                     for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                        let y0 = b_idx * DEFRINGE_BAND_ROWS;
-                        let y1 = (y0 + DEFRINGE_BAND_ROWS).min(height);
+                        let y0 = b_idx * band_rows;
+                        let y1 = (y0 + band_rows).min(height);
                         let src_ref = &src_copy;
                         scope.spawn(move || {
                             defringe_band_u16(chunk, src_ref, y0, y1, width, height, strength);
@@ -302,8 +463,8 @@ pub unsafe extern "C" fn mars_isp_defringe_v1(
                 });
             } else {
                 for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                    let y0 = b_idx * DEFRINGE_BAND_ROWS;
-                    let y1 = (y0 + DEFRINGE_BAND_ROWS).min(height);
+                    let y0 = b_idx * band_rows;
+                    let y1 = (y0 + band_rows).min(height);
                     defringe_band_u16(chunk, &src_copy, y0, y1, width, height, strength);
                 }
             }
