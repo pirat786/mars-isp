@@ -10,7 +10,8 @@ import threading
 
 __all__ = [
     "available", "discover", "NativeBayerStream", "try_apply",
-    "demosaic", "unpack_mono10", "preview_tables", "apply_preview",
+    "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
+    "finish_still_rgb", "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
 ]
 
@@ -25,12 +26,16 @@ def _load_native_mars_library():
         filename = "libcall_camera_isp.so"
 
     override = os.environ.get("MARS_ISP_LIBRARY") or os.environ.get("CALL_CAMERA_ISP_LIBRARY")
+    paths = []
     if override:
-        paths = [Path(override).expanduser()]
-    elif sys.platform.startswith("linux"):
-        paths = [Path.home() / ".local" / "lib" / filename]
-    else:
-        return None
+        paths.append(Path(override).expanduser())
+    module_file = globals().get("__file__")
+    if module_file:
+        pkg_dir = Path(module_file).resolve().parent
+        paths.append(pkg_dir / filename)
+        paths.append(pkg_dir.parent / "target" / "release" / filename)
+    if sys.platform.startswith("linux"):
+        paths.append(Path.home() / ".local" / "lib" / filename)
     for path in paths:
         try:
             return ctypes.CDLL(str(path.resolve(strict=True)))
@@ -112,6 +117,135 @@ def unpack_mono10(data, width: int, height: int, padding: int = 0):
     out = np.empty((height, width), dtype=np.uint16)
     if native(raw.ctypes.data, out.ctypes.data, width, height, stride) != 0:
         raise ValueError("Invalid packed Bayer10 buffer")
+    return out
+
+
+@lru_cache(maxsize=1)
+def _load_bayer_cells_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_bayer_cells_v1", None)
+    if fn is not None:
+        s = ctypes.c_size_t
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, s, s, s, s, s]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def bayer_cells(raw, pattern: str, cell_step: int = 1, *, out=None):
+    """Downsample 2x2 Bayer cells to RGB with step ``cell_step``, or return None if unavailable."""
+    import numpy as np
+
+    code = _BAYER_PATTERNS.get(pattern.upper())
+    if code is None or raw.ndim != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        raise ValueError("Expected a uint8 or uint16 Bayer plane and an RGGB/BGGR/GRBG/GBRG pattern")
+    h, w = raw.shape
+    even_h, even_w = h & ~1, w & ~1
+    if even_h < 2 or even_w < 2:
+        raise ValueError("Bayer plane must be at least 2x2")
+    step = max(1, int(cell_step or 1))
+    out_h = (even_h // 2 + step - 1) // step
+    out_w = (even_w // 2 + step - 1) // step
+    shape = (out_h, out_w, 3)
+    if out is not None and (
+        out.shape != shape or out.dtype != raw.dtype or not out.flags.c_contiguous
+        or not out.flags.aligned or not out.flags.writeable or np.shares_memory(raw, out)
+    ):
+        raise ValueError("Expected a separate, contiguous and writable RGB output buffer")
+    native = _load_bayer_cells_fn()
+    if native is None:
+        return None
+    if out is None:
+        out = np.empty(shape, dtype=raw.dtype)
+    raw = np.require(raw, requirements=["C", "A"])
+    if native(raw.ctypes.data, out.ctypes.data, w, h, code, step, raw.itemsize) != 0:
+        raise ValueError("Invalid Bayer frame dimensions")
+    return out
+
+
+@lru_cache(maxsize=1)
+def _load_dpc_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_dpc_v1", None)
+    if fn is not None:
+        s = ctypes.c_size_t
+        p = ctypes.c_void_p
+        f = ctypes.c_float
+        fn.argtypes = [p, p, s, s, f, f, f, p, p, s, ctypes.POINTER(s)]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def correct_defect_pixels(
+    plane,
+    white_level: float,
+    defect_map=None,
+    *,
+    abs_thr_10bit: float = 12.0,
+    rel_thr: float = 0.30,
+):
+    """Correct hot/cold and static defect pixels on a 2D Bayer plane, returning (float32, n_fixed) or None."""
+    import numpy as np
+
+    native = _load_dpc_fn()
+    if native is None or plane is None or getattr(plane, "ndim", 0) != 2:
+        return None
+    src = np.require(plane, dtype=np.float32, requirements=["C", "A"])
+    h, w = src.shape
+    if h == 0 or w == 0:
+        return src.copy(), 0
+    dst = np.empty((h, w), dtype=np.float32)
+    dys_ptr = dxs_ptr = None
+    dcount = 0
+    if defect_map is not None:
+        ys, xs = defect_map
+        dys = np.ascontiguousarray(ys, dtype=np.int32)
+        dxs = np.ascontiguousarray(xs, dtype=np.int32)
+        dcount = min(int(dys.size), int(dxs.size))
+        if dcount > 0:
+            dys_ptr = dys.ctypes.data
+            dxs_ptr = dxs.ctypes.data
+    fixed = ctypes.c_size_t(0)
+    if native(
+        src.ctypes.data, dst.ctypes.data, w, h, float(white_level),
+        float(abs_thr_10bit), float(rel_thr), dys_ptr, dxs_ptr, dcount, ctypes.byref(fixed),
+    ) != 0:
+        return None
+    return dst, int(fixed.value)
+
+
+@lru_cache(maxsize=1)
+def _load_still_finish_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_still_finish_v1", None)
+    if fn is not None:
+        s = ctypes.c_size_t
+        p = ctypes.c_void_p
+        f = ctypes.c_float
+        fn.argtypes = [p, p, s, p, p, ctypes.c_int, f, f, p, s, s]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def finish_still_rgb(rgb, gains, matrix, lift: float, lut, white_level: float, *, use_ccm: bool = True):
+    """Fused linear WB -> CCM (highlight protection) -> lift -> sRGB LUT, or None if unavailable."""
+    import numpy as np
+
+    native = _load_still_finish_fn()
+    if native is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+        return None
+    lut_arr = np.require(lut, requirements=["C", "A"])
+    if lut_arr.ndim != 1 or lut_arr.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
+    gains_arr = np.ascontiguousarray(gains, dtype=np.float32)
+    mat_arr = np.ascontiguousarray(matrix, dtype=np.float32)
+    if gains_arr.shape != (3,) or mat_arr.shape != (3, 3):
+        return None
+    h, w = src.shape[:2]
+    out = np.empty((h, w, 3), dtype=lut_arr.dtype)
+    if native(
+        src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
+        int(bool(use_ccm)), float(lift), float(white_level),
+        lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
+    ) != 0:
+        return None
     return out
 
 
@@ -362,7 +496,9 @@ class AravisStream:
         self.close()
 
     def __del__(self):
-        self.close()
+        pointer, self._native_aravis_pointer = getattr(self, "_native_aravis_pointer", None), None
+        if pointer:
+            self._unref(pointer)
 
 
 class AravisCamera:
@@ -652,14 +788,16 @@ class NativeBayerStream:
         if self._log is not None:
             self._log("stream: Rust Bayer8 verified" if self.verified else "stream: using Python Bayer reader after parity check")
 
-    def read_into(self, plane):
+    def read_into(self, plane, timeout_us: int = 2_000_000):
         """Return a frame status and time spent waiting in milliseconds."""
         if self.disabled or not self.verified or not self._writable_plane(plane):
             return -1, 0.0
+        if timeout_us <= 0:
+            raise ValueError("Expected positive timeout_us")
         if self._stream is not None and not self._stream._native_aravis_pointer:
             return -1, 0.0
         height, width = self.shape
-        result = self._read(self.pointer, 2_000_000, plane.ctypes.data, width, height, ctypes.byref(self._wait))
+        result = self._read(self.pointer, timeout_us, plane.ctypes.data, width, height, ctypes.byref(self._wait))
         if result < 0:
             self.disabled = True
             if self._log is not None:
@@ -671,11 +809,37 @@ _STREAM_ISP_LOCK = threading.Lock()
 _stream_isp_key = None
 _stream_isp_valid = False
 _stream_isp_checking = False
+_cached_matrix_key = None
+_cached_coeff = None
+_cached_wb_key = None
+_cached_tables = None
 
 
-def _run_stream_isp(apply, src, dst, coeff, wb, tone):
+@lru_cache(maxsize=1)
+def _load_flipped_isp():
+    fn = getattr(_load_native_mars_library(), "mars_isp_apply_flipped_v1", None)
+    if fn is not None:
+        p = ctypes.c_void_p
+        s = ctypes.c_size_t
+        i = ctypes.c_int
+        fn.argtypes = [p, p, s, s, i, i, p, p, p]
+        fn.restype = i
+    return fn
+
+
+def _run_stream_isp(apply, src, dst, coeff, wb, tone, *, hflip=False, vflip=False):
+    if hflip or vflip:
+        flipped = _load_flipped_isp()
+        if flipped is None:
+            return False
+        h, w = src.shape[:2]
+        return flipped(
+            src.ctypes.data, dst.ctypes.data, w, h, int(bool(hflip)), int(bool(vflip)),
+            coeff.ctypes.data, wb.ctypes.data, tone.ctypes.data,
+        ) == 0
     apply(src.ctypes.data, dst.ctypes.data, src.size // 3,
           coeff.ctypes.data, wb.ctypes.data, tone.ctypes.data)
+    return True
 
 
 def _verify_stream_isp(cv, apply, matrix, coeff):
@@ -719,16 +883,18 @@ def _check_stream_isp(cv, apply, key, matrix, coeff, log):
         log("stream: Rust ISP verified" if valid else "stream: using OpenCV ISP after parity check")
 
 
-def try_apply(cv, src, dst, matrix, wb, tone, *, log=None) -> bool:
-    """Apply WB, CCM and tone in place or into dst after OpenCV parity verification.
+def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, vflip: bool = False) -> bool:
+    """Apply WB, CCM, tone and optional flip in place or into dst after OpenCV parity verification.
 
     Input and output are contiguous H×W×3 uint8 arrays. Pass a float32 3×3
     matrix, a uint8 WB table in OpenCV layout (256×1×3 or 256×3), and a
     contiguous uint8 tone table of length 256. False leaves dst untouched.
     """
-    global _stream_isp_checking
+    global _stream_isp_checking, _cached_matrix_key, _cached_coeff, _cached_wb_key, _cached_tables
     apply = _load_stream_isp()
     if apply is None or not dst.flags.c_contiguous or not dst.flags.writeable:
+        return False
+    if (hflip or vflip) and _load_flipped_isp() is None:
         return False
     if (
         not src.flags.c_contiguous or src.ndim != 3 or src.shape[2] != 3
@@ -747,12 +913,20 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None) -> bool:
 
     import numpy as np
 
-    if not np.all(np.abs(matrix) < 16):
-        return False
-    coeff = np.ascontiguousarray(np.rint(matrix * 1024).astype(np.int16))
-    if cv is not None:
-        key = (cv, matrix.tobytes())
-        with _STREAM_ISP_LOCK:
+    matrix_bytes = matrix.tobytes()
+    wb_bytes = wb.tobytes()
+    with _STREAM_ISP_LOCK:
+        if _cached_matrix_key == matrix_bytes and _cached_coeff is not None:
+            coeff = _cached_coeff
+        else:
+            if not np.all(np.abs(matrix) < 16):
+                return False
+            coeff = np.ascontiguousarray(np.rint(matrix * 1024).astype(np.int16))
+            _cached_matrix_key = matrix_bytes
+            _cached_coeff = coeff
+
+        if cv is not None:
+            key = (cv, matrix_bytes)
             if _stream_isp_key != key:
                 if not _stream_isp_checking:
                     _stream_isp_checking = True
@@ -762,8 +936,13 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None) -> bool:
             if not _stream_isp_valid:
                 return False
 
-    tables = np.ascontiguousarray(wb.reshape(256, 3).T)
+        if _cached_wb_key == wb_bytes and _cached_tables is not None:
+            tables = _cached_tables
+        else:
+            tables = np.ascontiguousarray(wb.reshape(256, 3).T)
+            _cached_wb_key = wb_bytes
+            _cached_tables = tables
+
     if np.shares_memory(dst, tone):
         tone = tone.copy()
-    _run_stream_isp(apply, src, dst, coeff, tables, tone)
-    return True
+    return _run_stream_isp(apply, src, dst, coeff, tables, tone, hflip=hflip, vflip=vflip)

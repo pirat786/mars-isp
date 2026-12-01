@@ -1,7 +1,7 @@
 //! Linux Aravis 0.8 adapter loaded on demand to keep the ISP independent.
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::ptr::{NonNull, null_mut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const UNAVAILABLE: c_int = -1;
 const BUSY: c_int = -2;
@@ -20,28 +20,36 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
+static ARAVIS_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+#[derive(Clone, Copy)]
 struct Library(NonNull<c_void>);
 
 impl Library {
     fn open() -> Option<Self> {
-        Self::open_named(c"libaravis-0.8.so.0", RTLD_NOW | RTLD_NODELETE)
+        Self::open_cached(&ARAVIS_HANDLE, c"libaravis-0.8.so.0")
     }
 
-    fn open_named(name: &CStr, flags: c_int) -> Option<Self> {
-        let handle = unsafe { dlopen(name.as_ptr(), flags) };
-        NonNull::new(handle).map(Self)
+    fn open_cached(slot: &AtomicPtr<c_void>, name: &CStr) -> Option<Self> {
+        let existing = slot.load(Ordering::Acquire);
+        if let Some(ptr) = NonNull::new(existing) {
+            return Some(Self(ptr));
+        }
+        let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_NODELETE) };
+        let ptr = NonNull::new(handle)?;
+        match slot.compare_exchange(null_mut(), ptr.as_ptr(), Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Some(Self(ptr)),
+            Err(winner) => {
+                unsafe { dlclose(ptr.as_ptr()) };
+                NonNull::new(winner).map(Self)
+            }
+        }
     }
 
     unsafe fn symbol<T: Copy>(&self, name: &CStr) -> Option<T> {
         let ptr = NonNull::new(unsafe { dlsym(self.0.as_ptr(), name.as_ptr()) })?;
         // The caller supplies the exact C function pointer type for each symbol.
         Some(unsafe { core::mem::transmute_copy(&ptr) })
-    }
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        unsafe { dlclose(self.0.as_ptr()) };
     }
 }
 
@@ -58,6 +66,10 @@ fn with_aravis(run: impl FnOnce(&Library) -> c_int) -> c_int {
         return BUSY;
     }
     let _call = AravisCall;
+    Library::open().map_or(UNAVAILABLE, |lib| run(&lib))
+}
+
+fn with_aravis_shared(run: impl FnOnce(&Library) -> c_int) -> c_int {
     Library::open().map_or(UNAVAILABLE, |lib| run(&lib))
 }
 

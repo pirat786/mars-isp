@@ -66,7 +66,7 @@ pub unsafe extern "C" fn mars_aravis_pop_v1(stream: Object, timeout_us: u64, lat
     if stream.is_null() || out.is_null() {
         return INVALID_ARGUMENT;
     }
-    with_aravis(|lib| {
+    with_aravis_shared(|lib| {
         bind!(lib, wait, c"arv_stream_timeout_pop_buffer", unsafe extern "C" fn(Object, u64) -> Object);
         bind!(lib, poll, c"arv_stream_try_pop_buffer", unsafe extern "C" fn(Object) -> Object);
         bind!(lib, push, c"arv_stream_push_buffer", QueueBuffer);

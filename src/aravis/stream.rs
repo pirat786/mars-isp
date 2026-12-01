@@ -91,7 +91,7 @@ pub unsafe extern "C" fn call_camera_aravis_copy_bayer8_v1(
     if buffer.is_null() {
         return INVALID_ARGUMENT;
     }
-    with_aravis(|lib| unsafe { target.copy_from(lib, buffer) })
+    with_aravis_shared(|lib| unsafe { target.copy_from(lib, buffer) })
 }
 
 /// Take the most recent Bayer8 frame and return all buffers to Aravis.
@@ -115,7 +115,7 @@ pub unsafe extern "C" fn call_camera_aravis_read_bayer8_v1(
     if stream.is_null() || timeout_us == 0 || wait_ns.is_null() {
         return INVALID_ARGUMENT;
     }
-    with_aravis(|lib| {
+    with_aravis_shared(|lib| {
         bind!(lib, pop, c"arv_stream_timeout_pop_buffer", unsafe extern "C" fn(Object, u64) -> Object);
         bind!(lib, try_pop, c"arv_stream_try_pop_buffer", unsafe extern "C" fn(Object) -> Object);
         bind!(lib, push, c"arv_stream_push_buffer", unsafe extern "C" fn(Object, Object));
