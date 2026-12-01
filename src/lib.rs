@@ -13,6 +13,9 @@ mod aravis;
 
 mod bayer;
 
+#[cfg(not(target_os = "android"))]
+mod post;
+
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
@@ -260,6 +263,7 @@ fn still_finish_pixel(
     use_ccm: bool,
     lift: f32,
     white: f32,
+    highlight_threshold: f32,
     max_idx: f32,
 ) -> [usize; 3] {
     let r = (r_in * gains[0]).clamp(0.0, white);
@@ -270,7 +274,7 @@ fn still_finish_pixel(
         let mut c0 = m[0] * r + m[1] * g + m[2] * b;
         let c1 = m[3] * r + m[4] * g + m[5] * b;
         let mut c2 = m[6] * r + m[7] * g + m[8] * b;
-        if g > 0.70 * white {
+        if g > highlight_threshold * white {
             if c0 < r {
                 c0 = r;
             }
@@ -315,6 +319,32 @@ pub unsafe extern "C" fn mars_isp_still_finish_v1(
     lut_len: usize,
     out_bytes: usize,
 ) -> i32 {
+    unsafe {
+        mars_isp_still_finish_v2(
+            src, dst, pixels, gains, matrix, use_ccm, lift, white_level, 0.70, lut, lut_len, out_bytes,
+        )
+    }
+}
+
+/// Fused linear still ISP with configurable highlight protection threshold.
+///
+/// # Safety
+/// Same requirements as `mars_isp_still_finish_v1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_still_finish_v2(
+    src: *const f32,
+    dst: *mut u8,
+    pixels: usize,
+    gains: *const [f32; 3],
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    lift: f32,
+    white_level: f32,
+    highlight_threshold: f32,
+    lut: *const u8,
+    lut_len: usize,
+    out_bytes: usize,
+) -> i32 {
     if src.is_null()
         || dst.is_null()
         || gains.is_null()
@@ -326,6 +356,7 @@ pub unsafe extern "C" fn mars_isp_still_finish_v1(
         || white_level <= 0.0
         || !lift.is_finite()
         || lift < 0.0
+        || !highlight_threshold.is_finite()
     {
         return -1;
     }
@@ -341,6 +372,7 @@ pub unsafe extern "C" fn mars_isp_still_finish_v1(
     let gains = unsafe { *gains };
     let m = unsafe { *matrix };
     let ccm_on = use_ccm != 0;
+    let hi_thr = highlight_threshold.clamp(0.0, 1.0);
     let max_idx = (lut_len - 1) as f32;
     let src_slice = unsafe { core::slice::from_raw_parts(src, samples) };
 
@@ -351,7 +383,7 @@ pub unsafe extern "C" fn mars_isp_still_finish_v1(
             let run_chunk = |s_chunk: &[f32], d_chunk: &mut [u8]| {
                 for (sp, dp) in s_chunk.chunks_exact(3).zip(d_chunk.chunks_exact_mut(3)) {
                     let [i0, i1, i2] = still_finish_pixel(
-                        sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, max_idx,
+                        sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
                     );
                     dp[0] = lut_slice[i0];
                     dp[1] = lut_slice[i1];
@@ -385,7 +417,7 @@ pub unsafe extern "C" fn mars_isp_still_finish_v1(
             let run_chunk = |s_chunk: &[f32], d_chunk: &mut [u16]| {
                 for (sp, dp) in s_chunk.chunks_exact(3).zip(d_chunk.chunks_exact_mut(3)) {
                     let [i0, i1, i2] = still_finish_pixel(
-                        sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, max_idx,
+                        sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
                     );
                     dp[0] = lut_slice[i0];
                     dp[1] = lut_slice[i1];

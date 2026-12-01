@@ -11,7 +11,8 @@ import threading
 __all__ = [
     "available", "discover", "NativeBayerStream", "try_apply",
     "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
-    "finish_still_rgb", "preview_tables", "apply_preview",
+    "finish_still_rgb", "defringe", "denoise_chroma",
+    "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
 ]
 
@@ -59,13 +60,13 @@ def available() -> bool:
     return _load_stream_isp() is not None
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=4)
 def _load_bayer_function(symbol):
     function = getattr(_load_native_mars_library(), symbol, None)
     if function is not None:
         size = ctypes.c_size_t
         function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, size, size, size]
-        if symbol == "mars_isp_demosaic_v1":
+        if symbol in ("mars_isp_demosaic_v1", "mars_isp_demosaic_malvar_v1"):
             function.argtypes += [size]
         function.restype = ctypes.c_int
     return function
@@ -74,8 +75,11 @@ def _load_bayer_function(symbol):
 _BAYER_PATTERNS = {"RGGB": 0, "BGGR": 1, "GRBG": 2, "GBRG": 3}
 
 
-def demosaic(raw, pattern: str, *, out=None):
-    """Convert 2D uint8 or uint16 Bayer to RGB with the same dtype, or return None if unavailable."""
+def demosaic(raw, pattern: str, *, out=None, method: str = "ea"):
+    """Convert 2D uint8 or uint16 Bayer to RGB with the same dtype, or return None if unavailable.
+
+    method: ``"ea"`` (3x3 edge-aware, fastest) or ``"malvar5x5"`` (5x5 HQ linear).
+    """
     import numpy as np
 
     code = _BAYER_PATTERNS.get(pattern.upper())
@@ -87,7 +91,10 @@ def demosaic(raw, pattern: str, *, out=None):
         or not out.flags.aligned or not out.flags.writeable or np.shares_memory(raw, out)
     ):
         raise ValueError("Expected a separate, contiguous and writable RGB output buffer")
-    native = _load_bayer_function("mars_isp_demosaic_v1")
+    symbol = "mars_isp_demosaic_malvar_v1" if method == "malvar5x5" else "mars_isp_demosaic_v1"
+    native = _load_bayer_function(symbol)
+    if native is None and method == "malvar5x5":
+        native = _load_bayer_function("mars_isp_demosaic_v1")
     if native is None:
         return None
     if out is None:
@@ -213,23 +220,36 @@ def correct_defect_pixels(
 
 @lru_cache(maxsize=1)
 def _load_still_finish_fn():
-    fn = getattr(_load_native_mars_library(), "mars_isp_still_finish_v1", None)
-    if fn is not None:
+    fn_v2 = getattr(_load_native_mars_library(), "mars_isp_still_finish_v2", None)
+    if fn_v2 is not None:
         s = ctypes.c_size_t
         p = ctypes.c_void_p
         f = ctypes.c_float
-        fn.argtypes = [p, p, s, p, p, ctypes.c_int, f, f, p, s, s]
-        fn.restype = ctypes.c_int
-    return fn
+        fn_v2.argtypes = [p, p, s, p, p, ctypes.c_int, f, f, f, p, s, s]
+        fn_v2.restype = ctypes.c_int
+        return (2, fn_v2)
+    fn_v1 = getattr(_load_native_mars_library(), "mars_isp_still_finish_v1", None)
+    if fn_v1 is not None:
+        s = ctypes.c_size_t
+        p = ctypes.c_void_p
+        f = ctypes.c_float
+        fn_v1.argtypes = [p, p, s, p, p, ctypes.c_int, f, f, p, s, s]
+        fn_v1.restype = ctypes.c_int
+        return (1, fn_v1)
+    return None
 
 
-def finish_still_rgb(rgb, gains, matrix, lift: float, lut, white_level: float, *, use_ccm: bool = True):
+def finish_still_rgb(
+    rgb, gains, matrix, lift: float, lut, white_level: float,
+    *, use_ccm: bool = True, highlight_threshold: float = 0.70,
+):
     """Fused linear WB -> CCM (highlight protection) -> lift -> sRGB LUT, or None if unavailable."""
     import numpy as np
 
-    native = _load_still_finish_fn()
-    if native is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+    loaded = _load_still_finish_fn()
+    if loaded is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
+    ver, native = loaded
     lut_arr = np.require(lut, requirements=["C", "A"])
     if lut_arr.ndim != 1 or lut_arr.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         return None
@@ -240,11 +260,71 @@ def finish_still_rgb(rgb, gains, matrix, lift: float, lut, white_level: float, *
         return None
     h, w = src.shape[:2]
     out = np.empty((h, w, 3), dtype=lut_arr.dtype)
-    if native(
-        src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
-        int(bool(use_ccm)), float(lift), float(white_level),
-        lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
-    ) != 0:
+    if ver == 2:
+        status = native(
+            src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
+            int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
+            lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
+        )
+    else:
+        status = native(
+            src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
+            int(bool(use_ccm)), float(lift), float(white_level),
+            lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
+        )
+    return out if status == 0 else None
+
+
+@lru_cache(maxsize=1)
+def _load_defringe_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_defringe_v1", None)
+    if fn is not None:
+        s = ctypes.c_size_t
+        fn.argtypes = [ctypes.c_void_p, s, s, ctypes.c_float, s]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def defringe(rgb, strength: float = 0.85):
+    """Suppress purple fringe in-place on uint8/uint16 RGB, or return None if unavailable."""
+    import numpy as np
+
+    native = _load_defringe_fn()
+    if native is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+        return None
+    if rgb.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    if not rgb.flags.c_contiguous or not rgb.flags.aligned or not rgb.flags.writeable:
+        return None
+    h, w = rgb.shape[:2]
+    if native(rgb.ctypes.data, w, h, float(strength), int(rgb.itemsize)) != 0:
+        return None
+    return rgb
+
+
+@lru_cache(maxsize=1)
+def _load_denoise_chroma_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_denoise_chroma_v1", None)
+    if fn is not None:
+        s = ctypes.c_size_t
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, s, s, s, s]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def denoise_chroma(rgb, strength: int = 4):
+    """Denoise chroma on uint8/uint16 RGB preserving luminance, or return None if unavailable."""
+    import numpy as np
+
+    native = _load_denoise_chroma_fn()
+    if native is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+        return None
+    if rgb.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    src = np.require(rgb, requirements=["C", "A"])
+    h, w = src.shape[:2]
+    out = np.empty_like(src)
+    if native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(src.itemsize)) != 0:
         return None
     return out
 

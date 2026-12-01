@@ -57,10 +57,27 @@ int mars_isp_still_finish_v1(
     float lift, float white_level, const uint8_t *lut, size_t lut_len,
     size_t out_bytes);
 
+int mars_isp_still_finish_v2(
+    const float *src, uint8_t *dst, size_t pixels,
+    const float gains[3], const float matrix[9], int use_ccm,
+    float lift, float white_level, float highlight_threshold,
+    const uint8_t *lut, size_t lut_len, size_t out_bytes);
+
 /* pattern: 0=RGGB, 1=BGGR, 2=GRBG, 3=GBRG; sample_bytes: 1 or 2. */
 int mars_isp_demosaic_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     size_t pattern, size_t sample_bytes);
+
+int mars_isp_demosaic_malvar_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t pattern, size_t sample_bytes);
+
+int mars_isp_defringe_v1(
+    uint8_t *rgb, size_t width, size_t height, float strength, size_t sample_bytes);
+
+int mars_isp_denoise_chroma_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t strength, size_t sample_bytes);
 
 int mars_isp_bayer_cells_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,

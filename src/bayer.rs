@@ -88,7 +88,13 @@ impl Sample for u16 {
                 demosaic_row_u16_avx2(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
             };
         }
-        #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            return unsafe {
+                demosaic_row_u16_neon(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
+            };
+        }
+        #[cfg(not(any(all(target_arch = "x86_64", not(target_os = "android")), target_arch = "aarch64")))]
         0
     }
 }
@@ -324,6 +330,71 @@ unsafe fn demosaic_row_u8_neon(
         }
     }
     chunks * 16
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn demosaic_row_u16_neon(
+    top: &[u16],
+    row: &[u16],
+    bottom: &[u16],
+    inner_dst: &mut [u16],
+    inner_px: usize,
+    red_row: bool,
+    first_is_green: bool,
+) -> usize {
+    use core::arch::aarch64::*;
+
+    if inner_px < 8 {
+        return 0;
+    }
+    let chroma_mask = if first_is_green {
+        unsafe { vld1q_u16([0u16, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF].as_ptr()) }
+    } else {
+        unsafe { vld1q_u16([0xFFFFu16, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0].as_ptr()) }
+    };
+    let chunks = inner_px / 8;
+    let top_ptr = top.as_ptr();
+    let row_ptr = row.as_ptr();
+    let bot_ptr = bottom.as_ptr();
+    let dst_ptr = inner_dst.as_mut_ptr();
+
+    for k in 0..chunks {
+        let x = 1 + k * 8;
+        unsafe {
+            let tl = vld1q_u16(top_ptr.add(x - 1));
+            let up = vld1q_u16(top_ptr.add(x));
+            let tr = vld1q_u16(top_ptr.add(x + 1));
+            let left = vld1q_u16(row_ptr.add(x - 1));
+            let center = vld1q_u16(row_ptr.add(x));
+            let right = vld1q_u16(row_ptr.add(x + 1));
+            let bl = vld1q_u16(bot_ptr.add(x - 1));
+            let down = vld1q_u16(bot_ptr.add(x));
+            let br = vld1q_u16(bot_ptr.add(x + 1));
+
+            let horiz = vrhaddq_u16(left, right);
+            let vert = vrhaddq_u16(up, down);
+            let use_vert = vcgtq_u16(vabdq_u16(left, right), vabdq_u16(up, down));
+            let g_chroma = vbslq_u16(use_vert, vert, horiz);
+
+            let s_top_lo = vaddl_u16(vget_low_u16(tl), vget_low_u16(tr));
+            let s_bot_lo = vaddl_u16(vget_low_u16(bl), vget_low_u16(br));
+            let opp_lo = vrshrn_n_u32::<2>(vaddq_u32(s_top_lo, s_bot_lo));
+
+            let s_top_hi = vaddl_high_u16(tl, tr);
+            let s_bot_hi = vaddl_high_u16(bl, br);
+            let opp_hi = vrshrn_n_u32::<2>(vaddq_u32(s_top_hi, s_bot_hi));
+            let opp = vcombine_u16(opp_lo, opp_hi);
+
+            let g = vbslq_u16(chroma_mask, g_chroma, center);
+            let (r, b) = if red_row {
+                (vbslq_u16(chroma_mask, center, horiz), vbslq_u16(chroma_mask, opp, vert))
+            } else {
+                (vbslq_u16(chroma_mask, opp, vert), vbslq_u16(chroma_mask, center, horiz))
+            };
+            vst3q_u16(dst_ptr.add(k * 24), uint16x8x3_t(r, g, b));
+        }
+    }
+    chunks * 8
 }
 
 #[inline(always)]
@@ -610,6 +681,281 @@ pub unsafe extern "C" fn mars_isp_demosaic_v1(
                     width,
                     height,
                     colors,
+                )
+            }
+            _ => return -1,
+        }
+    }
+    0
+}
+
+#[inline(always)]
+fn malvar_pixel<T: Sample>(
+    r_m2: &[T],
+    r_m1: &[T],
+    r_0: &[T],
+    r_p1: &[T],
+    r_p2: &[T],
+    xm2: usize,
+    xm1: usize,
+    x0: usize,
+    xp1: usize,
+    xp2: usize,
+    color: usize,
+    red_row: bool,
+    max_val: i32,
+) -> [T; 3] {
+    let c = r_0[x0].to_u32() as i32;
+    let l = r_0[xm1].to_u32() as i32;
+    let r = r_0[xp1].to_u32() as i32;
+    let u = r_m1[x0].to_u32() as i32;
+    let d = r_p1[x0].to_u32() as i32;
+    let ll = r_0[xm2].to_u32() as i32;
+    let rr = r_0[xp2].to_u32() as i32;
+    let uu = r_m2[x0].to_u32() as i32;
+    let dd = r_p2[x0].to_u32() as i32;
+    let ul = r_m1[xm1].to_u32() as i32;
+    let ur = r_m1[xp1].to_u32() as i32;
+    let bl = r_p1[xm1].to_u32() as i32;
+    let br = r_p1[xp1].to_u32() as i32;
+
+    if color == 1 {
+        let diag = ul + ur + bl + br;
+        let h_val = (8 * (l + r) + 10 * c - 2 * (ll + rr + diag) + (uu + dd) + 8) >> 4;
+        let v_val = (8 * (u + d) + 10 * c - 2 * (uu + dd + diag) + (ll + rr) + 8) >> 4;
+        let (rv, bv) = if red_row { (h_val, v_val) } else { (v_val, h_val) };
+        [
+            T::from_u32(rv.clamp(0, max_val) as u32),
+            r_0[x0],
+            T::from_u32(bv.clamp(0, max_val) as u32),
+        ]
+    } else {
+        let cross = uu + dd + ll + rr;
+        let gv = (4 * (u + d + l + r) + 8 * c - 2 * cross + 8) >> 4;
+        let ov = (4 * (ul + ur + bl + br) + 12 * c - 3 * cross + 8) >> 4;
+        let g = T::from_u32(gv.clamp(0, max_val) as u32);
+        let o = T::from_u32(ov.clamp(0, max_val) as u32);
+        if color == 0 {
+            [r_0[x0], g, o]
+        } else {
+            [o, g, r_0[x0]]
+        }
+    }
+}
+
+#[inline(always)]
+fn reflect_cfa(i: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    if i < 0 {
+        ((-i) as usize).min(len - 1)
+    } else if i as usize >= len {
+        (2 * len - 2).saturating_sub(i as usize).min(len - 1)
+    } else {
+        i as usize
+    }
+}
+
+#[inline(always)]
+fn malvar_inner_pairs<T: Sample, const FIRST_GREEN: bool, const RED_ROW: bool>(
+    r_m2: &[T],
+    r_m1: &[T],
+    r_0: &[T],
+    r_p1: &[T],
+    r_p2: &[T],
+    out_row: &mut [T],
+    width: usize,
+    max_val: i32,
+) {
+    let inner_len = width - 4;
+    let pairs = inner_len / 2;
+    for p in 0..pairs {
+        let x = 2 + p * 2;
+        let x2 = x + 1;
+        let (gx, cx) = if FIRST_GREEN { (x, x2) } else { (x2, x) };
+
+        let g_rgb = malvar_pixel(
+            r_m2, r_m1, r_0, r_p1, r_p2,
+            gx - 2, gx - 1, gx, gx + 1, gx + 2,
+            1, RED_ROW, max_val,
+        );
+        let c_color = if RED_ROW { 0 } else { 2 };
+        let c_rgb = malvar_pixel(
+            r_m2, r_m1, r_0, r_p1, r_p2,
+            cx - 2, cx - 1, cx, cx + 1, cx + 2,
+            c_color, RED_ROW, max_val,
+        );
+        if FIRST_GREEN {
+            out_row[x * 3..x * 3 + 3].copy_from_slice(&g_rgb);
+            out_row[x2 * 3..x2 * 3 + 3].copy_from_slice(&c_rgb);
+        } else {
+            out_row[x * 3..x * 3 + 3].copy_from_slice(&c_rgb);
+            out_row[x2 * 3..x2 * 3 + 3].copy_from_slice(&g_rgb);
+        }
+    }
+    if inner_len % 2 == 1 {
+        let x = width - 3;
+        let color = if FIRST_GREEN { 1 } else if RED_ROW { 0 } else { 2 };
+        let rgb = malvar_pixel(
+            r_m2, r_m1, r_0, r_p1, r_p2,
+            x - 2, x - 1, x, x + 1, x + 2,
+            color, RED_ROW, max_val,
+        );
+        out_row[x * 3..x * 3 + 3].copy_from_slice(&rgb);
+    }
+}
+
+fn demosaic_malvar_rows<T: Sample>(
+    src: &[T],
+    dst_rows: &mut [T],
+    y_start: usize,
+    width: usize,
+    height: usize,
+    colors: [usize; 4],
+    max_val: i32,
+) {
+    let stride = width * 3;
+    let row_count = dst_rows.len() / stride;
+    for dy in 0..row_count {
+        let y = y_start + dy;
+        let ym2 = reflect_cfa(y as isize - 2, height);
+        let ym1 = reflect_cfa(y as isize - 1, height);
+        let yp1 = reflect_cfa(y as isize + 1, height);
+        let yp2 = reflect_cfa(y as isize + 2, height);
+        let r_m2 = &src[ym2 * width..(ym2 + 1) * width];
+        let r_m1 = &src[ym1 * width..(ym1 + 1) * width];
+        let r_0 = &src[y * width..(y + 1) * width];
+        let r_p1 = &src[yp1 * width..(yp1 + 1) * width];
+        let r_p2 = &src[yp2 * width..(yp2 + 1) * width];
+
+        let out_row = &mut dst_rows[dy * stride..(dy + 1) * stride];
+        let row_colors = &colors[(y % 2) * 2..][..2];
+        let red_row = row_colors.contains(&0);
+        let first_is_green = row_colors[0] == 1;
+
+        for x in 0..2.min(width) {
+            let rgb = malvar_pixel(
+                r_m2, r_m1, r_0, r_p1, r_p2,
+                reflect_cfa(x as isize - 2, width),
+                reflect_cfa(x as isize - 1, width),
+                x,
+                reflect_cfa(x as isize + 1, width),
+                reflect_cfa(x as isize + 2, width),
+                row_colors[x % 2],
+                red_row,
+                max_val,
+            );
+            out_row[x * 3..x * 3 + 3].copy_from_slice(&rgb);
+        }
+
+        if width > 4 {
+            match (first_is_green, red_row) {
+                (true, true) => malvar_inner_pairs::<T, true, true>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
+                (true, false) => malvar_inner_pairs::<T, true, false>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
+                (false, true) => malvar_inner_pairs::<T, false, true>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
+                (false, false) => malvar_inner_pairs::<T, false, false>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
+            }
+        }
+
+        for x in (width.saturating_sub(2)).max(2)..width {
+            let rgb = malvar_pixel(
+                r_m2, r_m1, r_0, r_p1, r_p2,
+                reflect_cfa(x as isize - 2, width),
+                reflect_cfa(x as isize - 1, width),
+                x,
+                reflect_cfa(x as isize + 1, width),
+                reflect_cfa(x as isize + 2, width),
+                row_colors[x % 2],
+                red_row,
+                max_val,
+            );
+            out_row[x * 3..x * 3 + 3].copy_from_slice(&rgb);
+        }
+    }
+}
+
+fn demosaic_malvar<T: Sample>(
+    src: &[T],
+    dst: &mut [T],
+    width: usize,
+    height: usize,
+    colors: [usize; 4],
+    max_val: i32,
+) {
+    let stride = width * 3;
+    #[cfg(not(target_os = "android"))]
+    {
+        if height >= 128 && width * height >= 262_144 {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .min(height);
+            if threads > 1 {
+                let rows_per = height.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (t_idx, chunk) in dst.chunks_mut(rows_per * stride).enumerate() {
+                        let y_start = t_idx * rows_per;
+                        scope.spawn(move || {
+                            demosaic_malvar_rows(src, chunk, y_start, width, height, colors, max_val);
+                        });
+                    }
+                });
+                return;
+            }
+        }
+    }
+    demosaic_malvar_rows(src, dst, 0, width, height, colors, max_val);
+}
+
+/// 5x5 Malvar-He-Cutler (HQ Linear) Bayer conversion to interleaved RGB (8- or 16-bit).
+///
+/// # Safety
+/// The buffers must be aligned for the sample type, contiguous and disjoint,
+/// and contain width * height input samples and three times as many output samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_demosaic_malvar_v1(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    pattern: usize,
+    sample_bytes: usize,
+) -> i32 {
+    let Some(&colors) = PATTERNS.get(pattern) else {
+        return -1;
+    };
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    if pixels == 0 || src.is_null() || dst.is_null() {
+        return -1;
+    }
+    unsafe {
+        match sample_bytes {
+            1 if samples <= isize::MAX as usize => demosaic_malvar(
+                slice::from_raw_parts(src, pixels),
+                slice::from_raw_parts_mut(dst, samples),
+                width,
+                height,
+                colors,
+                255,
+            ),
+            2 if samples <= isize::MAX as usize / size_of::<u16>()
+                && src.cast::<u16>().is_aligned()
+                && dst.cast::<u16>().is_aligned() =>
+            {
+                demosaic_malvar(
+                    slice::from_raw_parts(src.cast::<u16>(), pixels),
+                    slice::from_raw_parts_mut(dst.cast::<u16>(), samples),
+                    width,
+                    height,
+                    colors,
+                    65535,
                 )
             }
             _ => return -1,
@@ -1263,6 +1609,50 @@ mod tests {
                 demosaic_rows(&src16, &mut dst_simd16[w * 3..(h - 1) * w * 3], 1, w, colors, true);
                 demosaic_rows(&src16, &mut dst_scal16[w * 3..(h - 1) * w * 3], 1, w, colors, false);
                 assert_eq!(dst_simd16, dst_scal16, "u16 pat={pat} {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn demosaic_malvar_u8_u16_all_patterns_uniform_colors() {
+        let (w, h) = (12, 10);
+        for pat in 0..4 {
+            let colors = PATTERNS[pat];
+            let mut bayer8 = vec![0u8; w * h];
+            let mut bayer16 = vec![0u16; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let c = colors[(y % 2) * 2 + (x % 2)];
+                    let v = match c {
+                        0 => 180,
+                        1 => 110,
+                        _ => 60,
+                    };
+                    bayer8[y * w + x] = v;
+                    bayer16[y * w + x] = u16::from(v) * 16;
+                }
+            }
+            let mut rgb8 = vec![0u8; w * h * 3];
+            let mut rgb16 = vec![0u16; w * h * 3];
+            unsafe {
+                assert_eq!(mars_isp_demosaic_malvar_v1(bayer8.as_ptr(), rgb8.as_mut_ptr(), w, h, pat, 1), 0);
+                assert_eq!(
+                    mars_isp_demosaic_malvar_v1(
+                        bayer16.as_ptr().cast::<u8>(),
+                        rgb16.as_mut_ptr().cast::<u8>(),
+                        w,
+                        h,
+                        pat,
+                        2,
+                    ),
+                    0
+                );
+            }
+            for px in rgb8.chunks_exact(3) {
+                assert_eq!(px, &[180, 110, 60], "u8 pat={pat}");
+            }
+            for px in rgb16.chunks_exact(3) {
+                assert_eq!(px, &[180 * 16, 110 * 16, 60 * 16], "u16 pat={pat}");
             }
         }
     }
