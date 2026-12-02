@@ -86,3 +86,31 @@ def test_workspace_u16_stats_and_geometry():
     assert (dx, dy) == (32, 0) and conf > 0.99
     blended = mars_isp.blend_feather(strip[:, :64], strip[:, 32:96], dx, dy)
     assert np.array_equal(blended, strip)
+
+
+def test_filters_and_bicubic_remap():
+    src = np.full((16, 16, 3), 120, dtype=np.uint8)
+    mx = np.full((8, 8), 4.5, dtype=np.float32)
+    my = np.full((8, 8), 4.5, dtype=np.float32)
+    assert np.all(mars_isp.remap(src, mx, my, interpolation="bicubic") == 120)
+
+    blurred = mars_isp.gaussian_blur(src, 1.5)
+    assert blurred is not None and blurred.shape == src.shape and np.all(blurred == 120)
+
+    yy, xx = np.mgrid[0:16, 0:16].astype(np.float32)
+    ramp = xx * 2.0 + yy * 3.0
+    gx, gy = mars_isp.sobel(ramp)
+    assert np.allclose(gx[2:-2, 2:-2], 16.0, atol=1e-4)
+    assert np.allclose(gy[2:-2, 2:-2], 24.0, atol=1e-4)
+
+    dots = np.full((11, 11), 10, dtype=np.uint8)
+    dots[5, 5] = 220
+    dil = mars_isp.dilate(dots, 3)
+    ero = mars_isp.erode(dil, 3)
+    assert dil[4, 4] == 220 and ero[5, 5] == 220 and ero[4, 4] == 10
+
+    spot = np.full((21, 21), 10.0, dtype=np.float32)
+    spot[10, 10] = 200.0
+    blur_spot = mars_isp.gaussian_blur(spot, 1.3)
+    deconv = mars_isp.richardson_lucy(blur_spot, 1.3, 12)
+    assert deconv[10, 10] > blur_spot[10, 10] * 1.5

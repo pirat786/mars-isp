@@ -33,6 +33,14 @@ pub use geometry::{
 
 #[cfg(not(target_os = "android"))]
 mod raw_extra;
+
+#[cfg(not(target_os = "android"))]
+mod filters;
+#[cfg(not(target_os = "android"))]
+pub use filters::{
+    mars_isp_gaussian_blur_v1, mars_isp_morph_v1, mars_isp_noise_sigma_v1,
+    mars_isp_richardson_lucy_v1, mars_isp_sobel_v1,
+};
 #[cfg(not(target_os = "android"))]
 pub use raw_extra::{
     mars_isp_black_level_v1, mars_isp_denoise_bayer_v1, mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1,

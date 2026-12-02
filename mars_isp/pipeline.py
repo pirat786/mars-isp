@@ -113,6 +113,12 @@ _DIRECT_OPS: dict[str, Callable[..., Any]] = {
     "resize": ops.resize,
     "rotate": ops.rotate,
     "blend_feather": ops.blend_feather,
+    "gaussian_blur": ops.gaussian_blur,
+    "sobel": ops.sobel,
+    "erode": ops.erode,
+    "dilate": ops.dilate,
+    "richardson_lucy": ops.richardson_lucy,
+    "noise_sigma": ops.noise_sigma,
 }
 
 

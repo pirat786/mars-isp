@@ -717,7 +717,7 @@ def frame_stats(buf: np.ndarray, white_level: float | None = None) -> dict[str, 
     return {"min": float(out[0]), "max": float(out[1]), "mean": float(out[2]), "clipped_pct": float(out[3]), "focus": float(out[4])}
 
 
-_INTERP_MODES = {"nearest": 0, "bilinear": 1, "linear": 1}
+_INTERP_MODES = {"nearest": 0, "bilinear": 1, "linear": 1, "bicubic": 2, "cubic": 2}
 _BORDER_MODES = {"constant": 0, "replicate": 1, "reflect": 2}
 
 
@@ -980,3 +980,116 @@ def blend_feather(
     if fn(lc.ctypes.data, lw, lh, rc.ctypes.data, rw, rh, out.ctypes.data, dw, dh, int(dx), int(dy), ch, int(bool(cosine))) != 0:
         return None
     return out
+
+
+def gaussian_blur(src: np.ndarray, sigma: float, *, out: np.ndarray | None = None) -> np.ndarray | None:
+    """Separable 1D+1D Gaussian blur (BORDER_REFLECT) on 2D/3D uint8, uint16, or float32."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_gaussian_blur_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE))
+    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")):
+        return None
+    if src.ndim == 2:
+        h, w = src.shape
+        ch = 1
+    elif src.ndim == 3 and src.shape[2] in (1, 3):
+        h, w, ch = src.shape
+    else:
+        return None
+    src_c = np.require(src, requirements=["C", "A"])
+    if out is None or out.shape != src_c.shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty_like(src_c)
+    if fn(src_c.ctypes.data, out.ctypes.data, w, h, ch, float(sigma), int(src_c.itemsize)) != 0:
+        return None
+    return out
+
+
+def sobel(
+    src: np.ndarray,
+    *,
+    out_gx: np.ndarray | None = None,
+    out_gy: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """3x3 Sobel gradients (gx, gy as float32) on a 2D uint8, uint16, or float32 plane."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_sobel_v1", (_C_PTR, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE))
+    if fn is None or src is None or src.ndim != 2 or src.dtype not in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")):
+        return None
+    h, w = src.shape
+    src_c = np.require(src, requirements=["C", "A"])
+    if out_gx is None or out_gx.shape != (h, w) or out_gx.dtype != np.dtype("float32") or not out_gx.flags.c_contiguous or not out_gx.flags.writeable:
+        out_gx = np.empty((h, w), dtype=np.float32)
+    if out_gy is None or out_gy.shape != (h, w) or out_gy.dtype != np.dtype("float32") or not out_gy.flags.c_contiguous or not out_gy.flags.writeable:
+        out_gy = np.empty((h, w), dtype=np.float32)
+    if fn(src_c.ctypes.data, out_gx.ctypes.data, out_gy.ctypes.data, w, h, int(src_c.itemsize)) != 0:
+        return None
+    return out_gx, out_gy
+
+
+def _morph(src: np.ndarray, ksize: int, op: int, out: np.ndarray | None = None) -> np.ndarray | None:
+    import numpy as np
+
+    fn = _isp_function("mars_isp_morph_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE))
+    if fn is None or src is None or src.ndim != 2 or src.dtype not in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")):
+        return None
+    h, w = src.shape
+    src_c = np.require(src, requirements=["C", "A"])
+    if out is None or out.shape != (h, w) or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty_like(src_c)
+    if fn(src_c.ctypes.data, out.ctypes.data, w, h, max(1, int(ksize)), int(op), int(src_c.itemsize)) != 0:
+        return None
+    return out
+
+
+def erode(src: np.ndarray, ksize: int = 3, *, out: np.ndarray | None = None) -> np.ndarray | None:
+    """Separable box erosion on a 2D uint8, uint16, or float32 plane."""
+    return _morph(src, ksize, 0, out=out)
+
+
+def dilate(src: np.ndarray, ksize: int = 3, *, out: np.ndarray | None = None) -> np.ndarray | None:
+    """Separable box dilation on a 2D uint8, uint16, or float32 plane."""
+    return _morph(src, ksize, 1, out=out)
+
+
+def richardson_lucy(
+    src: np.ndarray,
+    sigma: float,
+    iterations: int = 10,
+    *,
+    out: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Richardson-Lucy deconvolution with symmetric Gaussian PSF on a 2D float32 plane."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_richardson_lucy_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE))
+    if fn is None or src is None or src.ndim != 2:
+        return None
+    h, w = src.shape
+    src_f = np.require(src, dtype=np.float32, requirements=["C", "A"])
+    if out is None or out.shape != (h, w) or out.dtype != np.dtype("float32") or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty((h, w), dtype=np.float32)
+    if fn(src_f.ctypes.data, out.ctypes.data, w, h, float(sigma), max(0, int(iterations))) != 0:
+        return None
+    return out
+
+
+def noise_sigma(src: np.ndarray) -> float | None:
+    """Fast Immerkaer 3x3 noise sigma estimate (normalized [0, 1]) on 2D/3D uint8."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_noise_sigma_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR))
+    if fn is None or src is None or src.dtype != np.dtype("uint8"):
+        return None
+    if src.ndim == 2:
+        h, w = src.shape
+        ch = 1
+    elif src.ndim == 3 and src.shape[2] in (1, 3):
+        h, w, ch = src.shape
+    else:
+        return None
+    src_c = np.require(src, requirements=["C", "A"])
+    out = _C_FLOAT(0.0)
+    if fn(src_c.ctypes.data, w, h, ch, 1, ctypes.byref(out)) != 0:
+        return None
+    return float(out.value)

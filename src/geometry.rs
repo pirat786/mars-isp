@@ -135,6 +135,211 @@ fn bilinear_u8_fast(
 }
 
 #[inline(always)]
+fn cubic_weights(t: f32) -> [f32; 4] {
+    let a = -0.5f32;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        a * (t3 - 2.0 * t2 + t),
+        (a + 2.0) * t3 - (a + 3.0) * t2 + 1.0,
+        -(a + 2.0) * t3 + (2.0 * a + 3.0) * t2 - a * t,
+        a * (t2 - t3),
+    ]
+}
+
+const CUBIC_LUT_Q10: [[i32; 4]; 1024] = {
+    let mut tab = [[0_i32; 4]; 1024];
+    let s = 1024_i64;
+    let den = 2 * s * s;
+    let mut k = 0_usize;
+    while k < 1024 {
+        let u = k as i64;
+        let su = s - u;
+        let w0 = ((-u * su * su) / den) as i32;
+        let w1 = ((2 * s * s * s - 5 * s * u * u + 3 * u * u * u) / den) as i32;
+        let w2 = ((u * (s * s + 4 * s * u - 3 * u * u)) / den) as i32;
+        let w3 = (-(u * u * su) / den) as i32;
+        let sum = w0 + w1 + w2 + w3;
+        tab[k] = [w0, w1 + (1024 - sum), w2, w3];
+        k += 1;
+    }
+    tab
+};
+
+#[inline(always)]
+fn bicubic_u8_fast(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    ch: usize,
+    fx: f32,
+    fy: f32,
+    out: &mut [u8],
+) {
+    if !(fx >= 0.0 && fy >= 0.0 && fx <= (sw - 1) as f32 && fy <= (sh - 1) as f32) {
+        out.fill(0);
+        return;
+    }
+    let qx = (fx * 1024.0 + 0.5) as usize;
+    let qy = (fy * 1024.0 + 0.5) as usize;
+    let ix = (qx >> 10).min(sw - 1);
+    let iy = (qy >> 10).min(sh - 1);
+    let wx = unsafe { CUBIC_LUT_Q10.get_unchecked(qx & 1023) };
+    let wy = unsafe { CUBIC_LUT_Q10.get_unchecked(qy & 1023) };
+
+    unsafe {
+        if ix >= 1 && ix + 2 < sw && iy >= 1 && iy + 2 < sh {
+            let stride = sw * ch;
+            let mut base = (iy - 1) * stride + (ix - 1) * ch;
+            if ch == 3 {
+                let (wx0, wx1, wx2, wx3) = (wx[0], wx[1], wx[2], wx[3]);
+                let mut a0 = 0_i32;
+                let mut a1 = 0_i32;
+                let mut a2 = 0_i32;
+                for &wyj in wy {
+                    let p = src.as_ptr().add(base);
+                    let r0 = i32::from(*p) * wx0 + i32::from(*p.add(3)) * wx1 + i32::from(*p.add(6)) * wx2 + i32::from(*p.add(9)) * wx3;
+                    let r1 = i32::from(*p.add(1)) * wx0 + i32::from(*p.add(4)) * wx1 + i32::from(*p.add(7)) * wx2 + i32::from(*p.add(10)) * wx3;
+                    let r2 = i32::from(*p.add(2)) * wx0 + i32::from(*p.add(5)) * wx1 + i32::from(*p.add(8)) * wx2 + i32::from(*p.add(11)) * wx3;
+                    a0 += r0 * wyj;
+                    a1 += r1 * wyj;
+                    a2 += r2 * wyj;
+                    base += stride;
+                }
+                let dp = out.as_mut_ptr();
+                *dp = ((a0 + (1 << 19)) >> 20).clamp(0, 255) as u8;
+                *dp.add(1) = ((a1 + (1 << 19)) >> 20).clamp(0, 255) as u8;
+                *dp.add(2) = ((a2 + (1 << 19)) >> 20).clamp(0, 255) as u8;
+                return;
+            }
+            let (wx0, wx1, wx2, wx3) = (wx[0], wx[1], wx[2], wx[3]);
+            let mut a0 = 0_i32;
+            for &wyj in wy {
+                let p = src.as_ptr().add(base);
+                let r0 = i32::from(*p) * wx0 + i32::from(*p.add(1)) * wx1 + i32::from(*p.add(2)) * wx2 + i32::from(*p.add(3)) * wx3;
+                a0 += r0 * wyj;
+                base += stride;
+            }
+            *out.get_unchecked_mut(0) = ((a0 + (1 << 19)) >> 20).clamp(0, 255) as u8;
+            return;
+        }
+
+        let xs = [
+            ix.saturating_sub(1),
+            ix,
+            (ix + 1).min(sw - 1),
+            (ix + 2).min(sw - 1),
+        ];
+        let mut acc = [0_i32; 3];
+        for (j, &wyj) in wy.iter().enumerate() {
+            let y = (iy as isize + j as isize - 1).clamp(0, sh as isize - 1) as usize;
+            let row = y * sw * ch;
+            let mut r_acc = [0_i32; 3];
+            for (i, &wxi) in wx.iter().enumerate() {
+                let idx = row + xs[i] * ch;
+                for c in 0..ch {
+                    r_acc[c] += i32::from(*src.get_unchecked(idx + c)) * wxi;
+                }
+            }
+            for c in 0..ch {
+                acc[c] += r_acc[c] * wyj;
+            }
+        }
+        for c in 0..ch {
+            *out.get_unchecked_mut(c) = ((acc[c] + (1 << 19)) >> 20).clamp(0, 255) as u8;
+        }
+    }
+}
+
+#[inline(always)]
+fn bicubic_sample<T: GeoSample>(
+    src: &[T],
+    sw: usize,
+    sh: usize,
+    ch: usize,
+    fx: f32,
+    fy: f32,
+    out: &mut [T],
+) {
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    if !(fx >= 0.0 && fy >= 0.0 && fx <= max_x && fy <= max_y) {
+        out.fill(T::default());
+        return;
+    }
+    let ix = fx.floor() as isize;
+    let iy = fy.floor() as isize;
+    let wx = cubic_weights(fx - ix as f32);
+    let wy = cubic_weights(fy - iy as f32);
+
+    unsafe {
+        if ix >= 1 && ix + 2 < sw as isize && iy >= 1 && iy + 2 < sh as isize {
+            let x0 = (ix - 1) as usize;
+            let y0 = (iy - 1) as usize;
+            let stride = sw * ch;
+            let mut base = y0 * stride + x0 * ch;
+            if ch == 3 {
+                let mut a0 = 0.0f32;
+                let mut a1 = 0.0f32;
+                let mut a2 = 0.0f32;
+                let wx0 = wx[0];
+                let wx1 = wx[1];
+                let wx2 = wx[2];
+                let wx3 = wx[3];
+                for &wyj in &wy {
+                    let p = src.as_ptr().add(base);
+                    let r0 = (*p).to_f32() * wx0 + (*p.add(3)).to_f32() * wx1 + (*p.add(6)).to_f32() * wx2 + (*p.add(9)).to_f32() * wx3;
+                    let r1 = (*p.add(1)).to_f32() * wx0 + (*p.add(4)).to_f32() * wx1 + (*p.add(7)).to_f32() * wx2 + (*p.add(10)).to_f32() * wx3;
+                    let r2 = (*p.add(2)).to_f32() * wx0 + (*p.add(5)).to_f32() * wx1 + (*p.add(8)).to_f32() * wx2 + (*p.add(11)).to_f32() * wx3;
+                    a0 += r0 * wyj;
+                    a1 += r1 * wyj;
+                    a2 += r2 * wyj;
+                    base += stride;
+                }
+                *out.get_unchecked_mut(0) = T::from_f32(a0);
+                *out.get_unchecked_mut(1) = T::from_f32(a1);
+                *out.get_unchecked_mut(2) = T::from_f32(a2);
+                return;
+            }
+            let mut acc = 0.0f32;
+            for &wyj in &wy {
+                let p = src.as_ptr().add(base);
+                let r = (*p).to_f32() * wx[0] + (*p.add(1)).to_f32() * wx[1] + (*p.add(2)).to_f32() * wx[2] + (*p.add(3)).to_f32() * wx[3];
+                acc += r * wyj;
+                base += stride;
+            }
+            *out.get_unchecked_mut(0) = T::from_f32(acc);
+            return;
+        }
+
+        let xs = [
+            (ix - 1).clamp(0, sw as isize - 1) as usize,
+            ix.clamp(0, sw as isize - 1) as usize,
+            (ix + 1).clamp(0, sw as isize - 1) as usize,
+            (ix + 2).clamp(0, sw as isize - 1) as usize,
+        ];
+        let mut acc = [0.0f32; 3];
+        for (j, &wyj) in wy.iter().enumerate() {
+            let y = (iy + j as isize - 1).clamp(0, sh as isize - 1) as usize;
+            let row = y * sw * ch;
+            let mut r_acc = [0.0f32; 3];
+            for (i, &wxi) in wx.iter().enumerate() {
+                let idx = row + xs[i] * ch;
+                for c in 0..ch {
+                    r_acc[c] += src.get_unchecked(idx + c).to_f32() * wxi;
+                }
+            }
+            for c in 0..ch {
+                acc[c] += r_acc[c] * wyj;
+            }
+        }
+        for c in 0..ch {
+            *out.get_unchecked_mut(c) = T::from_f32(acc[c]);
+        }
+    }
+}
+
+#[inline(always)]
 fn sample_nearest<T: GeoSample>(
     src: &[T],
     sw: usize,
@@ -206,7 +411,11 @@ fn remap_typed<T: GeoSample>(
                 if interp == 0 {
                     sample_nearest(src, sw, sh, ch, mx_row[x], my_row[x], border_mode, border_val, px);
                 } else if let (Some(fx), Some(fy)) = (map_coord(mx_row[x], sw, border_mode), map_coord(my_row[x], sh, border_mode)) {
-                    bilinear_sample(src, sw, sh, ch, fx, fy, px);
+                    if interp == 2 {
+                        bicubic_sample(src, sw, sh, ch, fx, fy, px);
+                    } else {
+                        bilinear_sample(src, sw, sh, ch, fx, fy, px);
+                    }
                 } else {
                     px.fill(border_val);
                 }
@@ -259,6 +468,18 @@ pub unsafe extern "C" fn mars_isp_remap_v1(
                         let my_row = &my[y * dw..(y + 1) * dw];
                         for x in 0..dw {
                             bilinear_u8_fast(s, sw, sh, channels, mx_row[x], my_row[x], &mut dr[x * channels..(x + 1) * channels]);
+                        }
+                    }
+                });
+            } else if interp == 2 && border_mode == 0 && bv == 0 {
+                let d_row = dw * channels;
+                parallel_rows_mut(d, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+                    for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                        let y = y0 + dy;
+                        let mx_row = &mx[y * dw..(y + 1) * dw];
+                        let my_row = &my[y * dw..(y + 1) * dw];
+                        for x in 0..dw {
+                            bicubic_u8_fast(s, sw, sh, channels, mx_row[x], my_row[x], &mut dr[x * channels..(x + 1) * channels]);
                         }
                     }
                 });
@@ -317,6 +538,11 @@ fn polar_unwrap_typed<T: GeoSample>(
                 let px = &mut row[x * ch..(x + 1) * ch];
                 if interp == 0 {
                     sample_nearest(src, sw, sh, ch, fx, fy, 0, border_val, px);
+                } else if interp == 2 {
+                    bicubic_sample(src, sw, sh, ch, fx, fy, px);
+                    if border_val.to_f32() != 0.0 && !(fx >= 0.0 && fy >= 0.0 && fx <= (sw - 1) as f32 && fy <= (sh - 1) as f32) {
+                        px.fill(border_val);
+                    }
                 } else {
                     bilinear_sample(src, sw, sh, ch, fx, fy, px);
                     if border_val.to_f32() != 0.0 && !(fx >= 0.0 && fy >= 0.0 && fx <= (sw - 1) as f32 && fy <= (sh - 1) as f32) {
@@ -490,6 +716,158 @@ pub unsafe extern "C" fn mars_isp_rotate_v1(
     }
 }
 
+fn resize_u8_fast(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: &mut [u8],
+    dw: usize,
+    dh: usize,
+    ch: usize,
+    area: bool,
+) {
+    let d_row = dw * ch;
+    let d_pixels = dw * dh;
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let use_area = area && dw <= sw && dh <= sh && (scale_x > 1.05 || scale_y > 1.05);
+
+    if use_area && sw == dw * 2 && sh == dh * 2 {
+        let s_row = sw * ch;
+        parallel_rows_mut(dst, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let sy = (y0 + dy) * 2;
+                let r0 = &src[sy * s_row..(sy + 1) * s_row];
+                let r1 = &src[(sy + 1) * s_row..(sy + 2) * s_row];
+                if ch == 3 {
+                    for x in 0..dw {
+                        let sx = x * 6;
+                        let dx = x * 3;
+                        for c in 0..3 {
+                            let s = u32::from(r0[sx + c])
+                                + u32::from(r0[sx + 3 + c])
+                                + u32::from(r1[sx + c])
+                                + u32::from(r1[sx + 3 + c]);
+                            dr[dx + c] = ((s + 2) >> 2) as u8;
+                        }
+                    }
+                } else {
+                    for x in 0..dw {
+                        let sx = x * 2;
+                        let s = u32::from(r0[sx])
+                            + u32::from(r0[sx + 1])
+                            + u32::from(r1[sx])
+                            + u32::from(r1[sx + 1]);
+                        dr[x] = ((s + 2) >> 2) as u8;
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    if use_area {
+        let x_spans: Vec<(usize, usize)> = (0..dw)
+            .map(|x| {
+                let sx0 = (x as f32 * scale_x) as usize;
+                let sx1 = (((x + 1) as f32 * scale_x).ceil() as usize).min(sw).max(sx0 + 1);
+                (sx0, sx1)
+            })
+            .collect();
+        parallel_rows_mut(dst, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let y = y0 + dy;
+                let sy0 = (y as f32 * scale_y) as usize;
+                let sy1 = (((y + 1) as f32 * scale_y).ceil() as usize).min(sh).max(sy0 + 1);
+                let h_cnt = (sy1 - sy0) as u32;
+                for (x, &(sx0, sx1)) in x_spans.iter().enumerate() {
+                    let cnt = h_cnt * (sx1 - sx0) as u32;
+                    let inv_q16 = (65536 + (cnt >> 1)) / cnt;
+                    let mut acc = [0u32; 3];
+                    unsafe {
+                        for sy in sy0..sy1 {
+                            let rbase = sy * sw * ch;
+                            for sx in sx0..sx1 {
+                                let idx = rbase + sx * ch;
+                                if ch == 3 {
+                                    acc[0] += u32::from(*src.get_unchecked(idx));
+                                    acc[1] += u32::from(*src.get_unchecked(idx + 1));
+                                    acc[2] += u32::from(*src.get_unchecked(idx + 2));
+                                } else {
+                                    acc[0] += u32::from(*src.get_unchecked(idx));
+                                }
+                            }
+                        }
+                        let dp = dr.as_mut_ptr().add(x * ch);
+                        for c in 0..ch {
+                            *dp.add(c) = ((acc[c] * inv_q16 + 32768) >> 16).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        let x_tabs: Vec<(usize, usize, u32, u32)> = (0..dw)
+            .map(|x| {
+                let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = fx as usize;
+                let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 };
+                let tx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
+                (x0 * ch, x1 * ch, 256 - tx, tx)
+            })
+            .collect();
+        parallel_rows_mut(dst, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let fy = (((y0 + dy) as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+                let y_idx = fy as usize;
+                let y1 = if y_idx + 1 < sh { y_idx + 1 } else { y_idx };
+                let ty = ((fy - y_idx as f32) * 256.0 + 0.5) as i32;
+                let r0 = y_idx * sw * ch;
+                let r1 = y1 * sw * ch;
+                unsafe {
+                    if ch == 3 {
+                        let p0_base = src.as_ptr().add(r0);
+                        let p1_base = src.as_ptr().add(r1);
+                        let dp_base = dr.as_mut_ptr();
+                        for (x, &(xo0, xo1, _ix, tx)) in x_tabs.iter().enumerate() {
+                            let tx_i = tx as i32;
+                            let p00 = p0_base.add(xo0);
+                            let p10 = p0_base.add(xo1);
+                            let p01 = p1_base.add(xo0);
+                            let p11 = p1_base.add(xo1);
+                            let dp = dp_base.add(x * 3);
+
+                            let a0 = (i32::from(*p00) << 8) + (i32::from(*p10) - i32::from(*p00)) * tx_i;
+                            let b0 = (i32::from(*p01) << 8) + (i32::from(*p11) - i32::from(*p01)) * tx_i;
+                            *dp = ((a0 + ((b0 - a0) * ty >> 8) + 128) >> 8) as u8;
+
+                            let a1 = (i32::from(*p00.add(1)) << 8) + (i32::from(*p10.add(1)) - i32::from(*p00.add(1))) * tx_i;
+                            let b1 = (i32::from(*p01.add(1)) << 8) + (i32::from(*p11.add(1)) - i32::from(*p01.add(1))) * tx_i;
+                            *dp.add(1) = ((a1 + ((b1 - a1) * ty >> 8) + 128) >> 8) as u8;
+
+                            let a2 = (i32::from(*p00.add(2)) << 8) + (i32::from(*p10.add(2)) - i32::from(*p00.add(2))) * tx_i;
+                            let b2 = (i32::from(*p01.add(2)) << 8) + (i32::from(*p11.add(2)) - i32::from(*p01.add(2))) * tx_i;
+                            *dp.add(2) = ((a2 + ((b2 - a2) * ty >> 8) + 128) >> 8) as u8;
+                        }
+                    } else {
+                        let p0_base = src.as_ptr().add(r0);
+                        let p1_base = src.as_ptr().add(r1);
+                        let dp_base = dr.as_mut_ptr();
+                        for (x, &(xo0, xo1, _ix, tx)) in x_tabs.iter().enumerate() {
+                            let tx_i = tx as i32;
+                            let a = (i32::from(*p0_base.add(xo0)) << 8)
+                                + (i32::from(*p0_base.add(xo1)) - i32::from(*p0_base.add(xo0))) * tx_i;
+                            let b = (i32::from(*p1_base.add(xo0)) << 8)
+                                + (i32::from(*p1_base.add(xo1)) - i32::from(*p1_base.add(xo0))) * tx_i;
+                            *dp_base.add(x) = ((a + ((b - a) * ty >> 8) + 128) >> 8) as u8;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
 fn resize_typed<T: GeoSample>(
     src: &[T],
     sw: usize,
@@ -573,7 +951,7 @@ pub unsafe extern "C" fn mars_isp_resize_v1(
         1 if s_samples <= isize::MAX as usize && d_samples <= isize::MAX as usize => {
             let s = unsafe { core::slice::from_raw_parts(src, s_samples) };
             let d = unsafe { core::slice::from_raw_parts_mut(dst, d_samples) };
-            resize_typed(s, sw, sh, d, dw, dh, channels, area);
+            resize_u8_fast(s, sw, sh, d, dw, dh, channels, area);
             0
         }
         2 if s_samples <= isize::MAX as usize / 2 && d_samples <= isize::MAX as usize / 2
