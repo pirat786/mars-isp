@@ -20,14 +20,20 @@ jobs:
       - run: python -m pip install --upgrade pip numpy pytest
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - name: Run Python tests
+      - name: Run Python tests and build Windows wheel
         run: |
           Copy-Item -Force target\release\call_camera_isp.dll mars_isp\call_camera_isp.dll
           python -m pytest tests -q
+          python -m pip install --upgrade wheel
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item -Force target\release\call_camera_isp.dll dist-win\call_camera_isp.dll
+          python -m pip wheel --no-deps --wheel-dir dist-win .
+          $whl = (Get-ChildItem dist-win\*.whl)[0].FullName
+          python -m wheel tags --platform-tag win_amd64 --remove $whl
       - uses: actions/upload-artifact@v4
         with:
           name: mars-isp-windows-x86_64
-          path: target/release/call_camera_isp.dll
+          path: dist-win/*
 
   test-and-build-linux:
     runs-on: ubuntu-latest
@@ -43,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
-      - run: python -m pip install --upgrade pip numpy pytest
+      - run: python -m pip install --upgrade pip numpy pytest wheel
       - run: cargo test --locked
       - run: cargo build --locked --release
       - name: Run Python tests (x86_64)
@@ -54,14 +60,30 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --locked --release --target aarch64-unknown-linux-gnu
+      - name: Build Linux wheels (x86_64 and aarch64)
+        run: |
+          rm -f mars_isp/*.dll mars_isp/*.so mars_isp/*.dylib
+          mkdir -p dist-x86_64 dist-aarch64
+
+          cp target/release/libcall_camera_isp.so mars_isp/libcall_camera_isp.so
+          rm -rf build
+          python -m pip wheel --no-deps --wheel-dir dist-x86_64 .
+          python -m wheel tags --platform-tag manylinux_2_17_x86_64 --remove dist-x86_64/*.whl
+          cp target/release/libcall_camera_isp.so dist-x86_64/libcall_camera_isp-linux-x86_64.so
+
+          cp target/aarch64-unknown-linux-gnu/release/libcall_camera_isp.so mars_isp/libcall_camera_isp.so
+          rm -rf build
+          python -m pip wheel --no-deps --wheel-dir dist-aarch64 .
+          python -m wheel tags --platform-tag manylinux_2_31_aarch64 --remove dist-aarch64/*.whl
+          cp target/aarch64-unknown-linux-gnu/release/libcall_camera_isp.so dist-aarch64/libcall_camera_isp-linux-aarch64.so
       - uses: actions/upload-artifact@v4
         with:
           name: mars-isp-linux-x86_64
-          path: target/release/libcall_camera_isp.so
+          path: dist-x86_64/*
       - uses: actions/upload-artifact@v4
         with:
           name: mars-isp-linux-aarch64
-          path: target/aarch64-unknown-linux-gnu/release/libcall_camera_isp.so
+          path: dist-aarch64/*
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -76,6 +98,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/mars-isp-windows-x86_64/call_camera_isp.dll
-            artifacts/mars-isp-linux-x86_64/libcall_camera_isp.so
-            artifacts/mars-isp-linux-aarch64/libcall_camera_isp.so
+            artifacts/mars-isp-windows-x86_64/*
+            artifacts/mars-isp-linux-x86_64/*
+            artifacts/mars-isp-linux-aarch64/*

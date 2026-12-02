@@ -117,7 +117,36 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 
 ---
 
-## Сборка и подключение (Installation & Usage)
+## Установка (1 команда через `pip`)
+
+Готовые бинарные колёса (`.whl` с уже встроенными `call_camera_isp.dll` / `libcall_camera_isp.so`, без необходимости ставить Rust/Cargo) публикуются в [GitHub Releases](https://github.com/pirat786/mars-isp/releases):
+
+- **Windows (x86_64):**
+  ```powershell
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.5.0/mars_isp-0.5.0-py3-none-win_amd64.whl
+  ```
+- **Linux (x86_64):**
+  ```sh
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.5.0/mars_isp-0.5.0-py3-none-manylinux_2_17_x86_64.whl
+  ```
+- **Raspberry Pi / Linux (ARM64, `aarch64`):**
+  ```sh
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.5.0/mars_isp-0.5.0-py3-none-manylinux_2_31_aarch64.whl
+  ```
+
+Проверка после установки:
+
+```python
+import mars_isp
+
+print(mars_isp.available())    # True
+print(mars_isp.abi_version())  # версия C ABI (3)
+print(mars_isp.discover())     # [(id, protocol, serial), ...] либо None
+```
+
+---
+
+## Сборка из исходников (Development Build)
 
 В окружении проекта установите пакет и соберите нативную библиотеку:
 
