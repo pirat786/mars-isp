@@ -181,6 +181,29 @@ with backend.Camera.new(backend.get_device_id(0)) as camera:
 - Для настройки Mars: `camera.pick_capture_format(prefer_10bit=True/False)`, `camera.apply_capture_controls(shutter=10000, gain=1.0)`, `camera.apply_normalized_roi((x0, y0, x1, y1))`.
 - Тест со встроенной камерой Aravis на Linux: `MARS_ISP_TEST_FAKE_ARAVIS=1 python -m unittest discover -s tests`.
 
-### Кодирование JPEG (Linux)
+### Кодирование JPEG и PNG (Linux)
 
-`encode_jpeg(frame, quality=70, bgr=False, full_chroma=False)` использует системную `libturbojpeg.so.0` (4:2:0 для превью, 4:4:4 при `full_chroma=True`).
+- `encode_jpeg(frame, quality=70, bgr=False, full_chroma=False)` использует системную `libturbojpeg.so.0` (4:2:0 для превью, 4:4:4 при `full_chroma=True`).
+- `encode_png(frame, level=1)` выполняет параллельную фильтрацию строк (`Sub`) и многопоточное deflate-сжатие через системную `libz.so.1` для `RGB8` и `RGB16`.
+
+### Дополнительные функции и декларативный `IspPipeline`
+
+Любой этап можно вызывать отдельно или собрать в единый настраиваемый конвейер через `IspPipeline`:
+
+- `auto_wb_lift(rgb, matrix, white_level, use_ccm=True, gains=None, ring=(0.32, 0.78), chroma_max=0.22, target_med=0.16)` — расчёт автобаланса белого (по кольцу fisheye или всему кадру при `ring=(0.0, 1.0)`) и усиления тёмных кадров.
+- `neutralize_clipped(rgb, white_level, gains)` — нейтрализация пересвеченных пикселей матрицы.
+- `flip_rgb(frame, hflip=False, vflip=False)` — многопоточное отражение `RGB8`/`RGB16`.
+
+```python
+from mars_isp import IspPipeline
+
+pipe = IspPipeline(
+    raw_steps=("hotpix", "dpc"),        # любой порядок или () для пропуска
+    demosaic="rcd",                      # ea | malvar5x5 | rcd | ahd
+    ring=(0.0, 1.0),                     # (0.0, 1.0) = весь кадр; (0.32, 0.78) = fisheye-кольцо
+    post_steps=("chroma_nr", "defringe"),
+    linear_hook=lambda rgb: rgb,         # свой фильтр до sRGB LUT
+    post_hook=lambda img: img,           # свой фильтр после sRGB
+)
+rgb = pipe.run(raw_bayer, pattern="RGGB", white_level=1023.0)
+```
