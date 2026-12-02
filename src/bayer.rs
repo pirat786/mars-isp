@@ -21,6 +21,20 @@ pub(crate) trait Sample: Copy + Default + Send + Sync {
     ) -> usize {
         0
     }
+    fn malvar_row_simd(
+        _r_m2: &[Self],
+        _r_m1: &[Self],
+        _r_0: &[Self],
+        _r_p1: &[Self],
+        _r_p2: &[Self],
+        _out_row: &mut [Self],
+        _width: usize,
+        _red_row: bool,
+        _first_is_green: bool,
+        _use_simd: bool,
+    ) -> usize {
+        0
+    }
 }
 
 impl Sample for u8 {
@@ -61,6 +75,30 @@ impl Sample for u8 {
         #[cfg(not(any(all(target_arch = "x86_64", not(target_os = "android")), target_arch = "aarch64")))]
         0
     }
+    #[inline(always)]
+    fn malvar_row_simd(
+        r_m2: &[Self],
+        r_m1: &[Self],
+        r_0: &[Self],
+        r_p1: &[Self],
+        r_p2: &[Self],
+        out_row: &mut [Self],
+        width: usize,
+        red_row: bool,
+        first_is_green: bool,
+        use_simd: bool,
+    ) -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        if use_simd && width >= 12 {
+            return unsafe { malvar_row_u8_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if width >= 8 {
+            return unsafe { malvar_row_u8_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
+        }
+        let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green, use_simd);
+        0
+    }
 }
 
 impl Sample for u16 {
@@ -99,6 +137,30 @@ impl Sample for u16 {
             };
         }
         #[cfg(not(any(all(target_arch = "x86_64", not(target_os = "android")), target_arch = "aarch64")))]
+        0
+    }
+    #[inline(always)]
+    fn malvar_row_simd(
+        r_m2: &[Self],
+        r_m1: &[Self],
+        r_0: &[Self],
+        r_p1: &[Self],
+        r_p2: &[Self],
+        out_row: &mut [Self],
+        width: usize,
+        red_row: bool,
+        first_is_green: bool,
+        use_simd: bool,
+    ) -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        if use_simd && width >= 12 {
+            return unsafe { malvar_row_u16_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if width >= 8 {
+            return unsafe { malvar_row_u16_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
+        }
+        let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green, use_simd);
         0
     }
 }
@@ -761,53 +823,433 @@ pub(crate) fn reflect_cfa(i: isize, len: usize) -> usize {
     }
 }
 
-#[inline(always)]
-fn malvar_inner_pairs<T: Sample, const FIRST_GREEN: bool, const RED_ROW: bool>(
-    r_m2: &[T],
-    r_m1: &[T],
-    r_0: &[T],
-    r_p1: &[T],
-    r_p2: &[T],
-    out_row: &mut [T],
-    width: usize,
-    max_val: i32,
-) {
-    let inner_len = width - 4;
-    let pairs = inner_len / 2;
-    for p in 0..pairs {
-        let x = 2 + p * 2;
-        let x2 = x + 1;
-        let (gx, cx) = if FIRST_GREEN { (x, x2) } else { (x2, x) };
 
-        let g_rgb = malvar_pixel(
-            r_m2, r_m1, r_0, r_p1, r_p2,
-            gx - 2, gx - 1, gx, gx + 1, gx + 2,
-            1, RED_ROW, max_val,
-        );
-        let c_color = if RED_ROW { 0 } else { 2 };
-        let c_rgb = malvar_pixel(
-            r_m2, r_m1, r_0, r_p1, r_p2,
-            cx - 2, cx - 1, cx, cx + 1, cx + 2,
-            c_color, RED_ROW, max_val,
-        );
-        if FIRST_GREEN {
-            out_row[x * 3..x * 3 + 3].copy_from_slice(&g_rgb);
-            out_row[x2 * 3..x2 * 3 + 3].copy_from_slice(&c_rgb);
-        } else {
-            out_row[x * 3..x * 3 + 3].copy_from_slice(&c_rgb);
-            out_row[x2 * 3..x2 * 3 + 3].copy_from_slice(&g_rgb);
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn malvar_row_u16_avx2(
+    r_m2: &[u16],
+    r_m1: &[u16],
+    r_0: &[u16],
+    r_p1: &[u16],
+    r_p2: &[u16],
+    out_row: &mut [u16],
+    width: usize,
+    red_row: bool,
+    first_is_green: bool,
+) -> usize {
+    use core::arch::x86_64::*;
+    let inner = width - 4;
+    let chunks = inner / 8;
+    let chroma_mask = if first_is_green {
+        _mm256_setr_epi32(0, -1, 0, -1, 0, -1, 0, -1)
+    } else {
+        _mm256_setr_epi32(-1, 0, -1, 0, -1, 0, -1, 0)
+    };
+    let zero = _mm256_setzero_si256();
+    let max_v = _mm256_set1_epi32(65535);
+    let eight = _mm256_set1_epi32(8);
+
+    #[inline(always)]
+    unsafe fn load8_u16(ptr: *const u16) -> __m256i {
+        unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.cast::<__m128i>())) }
+    }
+
+    for k in 0..chunks {
+        let x = 2 + k * 8;
+        unsafe {
+            let c = load8_u16(r_0.as_ptr().add(x));
+            let u = load8_u16(r_m1.as_ptr().add(x));
+            let d = load8_u16(r_p1.as_ptr().add(x));
+            let l = load8_u16(r_0.as_ptr().add(x - 1));
+            let r = load8_u16(r_0.as_ptr().add(x + 1));
+            let uu = load8_u16(r_m2.as_ptr().add(x));
+            let dd = load8_u16(r_p2.as_ptr().add(x));
+            let ll = load8_u16(r_0.as_ptr().add(x - 2));
+            let rr = load8_u16(r_0.as_ptr().add(x + 2));
+            let ul = load8_u16(r_m1.as_ptr().add(x - 1));
+            let ur = load8_u16(r_m1.as_ptr().add(x + 1));
+            let bl = load8_u16(r_p1.as_ptr().add(x - 1));
+            let br = load8_u16(r_p1.as_ptr().add(x + 1));
+
+            let ud = _mm256_add_epi32(u, d);
+            let lr = _mm256_add_epi32(l, r);
+            let uudd = _mm256_add_epi32(uu, dd);
+            let llrr = _mm256_add_epi32(ll, rr);
+            let cross = _mm256_add_epi32(uudd, llrr);
+            let diag = _mm256_add_epi32(_mm256_add_epi32(ul, ur), _mm256_add_epi32(bl, br));
+
+            let g_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_add_epi32(_mm256_slli_epi32::<2>(_mm256_add_epi32(ud, lr)), _mm256_slli_epi32::<3>(c)),
+                    _mm256_slli_epi32::<1>(cross),
+                ),
+                eight,
+            ));
+            let o_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_add_epi32(_mm256_slli_epi32::<2>(diag), _mm256_mullo_epi32(c, _mm256_set1_epi32(12))),
+                    _mm256_mullo_epi32(cross, _mm256_set1_epi32(3)),
+                ),
+                eight,
+            ));
+            let ten_c = _mm256_mullo_epi32(c, _mm256_set1_epi32(10));
+            let h_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(lr)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, uudd)),
+                    ),
+                    llrr,
+                ),
+                eight,
+            ));
+            let v_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(ud)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, llrr)),
+                    ),
+                    uudd,
+                ),
+                eight,
+            ));
+
+            let g = _mm256_min_epi32(_mm256_max_epi32(_mm256_blendv_epi8(c, g_at_c, chroma_mask), zero), max_v);
+            let (rv, bv) = if red_row {
+                (_mm256_blendv_epi8(h_val, c, chroma_mask), _mm256_blendv_epi8(v_val, o_at_c, chroma_mask))
+            } else {
+                (_mm256_blendv_epi8(v_val, o_at_c, chroma_mask), _mm256_blendv_epi8(h_val, c, chroma_mask))
+            };
+            let r_cl = _mm256_min_epi32(_mm256_max_epi32(rv, zero), max_v);
+            let b_cl = _mm256_min_epi32(_mm256_max_epi32(bv, zero), max_v);
+
+            let mut r_arr = [0i32; 8];
+            let mut g_arr = [0i32; 8];
+            let mut b_arr = [0i32; 8];
+            _mm256_storeu_si256(r_arr.as_mut_ptr().cast::<__m256i>(), r_cl);
+            _mm256_storeu_si256(g_arr.as_mut_ptr().cast::<__m256i>(), g);
+            _mm256_storeu_si256(b_arr.as_mut_ptr().cast::<__m256i>(), b_cl);
+            let dst = out_row.as_mut_ptr().add(x * 3);
+            for i in 0..8 {
+                *dst.add(i * 3) = r_arr[i] as u16;
+                *dst.add(i * 3 + 1) = g_arr[i] as u16;
+                *dst.add(i * 3 + 2) = b_arr[i] as u16;
+            }
         }
     }
-    if inner_len % 2 == 1 {
-        let x = width - 3;
-        let color = if FIRST_GREEN { 1 } else if RED_ROW { 0 } else { 2 };
-        let rgb = malvar_pixel(
-            r_m2, r_m1, r_0, r_p1, r_p2,
-            x - 2, x - 1, x, x + 1, x + 2,
-            color, RED_ROW, max_val,
-        );
-        out_row[x * 3..x * 3 + 3].copy_from_slice(&rgb);
+    chunks * 8
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn malvar_row_u8_avx2(
+    r_m2: &[u8],
+    r_m1: &[u8],
+    r_0: &[u8],
+    r_p1: &[u8],
+    r_p2: &[u8],
+    out_row: &mut [u8],
+    width: usize,
+    red_row: bool,
+    first_is_green: bool,
+) -> usize {
+    use core::arch::x86_64::*;
+    let inner = width - 4;
+    let chunks = inner / 8;
+    let chroma_mask = if first_is_green {
+        _mm256_setr_epi32(0, -1, 0, -1, 0, -1, 0, -1)
+    } else {
+        _mm256_setr_epi32(-1, 0, -1, 0, -1, 0, -1, 0)
+    };
+    let zero = _mm256_setzero_si256();
+    let max_v = _mm256_set1_epi32(255);
+    let eight = _mm256_set1_epi32(8);
+
+    #[inline(always)]
+    unsafe fn load8_u8(ptr: *const u8) -> __m256i {
+        unsafe { _mm256_cvtepu8_epi32(_mm_loadl_epi64(ptr.cast::<__m128i>())) }
     }
+
+    for k in 0..chunks {
+        let x = 2 + k * 8;
+        unsafe {
+            let c = load8_u8(r_0.as_ptr().add(x));
+            let u = load8_u8(r_m1.as_ptr().add(x));
+            let d = load8_u8(r_p1.as_ptr().add(x));
+            let l = load8_u8(r_0.as_ptr().add(x - 1));
+            let r = load8_u8(r_0.as_ptr().add(x + 1));
+            let uu = load8_u8(r_m2.as_ptr().add(x));
+            let dd = load8_u8(r_p2.as_ptr().add(x));
+            let ll = load8_u8(r_0.as_ptr().add(x - 2));
+            let rr = load8_u8(r_0.as_ptr().add(x + 2));
+            let ul = load8_u8(r_m1.as_ptr().add(x - 1));
+            let ur = load8_u8(r_m1.as_ptr().add(x + 1));
+            let bl = load8_u8(r_p1.as_ptr().add(x - 1));
+            let br = load8_u8(r_p1.as_ptr().add(x + 1));
+
+            let ud = _mm256_add_epi32(u, d);
+            let lr = _mm256_add_epi32(l, r);
+            let uudd = _mm256_add_epi32(uu, dd);
+            let llrr = _mm256_add_epi32(ll, rr);
+            let cross = _mm256_add_epi32(uudd, llrr);
+            let diag = _mm256_add_epi32(_mm256_add_epi32(ul, ur), _mm256_add_epi32(bl, br));
+
+            let g_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_add_epi32(_mm256_slli_epi32::<2>(_mm256_add_epi32(ud, lr)), _mm256_slli_epi32::<3>(c)),
+                    _mm256_slli_epi32::<1>(cross),
+                ),
+                eight,
+            ));
+            let o_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_add_epi32(_mm256_slli_epi32::<2>(diag), _mm256_mullo_epi32(c, _mm256_set1_epi32(12))),
+                    _mm256_mullo_epi32(cross, _mm256_set1_epi32(3)),
+                ),
+                eight,
+            ));
+            let ten_c = _mm256_mullo_epi32(c, _mm256_set1_epi32(10));
+            let h_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(lr)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, uudd)),
+                    ),
+                    llrr,
+                ),
+                eight,
+            ));
+            let v_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(ud)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, llrr)),
+                    ),
+                    uudd,
+                ),
+                eight,
+            ));
+
+            let g = _mm256_min_epi32(_mm256_max_epi32(_mm256_blendv_epi8(c, g_at_c, chroma_mask), zero), max_v);
+            let (rv, bv) = if red_row {
+                (_mm256_blendv_epi8(h_val, c, chroma_mask), _mm256_blendv_epi8(v_val, o_at_c, chroma_mask))
+            } else {
+                (_mm256_blendv_epi8(v_val, o_at_c, chroma_mask), _mm256_blendv_epi8(h_val, c, chroma_mask))
+            };
+            let r_cl = _mm256_min_epi32(_mm256_max_epi32(rv, zero), max_v);
+            let b_cl = _mm256_min_epi32(_mm256_max_epi32(bv, zero), max_v);
+
+            let mut r_arr = [0i32; 8];
+            let mut g_arr = [0i32; 8];
+            let mut b_arr = [0i32; 8];
+            _mm256_storeu_si256(r_arr.as_mut_ptr().cast::<__m256i>(), r_cl);
+            _mm256_storeu_si256(g_arr.as_mut_ptr().cast::<__m256i>(), g);
+            _mm256_storeu_si256(b_arr.as_mut_ptr().cast::<__m256i>(), b_cl);
+            let dst = out_row.as_mut_ptr().add(x * 3);
+            for i in 0..8 {
+                *dst.add(i * 3) = r_arr[i] as u8;
+                *dst.add(i * 3 + 1) = g_arr[i] as u8;
+                *dst.add(i * 3 + 2) = b_arr[i] as u8;
+            }
+        }
+    }
+    chunks * 8
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn malvar_row_u16_neon(
+    r_m2: &[u16],
+    r_m1: &[u16],
+    r_0: &[u16],
+    r_p1: &[u16],
+    r_p2: &[u16],
+    out_row: &mut [u16],
+    width: usize,
+    red_row: bool,
+    first_is_green: bool,
+) -> usize {
+    use core::arch::aarch64::*;
+    let inner = width - 4;
+    let chunks = inner / 4;
+    let mask_arr: [u32; 4] = if first_is_green { [0, !0, 0, !0] } else { [!0, 0, !0, 0] };
+    let chroma_mask = unsafe { vld1q_u32(mask_arr.as_ptr()) };
+    let zero = unsafe { vdupq_n_s32(0) };
+    let max_v = unsafe { vdupq_n_s32(65535) };
+    let eight = unsafe { vdupq_n_s32(8) };
+
+    #[inline(always)]
+    unsafe fn load4_u16(ptr: *const u16) -> int32x4_t {
+        unsafe { vreinterpretq_s32_u32(vmovl_u16(vld1_u16(ptr))) }
+    }
+
+    for k in 0..chunks {
+        let x = 2 + k * 4;
+        unsafe {
+            let c = load4_u16(r_0.as_ptr().add(x));
+            let u = load4_u16(r_m1.as_ptr().add(x));
+            let d = load4_u16(r_p1.as_ptr().add(x));
+            let l = load4_u16(r_0.as_ptr().add(x - 1));
+            let r = load4_u16(r_0.as_ptr().add(x + 1));
+            let uu = load4_u16(r_m2.as_ptr().add(x));
+            let dd = load4_u16(r_p2.as_ptr().add(x));
+            let ll = load4_u16(r_0.as_ptr().add(x - 2));
+            let rr = load4_u16(r_0.as_ptr().add(x + 2));
+            let ul = load4_u16(r_m1.as_ptr().add(x - 1));
+            let ur = load4_u16(r_m1.as_ptr().add(x + 1));
+            let bl = load4_u16(r_p1.as_ptr().add(x - 1));
+            let br = load4_u16(r_p1.as_ptr().add(x + 1));
+
+            let ud = vaddq_s32(u, d);
+            let lr = vaddq_s32(l, r);
+            let uudd = vaddq_s32(uu, dd);
+            let llrr = vaddq_s32(ll, rr);
+            let cross = vaddq_s32(uudd, llrr);
+            let diag = vaddq_s32(vaddq_s32(ul, ur), vaddq_s32(bl, br));
+
+            let g_at_c = vshrq_n_s32::<4>(vaddq_s32(
+                vsubq_s32(vaddq_s32(vshlq_n_s32::<2>(vaddq_s32(ud, lr)), vshlq_n_s32::<3>(c)), vshlq_n_s32::<1>(cross)),
+                eight,
+            ));
+            let o_at_c = vshrq_n_s32::<4>(vaddq_s32(
+                vsubq_s32(vaddq_s32(vshlq_n_s32::<2>(diag), vmulq_n_s32(c, 12)), vmulq_n_s32(cross, 3)),
+                eight,
+            ));
+            let ten_c = vmulq_n_s32(c, 10);
+            let h_val = vshrq_n_s32::<4>(vaddq_s32(
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(lr)), vshlq_n_s32::<1>(vaddq_s32(diag, uudd))), llrr),
+                eight,
+            ));
+            let v_val = vshrq_n_s32::<4>(vaddq_s32(
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(ud)), vshlq_n_s32::<1>(vaddq_s32(diag, llrr))), uudd),
+                eight,
+            ));
+
+            let g = vminq_s32(vmaxq_s32(vbslq_s32(chroma_mask, g_at_c, c), zero), max_v);
+            let (rv, bv) = if red_row {
+                (vbslq_s32(chroma_mask, c, h_val), vbslq_s32(chroma_mask, o_at_c, v_val))
+            } else {
+                (vbslq_s32(chroma_mask, o_at_c, v_val), vbslq_s32(chroma_mask, c, h_val))
+            };
+            let r_cl = vminq_s32(vmaxq_s32(rv, zero), max_v);
+            let b_cl = vminq_s32(vmaxq_s32(bv, zero), max_v);
+
+            let mut ra = [0i32; 4];
+            let mut ga = [0i32; 4];
+            let mut ba = [0i32; 4];
+            vst1q_s32(ra.as_mut_ptr(), r_cl);
+            vst1q_s32(ga.as_mut_ptr(), g);
+            vst1q_s32(ba.as_mut_ptr(), b_cl);
+            let dst = out_row.as_mut_ptr().add(x * 3);
+            for i in 0..4 {
+                *dst.add(i * 3) = ra[i] as u16;
+                *dst.add(i * 3 + 1) = ga[i] as u16;
+                *dst.add(i * 3 + 2) = ba[i] as u16;
+            }
+        }
+    }
+    chunks * 4
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn malvar_row_u8_neon(
+    r_m2: &[u8],
+    r_m1: &[u8],
+    r_0: &[u8],
+    r_p1: &[u8],
+    r_p2: &[u8],
+    out_row: &mut [u8],
+    width: usize,
+    red_row: bool,
+    first_is_green: bool,
+) -> usize {
+    use core::arch::aarch64::*;
+    let inner = width - 4;
+    let chunks = inner / 4;
+    let mask_arr: [u32; 4] = if first_is_green { [0, !0, 0, !0] } else { [!0, 0, !0, 0] };
+    let chroma_mask = unsafe { vld1q_u32(mask_arr.as_ptr()) };
+    let zero = unsafe { vdupq_n_s32(0) };
+    let max_v = unsafe { vdupq_n_s32(255) };
+    let eight = unsafe { vdupq_n_s32(8) };
+
+    #[inline(always)]
+    unsafe fn load4_u8(ptr: *const u8) -> int32x4_t {
+        unsafe {
+            let b = [
+                i32::from(*ptr),
+                i32::from(*ptr.add(1)),
+                i32::from(*ptr.add(2)),
+                i32::from(*ptr.add(3)),
+            ];
+            vld1q_s32(b.as_ptr())
+        }
+    }
+
+    for k in 0..chunks {
+        let x = 2 + k * 4;
+        unsafe {
+            let c = load4_u8(r_0.as_ptr().add(x));
+            let u = load4_u8(r_m1.as_ptr().add(x));
+            let d = load4_u8(r_p1.as_ptr().add(x));
+            let l = load4_u8(r_0.as_ptr().add(x - 1));
+            let r = load4_u8(r_0.as_ptr().add(x + 1));
+            let uu = load4_u8(r_m2.as_ptr().add(x));
+            let dd = load4_u8(r_p2.as_ptr().add(x));
+            let ll = load4_u8(r_0.as_ptr().add(x - 2));
+            let rr = load4_u8(r_0.as_ptr().add(x + 2));
+            let ul = load4_u8(r_m1.as_ptr().add(x - 1));
+            let ur = load4_u8(r_m1.as_ptr().add(x + 1));
+            let bl = load4_u8(r_p1.as_ptr().add(x - 1));
+            let br = load4_u8(r_p1.as_ptr().add(x + 1));
+
+            let ud = vaddq_s32(u, d);
+            let lr = vaddq_s32(l, r);
+            let uudd = vaddq_s32(uu, dd);
+            let llrr = vaddq_s32(ll, rr);
+            let cross = vaddq_s32(uudd, llrr);
+            let diag = vaddq_s32(vaddq_s32(ul, ur), vaddq_s32(bl, br));
+
+            let g_at_c = vshrq_n_s32::<4>(vaddq_s32(
+                vsubq_s32(vaddq_s32(vshlq_n_s32::<2>(vaddq_s32(ud, lr)), vshlq_n_s32::<3>(c)), vshlq_n_s32::<1>(cross)),
+                eight,
+            ));
+            let o_at_c = vshrq_n_s32::<4>(vaddq_s32(
+                vsubq_s32(vaddq_s32(vshlq_n_s32::<2>(diag), vmulq_n_s32(c, 12)), vmulq_n_s32(cross, 3)),
+                eight,
+            ));
+            let ten_c = vmulq_n_s32(c, 10);
+            let h_val = vshrq_n_s32::<4>(vaddq_s32(
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(lr)), vshlq_n_s32::<1>(vaddq_s32(diag, uudd))), llrr),
+                eight,
+            ));
+            let v_val = vshrq_n_s32::<4>(vaddq_s32(
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(ud)), vshlq_n_s32::<1>(vaddq_s32(diag, llrr))), uudd),
+                eight,
+            ));
+
+            let g = vminq_s32(vmaxq_s32(vbslq_s32(chroma_mask, g_at_c, c), zero), max_v);
+            let (rv, bv) = if red_row {
+                (vbslq_s32(chroma_mask, c, h_val), vbslq_s32(chroma_mask, o_at_c, v_val))
+            } else {
+                (vbslq_s32(chroma_mask, o_at_c, v_val), vbslq_s32(chroma_mask, c, h_val))
+            };
+            let r_cl = vminq_s32(vmaxq_s32(rv, zero), max_v);
+            let b_cl = vminq_s32(vmaxq_s32(bv, zero), max_v);
+
+            let mut ra = [0i32; 4];
+            let mut ga = [0i32; 4];
+            let mut ba = [0i32; 4];
+            vst1q_s32(ra.as_mut_ptr(), r_cl);
+            vst1q_s32(ga.as_mut_ptr(), g);
+            vst1q_s32(ba.as_mut_ptr(), b_cl);
+            let dst = out_row.as_mut_ptr().add(x * 3);
+            for i in 0..4 {
+                *dst.add(i * 3) = ra[i] as u8;
+                *dst.add(i * 3 + 1) = ga[i] as u8;
+                *dst.add(i * 3 + 2) = ba[i] as u8;
+            }
+        }
+    }
+    chunks * 4
 }
 
 fn demosaic_malvar_rows<T: Sample>(
@@ -818,6 +1260,7 @@ fn demosaic_malvar_rows<T: Sample>(
     height: usize,
     colors: [usize; 4],
     max_val: i32,
+    use_simd: bool,
 ) {
     let stride = width * 3;
     let row_count = dst_rows.len() / stride;
@@ -854,11 +1297,17 @@ fn demosaic_malvar_rows<T: Sample>(
         }
 
         if width > 4 {
-            match (first_is_green, red_row) {
-                (true, true) => malvar_inner_pairs::<T, true, true>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
-                (true, false) => malvar_inner_pairs::<T, true, false>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
-                (false, true) => malvar_inner_pairs::<T, false, true>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
-                (false, false) => malvar_inner_pairs::<T, false, false>(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, max_val),
+            let done = T::malvar_row_simd(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green, use_simd);
+            if done < width - 4 {
+                let start = 2 + done;
+                for x in start..width - 2 {
+                    let rgb = malvar_pixel(
+                        r_m2, r_m1, r_0, r_p1, r_p2,
+                        x - 2, x - 1, x, x + 1, x + 2,
+                        row_colors[x % 2], red_row, max_val,
+                    );
+                    out_row[x * 3..x * 3 + 3].copy_from_slice(&rgb);
+                }
             }
         }
 
@@ -887,6 +1336,11 @@ fn demosaic_malvar<T: Sample>(
     colors: [usize; 4],
     max_val: i32,
 ) {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let use_simd = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+    let use_simd = false;
+
     let stride = width * 3;
     #[cfg(not(target_os = "android"))]
     {
@@ -902,7 +1356,7 @@ fn demosaic_malvar<T: Sample>(
                     for (t_idx, chunk) in dst.chunks_mut(rows_per * stride).enumerate() {
                         let y_start = t_idx * rows_per;
                         scope.spawn(move || {
-                            demosaic_malvar_rows(src, chunk, y_start, width, height, colors, max_val);
+                            demosaic_malvar_rows(src, chunk, y_start, width, height, colors, max_val, use_simd);
                         });
                     }
                 });
@@ -910,7 +1364,7 @@ fn demosaic_malvar<T: Sample>(
             }
         }
     }
-    demosaic_malvar_rows(src, dst, 0, width, height, colors, max_val);
+    demosaic_malvar_rows(src, dst, 0, width, height, colors, max_val, use_simd);
 }
 
 /// 5x5 Malvar-He-Cutler (HQ Linear) Bayer conversion to interleaved RGB (8- or 16-bit).
