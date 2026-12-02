@@ -39,3 +39,21 @@ def test_isp_pipeline_modular_and_hooks():
     restored = IspPipeline.from_dict(pipe.to_dict())
     assert restored.raw_steps == ("hotpix", "dpc")
     assert restored.post_steps == ("defringe", "chroma_nr", "flip")
+
+
+def test_key_registry_and_black_level():
+    import pytest
+
+    steps = mars_isp.available_steps()
+    assert "black_level" in steps["raw"]
+    assert "defringe" in steps["post"]
+    assert "malvar5x5" in steps["demosaic"]
+
+    with pytest.raises(ValueError):
+        IspPipeline(raw_steps=("unknown_step",))
+    with pytest.raises(ValueError):
+        mars_isp.apply_step(np.zeros((8, 8), dtype=np.uint16), "nonexistent")
+
+    plane = np.array([[100, 1023], [50, 500]], dtype=np.uint16)
+    res = mars_isp.apply_step(plane.copy(), "black_level", black_pct=10.0, white_level=1023.0)
+    assert res[0, 0] == 0 and res[0, 1] == 1023 and res[1, 0] == 0

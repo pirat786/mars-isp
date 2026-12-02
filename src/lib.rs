@@ -27,7 +27,8 @@ mod post;
 mod raw_extra;
 #[cfg(not(target_os = "android"))]
 pub use raw_extra::{
-    mars_isp_denoise_bayer_v1, mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1,
+    mars_isp_black_level_v1, mars_isp_denoise_bayer_v1, mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1,
+    mars_isp_sharpen_y_v1,
 };
 
 /// Return the native library ABI version (currently 3).
@@ -38,6 +39,26 @@ pub extern "C" fn mars_isp_abi_version() -> u32 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
+
+#[inline(always)]
+pub(crate) fn median9_f32(mut v: [f32; 9]) -> f32 {
+    #[inline(always)]
+    fn cs(v: &mut [f32; 9], a: usize, b: usize) {
+        let lo = v[a].min(v[b]);
+        let hi = v[a].max(v[b]);
+        v[a] = lo;
+        v[b] = hi;
+    }
+    cs(&mut v, 0, 1); cs(&mut v, 3, 4); cs(&mut v, 6, 7);
+    cs(&mut v, 1, 2); cs(&mut v, 4, 5); cs(&mut v, 7, 8);
+    cs(&mut v, 0, 1); cs(&mut v, 3, 4); cs(&mut v, 6, 7);
+    cs(&mut v, 0, 3); cs(&mut v, 3, 6); cs(&mut v, 0, 3);
+    cs(&mut v, 1, 4); cs(&mut v, 4, 7); cs(&mut v, 1, 4);
+    cs(&mut v, 2, 5); cs(&mut v, 5, 8); cs(&mut v, 2, 5);
+    cs(&mut v, 1, 3); cs(&mut v, 5, 7);
+    cs(&mut v, 2, 6); cs(&mut v, 4, 6); cs(&mut v, 2, 4);
+    v[4]
+}
 
 pub(crate) fn parallel_threads(rows: usize, pixels: usize, min_pixels: usize) -> usize {
     #[cfg(target_os = "android")]

@@ -1228,19 +1228,7 @@ impl ChromaSample for u16 {
     fn from_f32(v: f32) -> Self { (v + 0.5) as u16 }
 }
 
-#[inline(always)]
-fn median9_f32(mut v: [f32; 9]) -> f32 {
-    for i in 1..9 {
-        let key = v[i];
-        let mut j = i;
-        while j > 0 && v[j - 1] > key {
-            v[j] = v[j - 1];
-            j -= 1;
-        }
-        v[j] = key;
-    }
-    v[4]
-}
+use crate::median9_f32;
 
 fn median_and_blur_plane(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     let n = w * h;

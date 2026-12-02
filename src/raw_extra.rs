@@ -73,25 +73,7 @@ fn median8<T: Median8Sample>(mut v: [T; 8]) -> T {
     T::avg2(v[3], v[4])
 }
 
-#[inline(always)]
-fn median9_f32(mut v: [f32; 9]) -> f32 {
-    #[inline(always)]
-    fn cs(v: &mut [f32; 9], a: usize, b: usize) {
-        let lo = v[a].min(v[b]);
-        let hi = v[a].max(v[b]);
-        v[a] = lo;
-        v[b] = hi;
-    }
-    cs(&mut v, 0, 1); cs(&mut v, 3, 4); cs(&mut v, 6, 7);
-    cs(&mut v, 1, 2); cs(&mut v, 4, 5); cs(&mut v, 7, 8);
-    cs(&mut v, 0, 1); cs(&mut v, 3, 4); cs(&mut v, 6, 7);
-    cs(&mut v, 0, 3); cs(&mut v, 3, 6); cs(&mut v, 0, 3);
-    cs(&mut v, 1, 4); cs(&mut v, 4, 7); cs(&mut v, 1, 4);
-    cs(&mut v, 2, 5); cs(&mut v, 5, 8); cs(&mut v, 2, 5);
-    cs(&mut v, 1, 3); cs(&mut v, 5, 7);
-    cs(&mut v, 2, 6); cs(&mut v, 4, 6); cs(&mut v, 2, 4);
-    v[4]
-}
+use crate::median9_f32;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1268,6 +1250,64 @@ pub unsafe extern "C" fn mars_isp_lsc_mesh_v1(
     }
 }
 
+/// Subtract a percentage black-level pedestal from a 2D `u8`/`u16` plane in-place and rescale to `white_level`.
+///
+/// # Safety
+/// `buf` must be valid and aligned for `width * height * sample_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_black_level_v1(
+    buf: *mut u8,
+    width: usize,
+    height: usize,
+    black_pct: f32,
+    white_level: f32,
+    sample_bytes: usize,
+) -> i32 {
+    if buf.is_null() || width == 0 || height == 0 || !black_pct.is_finite() || !white_level.is_finite() {
+        return -1;
+    }
+    if black_pct <= 0.0 {
+        return 0;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let wl = white_level.max(1.0);
+    let pedestal = wl * (black_pct / 100.0);
+    let scale = wl / (wl - pedestal).max(1.0);
+    match sample_bytes {
+        1 if pixels <= isize::MAX as usize => {
+            let mut lut = [0u8; 256];
+            for (i, slot) in lut.iter_mut().enumerate() {
+                let v = ((i as f32 - pedestal).clamp(0.0, wl) * scale).round();
+                *slot = v.clamp(0.0, 255.0) as u8;
+            }
+            let s = unsafe { slice::from_raw_parts_mut(buf, pixels) };
+            crate::parallel_rows_mut(s, width, height, pixels, 262_144, |_, chunk| {
+                for px in chunk.iter_mut() {
+                    *px = lut[*px as usize];
+                }
+            });
+            0
+        }
+        2 if pixels <= isize::MAX as usize / size_of::<u16>() && buf.cast::<u16>().is_aligned() => {
+            let mut lut = vec![0u16; 65536];
+            for (i, slot) in lut.iter_mut().enumerate() {
+                let v = ((i as f32 - pedestal).clamp(0.0, wl) * scale).round();
+                *slot = v.clamp(0.0, 65535.0) as u16;
+            }
+            let s = unsafe { slice::from_raw_parts_mut(buf.cast::<u16>(), pixels) };
+            crate::parallel_rows_mut(s, width, height, pixels, 262_144, |_, chunk| {
+                for px in chunk.iter_mut() {
+                    *px = lut[*px as usize];
+                }
+            });
+            0
+        }
+        _ => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1321,5 +1361,13 @@ mod tests {
             assert_eq!(mars_isp_lsc_mesh_v1(bayer8.as_mut_ptr(), w, h, mesh.as_ptr(), 2, 2, 4, 1), 0);
         }
         assert_eq!(bayer8[0], 200);
+
+        let mut bl = vec![100u16, 1023, 50];
+        unsafe {
+            assert_eq!(mars_isp_black_level_v1(bl.as_mut_ptr().cast::<u8>(), 3, 1, 10.0, 1023.0, 2), 0);
+        }
+        assert_eq!(bl[0], 0);
+        assert_eq!(bl[1], 1023);
+        assert_eq!(bl[2], 0);
     }
 }

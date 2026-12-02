@@ -1,21 +1,136 @@
-"""Declarative, modular ISP pipeline for standalone mars_isp users."""
+"""Declarative, key-dispatched ISP pipeline for mars_isp."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
-import mars_isp
+from mars_isp import ops
 
 _IDENTITY_CCM = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+
+DEMOSAIC_METHODS: dict[str, str] = {
+    "ea": "Edge-aware 3x3 (fast)",
+    "malvar5x5": "Malvar-He-Cutler 5x5",
+    "rcd": "Ratio-Corrected Demosaicing",
+    "ahd": "Adaptive Homogeneity-Directed",
+}
+
+
+def _step_hotpix(work, pipe: IspPipeline, _wl: float):
+    res = ops.hotpix_cfa(work, sigma=float(pipe.hotpix_sigma))
+    return res if res is not None else work
+
+
+def _step_dpc(work, pipe: IspPipeline, wl: float):
+    res = ops.correct_defect_pixels(
+        work, wl, pipe.defect_map,
+        abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
+    )
+    return res[0] if res is not None else work
+
+
+def _step_bayer_nr(work, pipe: IspPipeline, wl: float):
+    res = ops.denoise_bayer(work, strength=float(pipe.bayer_nr_strength), white_level=wl)
+    return res if res is not None else work
+
+
+def _step_lsc_mesh(work, pipe: IspPipeline, _wl: float):
+    if pipe.lsc_mesh_data is None:
+        return work
+    res = ops.lsc_mesh(work, pipe.lsc_mesh_data)
+    return res if res is not None else work
+
+
+def _step_black_level(work, pipe: IspPipeline, wl: float):
+    if pipe.black_level_pct <= 0.0:
+        return work
+    res = ops.black_level(work, float(pipe.black_level_pct), wl)
+    return res if res is not None else work
+
+
+def _step_chroma_nr(out, pipe: IspPipeline):
+    res = ops.denoise_chroma(out, strength=int(pipe.chroma_nr_strength), gray_floor=pipe.chroma_gray_floor)
+    return res if res is not None else out
+
+
+def _step_defringe(out, pipe: IspPipeline):
+    res = ops.defringe(out, strength=float(pipe.defringe_strength))
+    return res if res is not None else out
+
+
+def _step_sharpen_y(out, pipe: IspPipeline):
+    res = ops.sharpen_y(out, amount=float(pipe.sharpen_amount), spike_thresh=float(pipe.sharpen_spike_thresh))
+    return res if res is not None else out
+
+
+def _step_mask_ring(out, pipe: IspPipeline):
+    if pipe.ring_mask is None:
+        return out
+    res = ops.mask_ring(out, *pipe.ring_mask)
+    return res if res is not None else out
+
+
+def _step_flip(out, pipe: IspPipeline):
+    if not (pipe.hflip or pipe.vflip):
+        return out
+    res = ops.flip_rgb(out, hflip=pipe.hflip, vflip=pipe.vflip)
+    return res if res is not None else out
+
+
+RAW_STEPS: dict[str, Callable[[Any, IspPipeline, float], Any]] = {
+    "hotpix": _step_hotpix,
+    "dpc": _step_dpc,
+    "bayer_nr": _step_bayer_nr,
+    "lsc_mesh": _step_lsc_mesh,
+    "black_level": _step_black_level,
+}
+
+POST_STEPS: dict[str, Callable[[Any, IspPipeline], Any]] = {
+    "chroma_nr": _step_chroma_nr,
+    "defringe": _step_defringe,
+    "sharpen_y": _step_sharpen_y,
+    "mask_ring": _step_mask_ring,
+    "flip": _step_flip,
+}
+
+_DIRECT_OPS: dict[str, Callable[..., Any]] = {
+    "black_level": ops.black_level,
+    "hotpix": ops.hotpix_cfa,
+    "dpc": ops.correct_defect_pixels,
+    "bayer_nr": ops.denoise_bayer,
+    "lsc_mesh": ops.lsc_mesh,
+    "demosaic": ops.demosaic,
+    "chroma_nr": ops.denoise_chroma,
+    "defringe": ops.defringe,
+    "sharpen_y": ops.sharpen_y,
+    "mask_ring": ops.mask_ring,
+    "radial_shade": ops.radial_shade,
+    "flip": ops.flip_rgb,
+    "neutralize_clipped": ops.neutralize_clipped,
+}
+
+
+def available_steps() -> dict[str, tuple[str, ...]]:
+    """Return available step keys grouped by stage."""
+    return {
+        "raw": tuple(RAW_STEPS),
+        "demosaic": tuple(DEMOSAIC_METHODS),
+        "post": tuple(POST_STEPS),
+        "direct": tuple(_DIRECT_OPS),
+    }
+
+
+def apply_step(buf: Any, key: str, **params: Any) -> Any:
+    """Dispatch a single ISP operation by string key."""
+    fn = _DIRECT_OPS.get(key)
+    if fn is None:
+        raise ValueError(f"Unknown ISP step {key!r}; expected one of {tuple(_DIRECT_OPS)}")
+    return fn(buf, **params)
 
 
 @dataclass
 class IspPipeline:
-    """Configurable Bayer -> RGB ISP pipeline with reorderable stages.
-
-    Any step in ``raw_steps`` or ``post_steps`` can be enabled, disabled, or reordered.
-    Custom ``linear_hook`` / ``post_hook`` callables can be injected between stages.
-    """
+    """Configurable Bayer -> RGB ISP pipeline with key-dispatched stages."""
 
     raw_steps: tuple[str, ...] = ("dpc",)
     demosaic: str = "malvar5x5"
@@ -60,6 +175,16 @@ class IspPipeline:
     linear_hook: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
     post_hook: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        for step in self.raw_steps:
+            if step not in RAW_STEPS:
+                raise ValueError(f"Unknown raw_step {step!r}; expected one of {tuple(RAW_STEPS)}")
+        if self.demosaic not in DEMOSAIC_METHODS:
+            raise ValueError(f"Unknown demosaic {self.demosaic!r}; expected one of {tuple(DEMOSAIC_METHODS)}")
+        for step in self.post_steps:
+            if step not in POST_STEPS:
+                raise ValueError(f"Unknown post_step {step!r}; expected one of {tuple(POST_STEPS)}")
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("linear_hook", None)
@@ -71,17 +196,14 @@ class IspPipeline:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> IspPipeline:
         kw = dict(data)
-        for key in ("raw_steps", "post_steps"):
-            if key in kw and isinstance(kw[key], list):
-                kw[key] = tuple(kw[key])
-        for key in ("ring", "shade", "ring_mask"):
+        for key in ("raw_steps", "post_steps", "ring", "shade", "ring_mask"):
             if key in kw and isinstance(kw[key], list):
                 kw[key] = tuple(kw[key])
         return cls(**{k: v for k, v in kw.items() if k in cls.__dataclass_fields__})
 
     def describe(self) -> str:
         parts = list(self.raw_steps)
-        if self.black_level_pct > 0:
+        if self.black_level_pct > 0 and "black_level" not in parts:
             parts.append("black")
         parts.append(f"demosaic({self.demosaic})")
         if self.raw_only:
@@ -97,7 +219,7 @@ class IspPipeline:
         parts.extend(self.post_steps)
         return " -> ".join(parts)
 
-    def run(self, raw, pattern: str = "RGGB", white_level: float = 1023.0):
+    def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0):
         """Execute the configured pipeline on a 2D uint8/uint16 Bayer array."""
         import numpy as np
 
@@ -105,38 +227,18 @@ class IspPipeline:
         wl = float(white_level)
 
         for step in self.raw_steps:
-            if step == "hotpix":
-                res = mars_isp.hotpix_cfa(work, sigma=float(self.hotpix_sigma))
-                if res is not None:
-                    work = res
-            elif step == "dpc":
-                res = mars_isp.correct_defect_pixels(
-                    work, wl, self.defect_map,
-                    abs_thr_10bit=float(self.dpc_abs_thr), rel_thr=float(self.dpc_rel_thr),
-                )
-                if res is not None:
-                    work = res[0]
-            elif step == "bayer_nr":
-                res = mars_isp.denoise_bayer(work, strength=float(self.bayer_nr_strength), white_level=wl)
-                if res is not None:
-                    work = res
-            elif step == "lsc_mesh" and self.lsc_mesh_data is not None:
-                res = mars_isp.lsc_mesh(work, self.lsc_mesh_data)
-                if res is not None:
-                    work = res
+            work = RAW_STEPS[step](work, self, wl)
 
-        if self.black_level_pct > 0.0:
-            pedestal = wl * (float(self.black_level_pct) / 100.0)
-            work = np.clip(work.astype(np.float32) - pedestal, 0.0, wl) * (wl / max(wl - pedestal, 1.0))
+        if self.black_level_pct > 0.0 and "black_level" not in self.raw_steps:
+            work = _step_black_level(work, self, wl)
 
-        # demosaic expects uint8 or uint16
         if work.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
             max_v = 255.0 if wl <= 255.5 else 65535.0
             work_dem = np.clip(np.rint(work), 0, int(max_v)).astype(np.uint8 if wl <= 255.5 else np.uint16)
         else:
             work_dem = work
 
-        rgb = mars_isp.demosaic(work_dem, pattern, method=self.demosaic)
+        rgb = ops.demosaic(work_dem, pattern, method=self.demosaic)
         if rgb is None:
             raise RuntimeError(f"mars_isp.demosaic unavailable for method={self.demosaic!r}")
 
@@ -144,7 +246,12 @@ class IspPipeline:
             out_max = 65535.0 if self.out16 else 255.0
             out_dtype = np.uint16 if self.out16 else np.uint8
             scale = out_max / max(wl, 1.0)
-            return np.clip(np.rint(rgb.astype(np.float32) * scale), 0, int(out_max)).astype(out_dtype)
+            out = np.clip(np.rint(rgb.astype(np.float32) * scale), 0, int(out_max)).astype(out_dtype)
+            if self.ring_mask is not None and "mask_ring" in self.post_steps:
+                out = _step_mask_ring(out, self)
+            if "flip" in self.post_steps:
+                out = _step_flip(out, self)
+            return out
 
         rgb_f = np.ascontiguousarray(rgb, dtype=np.float32)
         if self.linear_hook is not None:
@@ -158,7 +265,7 @@ class IspPipeline:
         else:
             gains_in = None
 
-        wb_lift = mars_isp.auto_wb_lift(
+        wb_lift = ops.auto_wb_lift(
             rgb_f, ccm_arr, wl,
             use_ccm=self.use_ccm, gains=gains_in,
             ring=self.ring, chroma_max=self.chroma_max, target_med=self.target_med,
@@ -169,11 +276,11 @@ class IspPipeline:
             gains, auto_lift = (gains_in or (1.0, 1.0, 1.0)), 1.0
 
         if self.do_neutralize_clipped:
-            mars_isp.neutralize_clipped(rgb_f, wl, gains)
+            ops.neutralize_clipped(rgb_f, wl, gains)
 
         lift_val = float(self.lift) if self.lift is not None else float(auto_lift)
-        lut = mars_isp.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16)
-        out = mars_isp.finish_still_rgb(
+        lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16)
+        out = ops.finish_still_rgb(
             rgb_f, gains, ccm_arr, lift_val, lut=lut, white_level=wl,
             use_ccm=self.use_ccm, highlight_threshold=float(self.highlight_threshold),
             shade=self.shade,
@@ -185,25 +292,6 @@ class IspPipeline:
             out = np.ascontiguousarray(self.post_hook(out))
 
         for step in self.post_steps:
-            if step == "chroma_nr":
-                res = mars_isp.denoise_chroma(out, strength=int(self.chroma_nr_strength), gray_floor=self.chroma_gray_floor)
-                if res is not None:
-                    out = res
-            elif step == "defringe":
-                res = mars_isp.defringe(out, strength=float(self.defringe_strength))
-                if res is not None:
-                    out = res
-            elif step == "sharpen_y":
-                res = mars_isp.sharpen_y(out, amount=float(self.sharpen_amount), spike_thresh=float(self.sharpen_spike_thresh))
-                if res is not None:
-                    out = res
-            elif step == "mask_ring" and self.ring_mask is not None:
-                res = mars_isp.mask_ring(out, *self.ring_mask)
-                if res is not None:
-                    out = res
-            elif step == "flip" and (self.hflip or self.vflip):
-                res = mars_isp.flip_rgb(out, hflip=self.hflip, vflip=self.vflip)
-                if res is not None:
-                    out = res
+            out = POST_STEPS[step](out, self)
 
         return out
