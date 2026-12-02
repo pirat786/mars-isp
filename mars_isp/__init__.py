@@ -13,6 +13,7 @@ __all__ = [
     "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
     "hotpix_cfa", "denoise_bayer", "sharpen_y", "lsc_mesh",
     "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma", "radial_shade", "mask_ring",
+    "flip_rgb", "auto_wb_lift", "encode_png",
     "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
 ]
@@ -541,6 +542,72 @@ def encode_jpeg(frame, quality=70, *, bgr=False, full_chroma=False):
 
     status = encode(frame.ctypes.data, width, height, quality, bgr, full_chroma, receive, None)
     return result if status == 0 else None
+
+
+def encode_png(frame, level: int = 1):
+    """Encode a contiguous RGB8 or RGB16 frame to PNG via native libz, or return None if unavailable."""
+    encode = _isp_function("mars_isp_encode_png_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _JpegVisitor, _C_PTR))
+    if encode is None or frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] != 3:
+        return None
+    if frame.dtype.name not in ("uint8", "uint16") or not frame.flags.c_contiguous:
+        return None
+    height, width = frame.shape[:2]
+    result = None
+
+    @_JpegVisitor
+    def receive(data, size, _context):
+        nonlocal result
+        result = ctypes.string_at(data, size)
+
+    status = encode(frame.ctypes.data, width, height, int(frame.itemsize), int(level), receive, None)
+    return result if status == 0 else None
+
+
+def flip_rgb(frame, *, hflip: bool = False, vflip: bool = False):
+    """Flip a contiguous RGB8/RGB16 frame in Rust, returning a new array or None if unavailable."""
+    import numpy as np
+
+    if not hflip and not vflip:
+        return frame
+    fn = _isp_function("mars_isp_flip_rgb_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_INT, _C_INT, _C_SIZE))
+    if fn is None or frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] != 3:
+        return None
+    if frame.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    src = np.require(frame, requirements=["C", "A"])
+    out = np.empty_like(src)
+    h, w = src.shape[:2]
+    rc = fn(src.ctypes.data, out.ctypes.data, w, h, int(bool(hflip)), int(bool(vflip)), int(src.itemsize))
+    return out if rc == 0 else None
+
+
+def auto_wb_lift(rgb, matrix, white_level: float, *, use_ccm: bool = True, gains=None):
+    """Compute gray-world WB gains (if gains is None) and dim-lift gain over the fisheye ring."""
+    import numpy as np
+
+    fn = _isp_function(
+        "mars_isp_auto_wb_lift_v1",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_PTR, _C_PTR),
+    )
+    if fn is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+        return None
+    src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
+    mat_arr = np.ascontiguousarray(matrix, dtype=np.float32)
+    if mat_arr.shape != (3, 3):
+        return None
+    compute_wb = gains is None
+    g_arr = np.array(gains if gains is not None else (1.0, 1.0, 1.0), dtype=np.float32)
+    if g_arr.shape != (3,):
+        return None
+    lift_val = _C_FLOAT(1.0)
+    h, w = src.shape[:2]
+    rc = fn(
+        src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
+        float(white_level), int(bool(compute_wb)), g_arr.ctypes.data, ctypes.byref(lift_val),
+    )
+    if rc != 0:
+        return None
+    return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
 
 
 class AravisError(RuntimeError):

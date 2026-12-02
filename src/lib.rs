@@ -12,6 +12,8 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 mod aravis;
 
 mod bayer;
+#[cfg(not(target_os = "android"))]
+mod png;
 
 #[cfg(not(target_os = "android"))]
 mod demosaic_hq;
@@ -943,6 +945,233 @@ pub unsafe extern "C" fn mars_isp_srgb_lut_v1(
     }
 }
 
+fn flip_rgb_typed<T: Copy + Send + Sync>(
+    src: &[T],
+    dst: &mut [T],
+    width: usize,
+    height: usize,
+    hflip: bool,
+    vflip: bool,
+) {
+    let row_elems = width * 3;
+    let pixels = width * height;
+    parallel_rows_mut(dst, row_elems, height, pixels, 131_072, |y0, chunk| {
+        for (dy, dst_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
+            let y = y0 + dy;
+            let sy = if vflip { height - 1 - y } else { y };
+            let src_row = &src[sy * row_elems..(sy + 1) * row_elems];
+            if hflip {
+                for x in 0..width {
+                    let sx = (width - 1 - x) * 3;
+                    let dx = x * 3;
+                    dst_row[dx] = src_row[sx];
+                    dst_row[dx + 1] = src_row[sx + 1];
+                    dst_row[dx + 2] = src_row[sx + 2];
+                }
+            } else {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+    });
+}
+
+/// Flip contiguous RGB8 or RGB16 buffer horizontally and/or vertically.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned and disjoint for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_flip_rgb_v1(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    hflip: i32,
+    vflip: i32,
+    sample_bytes: usize,
+) -> i32 {
+    if src.is_null() || dst.is_null() || width == 0 || height == 0 {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    let hf = hflip != 0;
+    let vf = vflip != 0;
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let s = unsafe { core::slice::from_raw_parts(src, samples) };
+            let d = unsafe { core::slice::from_raw_parts_mut(dst, samples) };
+            flip_rgb_typed(s, d, width, height, hf, vf);
+            0
+        }
+        2 if samples <= isize::MAX as usize / core::mem::size_of::<u16>()
+            && src.cast::<u16>().is_aligned()
+            && dst.cast::<u16>().is_aligned() =>
+        {
+            let s = unsafe { core::slice::from_raw_parts(src.cast::<u16>(), samples) };
+            let d = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
+            flip_rgb_typed(s, d, width, height, hf, vf);
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// Compute gray-world WB gains (when `compute_wb != 0`) and dim-lift gain over the fisheye ring.
+///
+/// # Safety
+/// `rgb` must be valid and aligned for `width * height * 3` `f32` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_auto_wb_lift_v1(
+    rgb: *const f32,
+    width: usize,
+    height: usize,
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    white_level: f32,
+    compute_wb: i32,
+    in_out_gains: *mut [f32; 3],
+    out_lift: *mut f32,
+) -> i32 {
+    if rgb.is_null()
+        || matrix.is_null()
+        || in_out_gains.is_null()
+        || out_lift.is_null()
+        || !rgb.is_aligned()
+        || width == 0
+        || height == 0
+        || !white_level.is_finite()
+        || white_level <= 0.0
+    {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    if samples > isize::MAX as usize / core::mem::size_of::<f32>() {
+        return -1;
+    }
+    let src = unsafe { core::slice::from_raw_parts(rgb, samples) };
+    let m = unsafe { *matrix };
+    let mut gains = unsafe { *in_out_gains };
+
+    let step = if pixels > 80_000 {
+        ((pixels as f32 / 80_000.0).sqrt() as usize).max(1)
+    } else {
+        1
+    };
+    let sh = height.div_ceil(step);
+    let sw = width.div_ceil(step);
+    let cy = (sh.saturating_sub(1)) as f32 * 0.5;
+    let cx = (sw.saturating_sub(1)) as f32 * 0.5;
+    let rmax = cy.min(cx).max(1.0);
+    let r2_lo = (0.32 * rmax) * (0.32 * rmax);
+    let r2_hi = (0.78 * rmax) * (0.78 * rmax);
+    let floor = (white_level * 0.004).max(2.0);
+    let ceil = white_level * 0.99;
+
+    if compute_wb != 0 {
+        let mut sum_r = 0.0f64;
+        let mut sum_g = 0.0f64;
+        let mut sum_b = 0.0f64;
+        let mut cnt = 0usize;
+        for sy in 0..sh {
+            let dy = sy as f32 - cy;
+            let dy2 = dy * dy;
+            let y = sy * step;
+            let row = &src[y * width * 3..(y + 1) * width * 3];
+            for sx in 0..sw {
+                let dx = sx as f32 - cx;
+                let r2 = dx * dx + dy2;
+                if r2 < r2_lo || r2 > r2_hi {
+                    continue;
+                }
+                let o = (sx * step) * 3;
+                let r = row[o];
+                let g = row[o + 1];
+                let b = row[o + 2];
+                let mx = r.max(g).max(b);
+                if mx > floor && mx < ceil {
+                    sum_r += f64::from(r.max(0.0));
+                    sum_g += f64::from(g.max(0.0));
+                    sum_b += f64::from(b.max(0.0));
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt >= 256 && sum_r > 1.0 && sum_g > 1.0 && sum_b > 1.0 {
+            gains[0] = ((sum_g / sum_r) as f32).clamp(0.4, 4.0);
+            gains[1] = 1.0;
+            gains[2] = ((sum_g / sum_b) as f32).clamp(0.4, 4.0);
+            unsafe { *in_out_gains = gains };
+        }
+    }
+
+    let ccm_on = use_ccm != 0;
+    let mut ring_vals = Vec::with_capacity(sh * sw / 2 + 16);
+    let mut all_vals = Vec::with_capacity(sh * sw / 4 + 16);
+    for sy in 0..sh {
+        let dy = sy as f32 - cy;
+        let dy2 = dy * dy;
+        let y = sy * step;
+        let row = &src[y * width * 3..(y + 1) * width * 3];
+        for sx in 0..sw {
+            let dx = sx as f32 - cx;
+            let r2 = dx * dx + dy2;
+            let in_ring = r2 >= r2_lo && r2 <= r2_hi;
+            let o = (sx * step) * 3;
+            let mut r = (row[o] * gains[0]).clamp(0.0, white_level);
+            let mut g = (row[o + 1] * gains[1]).clamp(0.0, white_level);
+            let mut b = (row[o + 2] * gains[2]).clamp(0.0, white_level);
+            if ccm_on {
+                let nr = (m[0] * r + m[1] * g + m[2] * b).clamp(0.0, white_level);
+                let ng = (m[3] * r + m[4] * g + m[5] * b).clamp(0.0, white_level);
+                let nb = (m[6] * r + m[7] * g + m[8] * b).clamp(0.0, white_level);
+                r = nr;
+                g = ng;
+                b = nb;
+            }
+            let luma = r.max(g).max(b);
+            if luma > floor {
+                if in_ring {
+                    ring_vals.push(luma);
+                } else if ring_vals.len() < 256 {
+                    all_vals.push(luma);
+                }
+            }
+        }
+    }
+
+    let vals = if ring_vals.len() >= 256 {
+        &mut ring_vals
+    } else {
+        ring_vals.extend_from_slice(&all_vals);
+        &mut ring_vals
+    };
+    let lift = if vals.len() < 256 {
+        1.0
+    } else {
+        let mid = vals.len() / 2;
+        let (_, nth, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        let med = *nth;
+        let target = 0.16 * white_level;
+        if med >= target {
+            1.0
+        } else {
+            let g = (target / med.max(1.0)).min(3.5);
+            if g >= 1.05 { g } else { 1.0 }
+        }
+    };
+    unsafe { *out_lift = lift };
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,5 +1357,30 @@ mod tests {
         assert_eq!(lut_base[255], 255);
         assert!(lut_dark[64] < lut_base[64]);
         assert!(lut_sh[64] > lut_dark[64]);
+    }
+
+    #[test]
+    fn flip_rgb_and_auto_wb_lift_work() {
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut dst = [0u8; 12];
+        unsafe {
+            assert_eq!(mars_isp_flip_rgb_v1(src.as_ptr(), dst.as_mut_ptr(), 2, 2, 1, 1, 1), 0);
+        }
+        assert_eq!(dst, [10, 11, 12, 7, 8, 9, 4, 5, 6, 1, 2, 3]);
+
+        let img = vec![20.0f32; 64 * 64 * 3];
+        let m = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut gains = [1.0f32; 3];
+        let mut lift = 0.0f32;
+        unsafe {
+            assert_eq!(
+                mars_isp_auto_wb_lift_v1(
+                    img.as_ptr(), 64, 64, &m, 1, 1023.0, 1, &mut gains, &mut lift,
+                ),
+                0
+            );
+        }
+        assert!((gains[0] - 1.0).abs() < 1e-4);
+        assert!(lift > 3.0);
     }
 }
