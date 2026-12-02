@@ -717,11 +717,27 @@ def frame_stats(buf: np.ndarray, white_level: float | None = None) -> dict[str, 
     return {"min": float(out[0]), "max": float(out[1]), "mean": float(out[2]), "clipped_pct": float(out[3]), "focus": float(out[4])}
 
 
-def remap(src: np.ndarray, map_x: np.ndarray, map_y: np.ndarray, *, out: np.ndarray | None = None) -> np.ndarray | None:
-    """Multi-threaded bilinear remap (BORDER_CONSTANT 0) for uint8/uint16 1ch or 3ch images."""
+_INTERP_MODES = {"nearest": 0, "bilinear": 1, "linear": 1}
+_BORDER_MODES = {"constant": 0, "replicate": 1, "reflect": 2}
+
+
+def remap(
+    src: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    *,
+    interpolation: str = "bilinear",
+    border_mode: str = "constant",
+    border_value: int = 0,
+    out: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Multi-threaded remap (nearest/bilinear; constant/replicate/reflect) for uint8/uint16 1ch or 3ch."""
     import numpy as np
 
-    fn = _isp_function("mars_isp_remap_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE))
+    fn = _isp_function(
+        "mars_isp_remap_v1",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_INT, _C_INT, ctypes.c_uint16),
+    )
     if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         return None
     if src.ndim == 2:
@@ -733,6 +749,10 @@ def remap(src: np.ndarray, map_x: np.ndarray, map_y: np.ndarray, *, out: np.ndar
         tail = (ch,)
     else:
         return None
+    interp_i = _INTERP_MODES.get(interpolation.lower())
+    border_i = _BORDER_MODES.get(border_mode.lower())
+    if interp_i is None or border_i is None:
+        raise ValueError(f"Unsupported interpolation={interpolation!r} or border_mode={border_mode!r}")
     mx = np.require(map_x, dtype=np.float32, requirements=["C", "A"])
     my = np.require(map_y, dtype=np.float32, requirements=["C", "A"])
     if mx.ndim != 2 or mx.shape != my.shape:
@@ -742,7 +762,7 @@ def remap(src: np.ndarray, map_x: np.ndarray, map_y: np.ndarray, *, out: np.ndar
     out_shape = (dh, dw, *tail)
     if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
         out = np.empty(out_shape, dtype=src_c.dtype)
-    if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, dw, dh, mx.ctypes.data, my.ctypes.data, ch, int(src_c.itemsize)) != 0:
+    if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, dw, dh, mx.ctypes.data, my.ctypes.data, ch, int(src_c.itemsize), interp_i, border_i, int(border_value)) != 0:
         return None
     return out
 
@@ -753,15 +773,23 @@ def polar_unwrap(
     cy: float,
     r_inner: float,
     r_outer: float,
-    out_w: int,
-    out_h: int,
+    out_w: int | None = None,
+    out_h: int | None = None,
     *,
+    start_angle_deg: float = 0.0,
+    sweep_deg: float = 360.0,
+    interpolation: str = "bilinear",
+    border_value: int = 0,
     out: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """Direct 360-degree polar ring unwrap without intermediate map_x/map_y buffers."""
+    """Direct polar ring unwrap with configurable angle, sector sweep, interpolation, and auto 1:1 size."""
+    import math
     import numpy as np
 
-    fn = _isp_function("mars_isp_polar_unwrap_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_SIZE))
+    fn = _isp_function(
+        "mars_isp_polar_unwrap_v1",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_SIZE, _C_INT, ctypes.c_uint16),
+    )
     if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         return None
     if src.ndim == 2:
@@ -773,17 +801,40 @@ def polar_unwrap(
         tail = (ch,)
     else:
         return None
+    interp_i = _INTERP_MODES.get(interpolation.lower())
+    if interp_i is None:
+        raise ValueError(f"Unsupported interpolation={interpolation!r}")
+    if out_w is None:
+        out_w = max(1, int(round(2.0 * math.pi * max(abs(r_outer), 1.0) * abs(sweep_deg) / 360.0)))
+    if out_h is None:
+        out_h = max(1, int(round(abs(r_outer - r_inner))))
     src_c = np.require(src, requirements=["C", "A"])
     out_shape = (int(out_h), int(out_w), *tail)
     if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
         out = np.empty(out_shape, dtype=src_c.dtype)
-    if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, int(out_w), int(out_h), float(cx), float(cy), float(r_inner), float(r_outer), ch, int(src_c.itemsize)) != 0:
+    if fn(
+        src_c.ctypes.data, sw, sh, out.ctypes.data, int(out_w), int(out_h),
+        float(cx), float(cy), float(r_inner), float(r_outer),
+        math.radians(float(start_angle_deg)), math.radians(float(sweep_deg)),
+        ch, int(src_c.itemsize), interp_i, int(border_value),
+    ) != 0:
         return None
     return out
 
 
-def resize(src: np.ndarray, width: int, height: int, *, mode: str = "area", out: np.ndarray | None = None) -> np.ndarray | None:
-    """Multi-threaded resize ('area' or 'bilinear') for uint8/uint16 1ch or 3ch images."""
+def resize(
+    src: np.ndarray,
+    width: int | None = None,
+    height: int | None = None,
+    *,
+    dsize: tuple[int, int] | None = None,
+    fx: float | None = None,
+    fy: float | None = None,
+    mode: str = "area",
+    interpolation: str | None = None,
+    out: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Multi-threaded resize ('area' or 'bilinear') supporting (w, h), dsize=(w, h), or fx/fy scale."""
     import numpy as np
 
     fn = _isp_function("mars_isp_resize_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT))
@@ -798,12 +849,65 @@ def resize(src: np.ndarray, width: int, height: int, *, mode: str = "area", out:
         tail = (ch,)
     else:
         return None
+    if dsize is not None:
+        width, height = dsize
+    elif width is None or height is None:
+        if fx is None and fy is None:
+            raise ValueError("Provide (width, height), dsize, or fx/fy")
+        sx = float(fx if fx is not None else fy)
+        sy = float(fy if fy is not None else fx)
+        width = max(1, int(round(sw * sx)))
+        height = max(1, int(round(sh * sy)))
     src_c = np.require(src, requirements=["C", "A"])
     out_shape = (int(height), int(width), *tail)
     if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
         out = np.empty(out_shape, dtype=src_c.dtype)
-    mode_i = 1 if mode == "area" else 0
+    chosen = (interpolation or mode).lower()
+    mode_i = 1 if chosen == "area" else 0
     if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, int(width), int(height), ch, int(src_c.itemsize), mode_i) != 0:
+        return None
+    return out
+
+
+def rotate(
+    src: np.ndarray,
+    angle_deg: float,
+    *,
+    center: tuple[float, float] | None = None,
+    scale: float = 1.0,
+    dsize: tuple[int, int] | None = None,
+    border_value: int = 0,
+    out: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Rotate uint8/uint16 1ch or 3ch image around center by angle_deg (CCW)."""
+    import numpy as np
+
+    fn = _isp_function(
+        "mars_isp_rotate_v1",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_SIZE, ctypes.c_uint16),
+    )
+    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    if src.ndim == 2:
+        sh, sw = src.shape
+        ch = 1
+        tail = ()
+    elif src.ndim == 3 and src.shape[2] in (1, 3):
+        sh, sw, ch = src.shape
+        tail = (ch,)
+    else:
+        return None
+    dw, dh = dsize if dsize is not None else (sw, sh)
+    cx, cy = center if center is not None else ((sw - 1) * 0.5, (sh - 1) * 0.5)
+    src_c = np.require(src, requirements=["C", "A"])
+    out_shape = (int(dh), int(dw), *tail)
+    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty(out_shape, dtype=src_c.dtype)
+    if fn(
+        src_c.ctypes.data, sw, sh, out.ctypes.data, int(dw), int(dh),
+        float(angle_deg), float(cx), float(cy), float(scale),
+        ch, int(src_c.itemsize), int(border_value),
+    ) != 0:
         return None
     return out
 

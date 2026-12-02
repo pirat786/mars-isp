@@ -111,6 +111,7 @@ _DIRECT_OPS: dict[str, Callable[..., Any]] = {
     "remap": ops.remap,
     "polar_unwrap": ops.polar_unwrap,
     "resize": ops.resize,
+    "rotate": ops.rotate,
     "blend_feather": ops.blend_feather,
 }
 

@@ -74,8 +74,12 @@ def test_workspace_u16_stats_and_geometry():
     mx = np.full((8, 8), 4.0, dtype=np.float32)
     my = np.full((8, 8), 4.0, dtype=np.float32)
     assert np.all(mars_isp.remap(src, mx, my) == 120)
+    assert np.all(mars_isp.remap(src, mx - 100.0, my - 100.0, interpolation="nearest", border_mode="replicate") == 120)
     assert mars_isp.resize(src, 8, 8).shape == (8, 8, 3)
+    assert mars_isp.resize(src, fx=0.5, fy=0.5).shape == (8, 8, 3)
     assert mars_isp.polar_unwrap(src, 8.0, 8.0, 2.0, 6.0, 32, 4).shape == (4, 32, 3)
+    assert mars_isp.polar_unwrap(src, 8.0, 8.0, 2.0, 6.0, start_angle_deg=90.0, sweep_deg=180.0).shape == (4, 19, 3)
+    assert mars_isp.rotate(src, 45.0)[8, 8, 0] == 120
 
     strip = ((np.arange(96)[None, :] * 7 + np.arange(16)[:, None] * 13) & 0xFF).astype(np.uint8)
     dx, dy, conf = mars_isp.align_sad(strip[:, :64], strip[:, 32:96], min_overlap_x=16, max_overlap_x=48, max_dy=2, stride_step=1)

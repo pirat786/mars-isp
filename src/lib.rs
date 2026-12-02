@@ -28,7 +28,7 @@ mod geometry;
 #[cfg(not(target_os = "android"))]
 pub use geometry::{
     mars_isp_align_sad_v1, mars_isp_blend_feather_v1, mars_isp_polar_unwrap_v1,
-    mars_isp_remap_v1, mars_isp_resize_v1,
+    mars_isp_remap_v1, mars_isp_resize_v1, mars_isp_rotate_v1,
 };
 
 #[cfg(not(target_os = "android"))]
