@@ -631,6 +631,7 @@ fn denoise_chroma_impl<T: ChromaSample>(
     k_scale: f32,
     mid: f32,
     top: f32,
+    gray_floor: bool,
 ) {
     let scale = strength.max(1);
     let sw = (width / scale).max(1);
@@ -718,13 +719,15 @@ fn denoise_chroma_impl<T: ChromaSample>(
         )
     };
 
-    let y_lo = 12.0 * k_scale;
-    let inv_y_span = 1.0 / (36.0 * k_scale);
-    for i in 0..sn {
-        let t = ((sy_buf[i] - y_lo) * inv_y_span).clamp(0.0, 1.0);
-        let smooth = t * t * (3.0 - 2.0 * t);
-        cr_clean[i] = mid + (cr_clean[i] - mid) * smooth;
-        cb_clean[i] = mid + (cb_clean[i] - mid) * smooth;
+    if gray_floor {
+        let y_lo = 12.0 * k_scale;
+        let inv_y_span = 1.0 / (36.0 * k_scale);
+        for i in 0..sn {
+            let t = ((sy_buf[i] - y_lo) * inv_y_span).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            cr_clean[i] = mid + (cr_clean[i] - mid) * smooth;
+            cb_clean[i] = mid + (cb_clean[i] - mid) * smooth;
+        }
     }
 
     let scale_y = sh as f32 / height as f32;
@@ -792,6 +795,50 @@ fn denoise_chroma_impl<T: ChromaSample>(
     process_rows(0, dst);
 }
 
+/// Denoise chroma (Cr/Cb at reduced resolution) with optional deep-shadow gray floor.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned and disjoint for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_denoise_chroma_v2(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    strength: usize,
+    gray_floor: i32,
+    sample_bytes: usize,
+) -> i32 {
+    if src.is_null() || dst.is_null() || width == 0 || height == 0 || strength == 0 {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    let gf = gray_floor != 0;
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let s = unsafe { slice::from_raw_parts(src, samples) };
+            let d = unsafe { slice::from_raw_parts_mut(dst, samples) };
+            denoise_chroma_impl(s, d, width, height, strength, 1.0, 128.0, 255.0, gf);
+            0
+        }
+        2 if samples <= isize::MAX as usize / size_of::<u16>()
+            && src.cast::<u16>().is_aligned()
+            && dst.cast::<u16>().is_aligned() =>
+        {
+            let s = unsafe { slice::from_raw_parts(src.cast::<u16>(), samples) };
+            let d = unsafe { slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
+            denoise_chroma_impl(s, d, width, height, strength, 257.0, 32768.0, 65535.0, gf);
+            0
+        }
+        _ => -1,
+    }
+}
+
 /// Denoise chroma (Cr/Cb at reduced resolution) while preserving full luminance sharpness.
 ///
 /// # Safety
@@ -805,7 +852,38 @@ pub unsafe extern "C" fn mars_isp_denoise_chroma_v1(
     strength: usize,
     sample_bytes: usize,
 ) -> i32 {
-    if src.is_null() || dst.is_null() || width == 0 || height == 0 || strength == 0 {
+    unsafe { mars_isp_denoise_chroma_v2(src, dst, width, height, strength, 1, sample_bytes) }
+}
+
+/// Apply radial shading gain in-place (hyperbolic falloff/boost matching server_360).
+/// Supports `sample_bytes` = 1 (uint8), 2 (uint16), or 4 (float32).
+///
+/// # Safety
+/// `rgb` must be valid, writable and aligned for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_radial_shade_v1(
+    rgb: *mut u8,
+    width: usize,
+    height: usize,
+    cx: f32,
+    cy: f32,
+    edge: f32,
+    start: f32,
+    slope: f32,
+    ref_r: f32,
+    boost: f32,
+    sample_bytes: usize,
+) -> i32 {
+    if rgb.is_null()
+        || width == 0
+        || height == 0
+        || !cx.is_finite()
+        || !cy.is_finite()
+        || !edge.is_finite()
+        || !start.is_finite()
+        || !slope.is_finite()
+        || slope <= 0.0
+    {
         return -1;
     }
     let Some(pixels) = width.checked_mul(height) else {
@@ -814,20 +892,194 @@ pub unsafe extern "C" fn mars_isp_denoise_chroma_v1(
     let Some(samples) = pixels.checked_mul(3) else {
         return -1;
     };
+    let ref_scale = if ref_r > start && boost > 1.0 {
+        1.0 + (ref_r - start) / slope
+    } else {
+        1.0
+    };
+    let max_gain = if ref_r > start && boost > 1.0 { boost } else { 1.0 };
+    let inv_slope = 1.0 / slope;
+    let row_samples = width * 3;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(height);
+
+    let gain_at = |dx: f32, dy2: f32| -> f32 {
+        let d = (dx * dx + dy2).sqrt();
+        let over = (d - start).max(0.0);
+        let mut g = 1.0 / (1.0 + over * inv_slope);
+        if ref_scale > 1.0 {
+            g = (g * ref_scale).min(max_gain);
+        }
+        g.max(edge)
+    };
+
     match sample_bytes {
-        1 if samples <= isize::MAX as usize => {
-            let s = unsafe { slice::from_raw_parts(src, samples) };
-            let d = unsafe { slice::from_raw_parts_mut(dst, samples) };
-            denoise_chroma_impl(s, d, width, height, strength, 1.0, 128.0, 255.0);
+        4 if samples <= isize::MAX as usize / size_of::<f32>() && rgb.cast::<f32>().is_aligned() => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<f32>(), samples) };
+            let process = |y0: usize, chunk: &mut [f32]| {
+                for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
+                    let dy = (y0 + dy_i) as f32 - cy;
+                    let dy2 = dy * dy;
+                    for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                        let g = gain_at(x as f32 - cx, dy2);
+                        px[0] *= g;
+                        px[1] *= g;
+                        px[2] *= g;
+                    }
+                }
+            };
+            if height >= 128 && pixels >= 131_072 && threads > 1 {
+                let rows_per = height.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (t_idx, chunk) in buf.chunks_mut(rows_per * row_samples).enumerate() {
+                        let y0 = t_idx * rows_per;
+                        scope.spawn(move || process(y0, chunk));
+                    }
+                });
+            } else {
+                process(0, buf);
+            }
             0
         }
-        2 if samples <= isize::MAX as usize / size_of::<u16>()
-            && src.cast::<u16>().is_aligned()
-            && dst.cast::<u16>().is_aligned() =>
-        {
-            let s = unsafe { slice::from_raw_parts(src.cast::<u16>(), samples) };
-            let d = unsafe { slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
-            denoise_chroma_impl(s, d, width, height, strength, 257.0, 32768.0, 65535.0);
+        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
+            let process = |y0: usize, chunk: &mut [u16]| {
+                for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
+                    let dy = (y0 + dy_i) as f32 - cy;
+                    let dy2 = dy * dy;
+                    for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                        let g = gain_at(x as f32 - cx, dy2);
+                        px[0] = (px[0] as f32 * g + 0.5).clamp(0.0, 65535.0) as u16;
+                        px[1] = (px[1] as f32 * g + 0.5).clamp(0.0, 65535.0) as u16;
+                        px[2] = (px[2] as f32 * g + 0.5).clamp(0.0, 65535.0) as u16;
+                    }
+                }
+            };
+            if height >= 128 && pixels >= 131_072 && threads > 1 {
+                let rows_per = height.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (t_idx, chunk) in buf.chunks_mut(rows_per * row_samples).enumerate() {
+                        let y0 = t_idx * rows_per;
+                        scope.spawn(move || process(y0, chunk));
+                    }
+                });
+            } else {
+                process(0, buf);
+            }
+            0
+        }
+        1 if samples <= isize::MAX as usize => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
+            let process = |y0: usize, chunk: &mut [u8]| {
+                for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
+                    let dy = (y0 + dy_i) as f32 - cy;
+                    let dy2 = dy * dy;
+                    for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                        let g = gain_at(x as f32 - cx, dy2);
+                        px[0] = (px[0] as f32 * g + 0.5).clamp(0.0, 255.0) as u8;
+                        px[1] = (px[1] as f32 * g + 0.5).clamp(0.0, 255.0) as u8;
+                        px[2] = (px[2] as f32 * g + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            };
+            if height >= 128 && pixels >= 131_072 && threads > 1 {
+                let rows_per = height.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (t_idx, chunk) in buf.chunks_mut(rows_per * row_samples).enumerate() {
+                        let y0 = t_idx * rows_per;
+                        scope.spawn(move || process(y0, chunk));
+                    }
+                });
+            } else {
+                process(0, buf);
+            }
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// Zero out pixels outside `rim_mask` or inside `core_mask` around `(cx, cy)`.
+///
+/// # Safety
+/// `rgb` must be valid, writable and aligned for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_mask_ring_v1(
+    rgb: *mut u8,
+    width: usize,
+    height: usize,
+    cx: f32,
+    cy: f32,
+    core_mask: f32,
+    rim_mask: f32,
+    sample_bytes: usize,
+) -> i32 {
+    if rgb.is_null() || width == 0 || height == 0 || !cx.is_finite() || !cy.is_finite() {
+        return -1;
+    }
+    if core_mask <= 0.0 && rim_mask <= 0.0 {
+        return 0;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    let row_samples = width * 3;
+    let rim2 = rim_mask * rim_mask;
+    let core2 = core_mask * core_mask;
+
+    fn mask_rows<T: Default + Copy>(
+        y0: usize,
+        chunk: &mut [T],
+        width: usize,
+        row_samples: usize,
+        cx: f32,
+        cy: f32,
+        core_mask: f32,
+        rim_mask: f32,
+        core2: f32,
+        rim2: f32,
+    ) {
+        let zero = T::default();
+        for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
+            let dy = (y0 + dy_i) as f32 - cy;
+            let ady = dy.abs();
+            if rim_mask > 0.0 {
+                if ady >= rim_mask {
+                    row.fill(zero);
+                    continue;
+                }
+                let half = (rim2 - dy * dy).sqrt();
+                let left = ((cx - half).ceil().max(0.0) as usize).min(width);
+                let right = (((cx + half) as isize + 1).max(0) as usize).min(width);
+                row[..left * 3].fill(zero);
+                row[right * 3..].fill(zero);
+            }
+            if core_mask > 0.0 && ady < core_mask {
+                let inner = (core2 - dy * dy).sqrt();
+                let c0 = ((cx - inner).floor().max(0.0) as usize).min(width);
+                let c1 = (((cx + inner) as isize + 1).max(0) as usize).min(width);
+                if c0 < c1 {
+                    row[c0 * 3..c1 * 3].fill(zero);
+                }
+            }
+        }
+    }
+
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
+            mask_rows(0, buf, width, row_samples, cx, cy, core_mask, rim_mask, core2, rim2);
+            0
+        }
+        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
+            mask_rows(0, buf, width, row_samples, cx, cy, core_mask, rim_mask, core2, rim2);
             0
         }
         _ => -1,
@@ -876,9 +1128,44 @@ mod tests {
         unsafe {
             assert_eq!(mars_isp_denoise_chroma_v1(src.as_ptr(), dst.as_mut_ptr(), w, h, 4, 1), 0);
         }
-        // Deep shadows (Y <= 12) should be neutralized toward gray
+        // Deep shadows (Y <= 12) should be neutralized toward gray when gray_floor=1
         for px in dst.chunks_exact(3) {
             assert!(px[0].abs_diff(px[2]) <= 1);
         }
+
+        // With gray_floor=0, dark violet/saturated color is preserved
+        let mut dark_violet = vec![0u8; w * h * 3];
+        for px in dark_violet.chunks_exact_mut(3) {
+            px[0] = 18;
+            px[1] = 2;
+            px[2] = 24;
+        }
+        let mut dst_uv = vec![0u8; w * h * 3];
+        unsafe {
+            assert_eq!(mars_isp_denoise_chroma_v2(dark_violet.as_ptr(), dst_uv.as_mut_ptr(), w, h, 4, 0, 1), 0);
+        }
+        assert!(dst_uv[2] > dst_uv[1] + 10);
+    }
+
+    #[test]
+    fn radial_shade_and_mask_ring_work_as_expected() {
+        let (w, h) = (16, 16);
+        let mut f_img = vec![100.0f32; w * h * 3];
+        unsafe {
+            assert_eq!(
+                mars_isp_radial_shade_v1(f_img.as_mut_ptr().cast::<u8>(), w, h, 8.0, 8.0, 0.3, 2.0, 4.0, 6.0, 3.0, 4),
+                0
+            );
+        }
+        // Center pixel (d=0 <= start=2) has gain = 1.0 * (1 + (6-2)/4) = 2.0 -> 200.0
+        assert!((f_img[(8 * w + 8) * 3] - 200.0).abs() < 1e-3);
+
+        let mut u_img = vec![200u8; w * h * 3];
+        unsafe {
+            assert_eq!(mars_isp_mask_ring_v1(u_img.as_mut_ptr(), w, h, 8.0, 8.0, 2.0, 6.0, 1), 0);
+        }
+        assert_eq!(&u_img[(8 * w + 8) * 3..(8 * w + 8) * 3 + 3], &[0, 0, 0]);
+        assert_eq!(&u_img[0..3], &[0, 0, 0]);
+        assert_eq!(&u_img[(8 * w + 12) * 3..(8 * w + 12) * 3 + 3], &[200, 200, 200]);
     }
 }

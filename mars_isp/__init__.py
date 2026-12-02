@@ -11,7 +11,7 @@ import threading
 __all__ = [
     "available", "discover", "NativeBayerStream", "try_apply",
     "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
-    "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma",
+    "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma", "radial_shade", "mask_ring",
     "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
 ]
@@ -312,30 +312,110 @@ def defringe(rgb, strength: float = 0.85):
 
 
 @lru_cache(maxsize=1)
+@lru_cache(maxsize=1)
 def _load_denoise_chroma_fn():
-    fn = getattr(_load_native_mars_library(), "mars_isp_denoise_chroma_v1", None)
+    lib = _load_native_mars_library()
+    s = ctypes.c_size_t
+    fn2 = getattr(lib, "mars_isp_denoise_chroma_v2", None)
+    if fn2 is not None:
+        fn2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, s, s, s, ctypes.c_int, s]
+        fn2.restype = ctypes.c_int
+        return (2, fn2)
+    fn1 = getattr(lib, "mars_isp_denoise_chroma_v1", None)
+    if fn1 is not None:
+        fn1.argtypes = [ctypes.c_void_p, ctypes.c_void_p, s, s, s, s]
+        fn1.restype = ctypes.c_int
+        return (1, fn1)
+    return None
+
+
+def denoise_chroma(rgb, strength: int = 4, *, gray_floor: bool = True):
+    """Denoise chroma on uint8/uint16 RGB preserving luminance, or return None if unavailable."""
+    import numpy as np
+
+    loaded = _load_denoise_chroma_fn()
+    if loaded is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+        return None
+    if rgb.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    ver, native = loaded
+    src = np.require(rgb, requirements=["C", "A"])
+    h, w = src.shape[:2]
+    out = np.empty_like(src)
+    if ver == 2:
+        rc = native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(bool(gray_floor)), int(src.itemsize))
+    else:
+        rc = native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(src.itemsize))
+    return out if rc == 0 else None
+
+
+@lru_cache(maxsize=1)
+def _load_radial_shade_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_radial_shade_v1", None)
     if fn is not None:
-        s = ctypes.c_size_t
-        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, s, s, s, s]
+        s, f = ctypes.c_size_t, ctypes.c_float
+        fn.argtypes = [ctypes.c_void_p, s, s, f, f, f, f, f, f, f, s]
         fn.restype = ctypes.c_int
     return fn
 
 
-def denoise_chroma(rgb, strength: int = 4):
-    """Denoise chroma on uint8/uint16 RGB preserving luminance, or return None if unavailable."""
+def radial_shade(
+    rgb,
+    cx: float,
+    cy: float,
+    edge: float = 0.30,
+    start: float = 1300.0,
+    slope: float = 170.0,
+    ref_r: float = 1895.0,
+    boost: float = 5.0,
+):
+    """Apply radial hyperbolic shading gain in-place on uint8, uint16, or float32 RGB."""
     import numpy as np
 
-    native = _load_denoise_chroma_fn()
+    native = _load_radial_shade_fn()
+    if native is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+        return None
+    if rgb.dtype not in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")):
+        return None
+    if not rgb.flags.c_contiguous or not rgb.flags.aligned or not rgb.flags.writeable:
+        return None
+    h, w = rgb.shape[:2]
+    rc = native(
+        rgb.ctypes.data, w, h,
+        float(cx), float(cy), float(edge), float(start), float(slope), float(ref_r), float(boost),
+        int(rgb.itemsize),
+    )
+    return rgb if rc == 0 else None
+
+
+@lru_cache(maxsize=1)
+def _load_mask_ring_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_mask_ring_v1", None)
+    if fn is not None:
+        s, f = ctypes.c_size_t, ctypes.c_float
+        fn.argtypes = [ctypes.c_void_p, s, s, f, f, f, f, s]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def mask_ring(rgb, cx: float, cy: float, core_mask: float = 0.0, rim_mask: float = 0.0):
+    """Zero out pixels inside core_mask or outside rim_mask around (cx, cy) in-place."""
+    import numpy as np
+
+    native = _load_mask_ring_fn()
     if native is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
     if rgb.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         return None
-    src = np.require(rgb, requirements=["C", "A"])
-    h, w = src.shape[:2]
-    out = np.empty_like(src)
-    if native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(src.itemsize)) != 0:
+    if not rgb.flags.c_contiguous or not rgb.flags.aligned or not rgb.flags.writeable:
         return None
-    return out
+    h, w = rgb.shape[:2]
+    rc = native(
+        rgb.ctypes.data, w, h,
+        float(cx), float(cy), float(core_mask), float(rim_mask),
+        int(rgb.itemsize),
+    )
+    return rgb if rc == 0 else None
 
 
 _SRGB_LUT_CACHE: dict[tuple[int, float, float, bool], object] = {}

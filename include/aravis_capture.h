@@ -87,6 +87,20 @@ int mars_isp_denoise_chroma_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     size_t strength, size_t sample_bytes);
 
+int mars_isp_denoise_chroma_v2(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t strength, int gray_floor, size_t sample_bytes);
+
+int mars_isp_radial_shade_v1(
+    uint8_t *rgb, size_t width, size_t height,
+    float cx, float cy, float edge, float start, float slope, float ref_r, float boost,
+    size_t sample_bytes);
+
+int mars_isp_mask_ring_v1(
+    uint8_t *rgb, size_t width, size_t height,
+    float cx, float cy, float core_mask, float rim_mask,
+    size_t sample_bytes);
+
 int mars_isp_srgb_lut_v1(
     uint8_t *lut, size_t len, float gamma, float shoulder, size_t sample_bytes);
 
