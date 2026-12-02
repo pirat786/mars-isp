@@ -39,16 +39,18 @@ fn bilinear_sample<T: GeoSample>(
     fy: f32,
     out: &mut [T],
 ) {
-    if !fx.is_finite() || !fy.is_finite() || fx < 0.0 || fy < 0.0 || fx > (sw - 1) as f32 || fy > (sh - 1) as f32 {
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    if !(fx >= 0.0 && fy >= 0.0 && fx <= max_x && fy <= max_y) {
         for v in out.iter_mut() {
             *v = T::default();
         }
         return;
     }
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(sw - 1);
-    let y1 = (y0 + 1).min(sh - 1);
+    let x0 = fx as usize;
+    let y0 = fy as usize;
+    let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 };
+    let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 };
     let tx = fx - x0 as f32;
     let ty = fy - y0 as f32;
     let w00 = (1.0 - tx) * (1.0 - ty);
@@ -61,12 +63,74 @@ fn bilinear_sample<T: GeoSample>(
     let i10 = row0 + x1 * ch;
     let i01 = row1 + x0 * ch;
     let i11 = row1 + x1 * ch;
-    for c in 0..ch {
-        let v = src[i00 + c].to_f32() * w00
-            + src[i10 + c].to_f32() * w10
-            + src[i01 + c].to_f32() * w01
-            + src[i11 + c].to_f32() * w11;
-        out[c] = T::from_f32(v);
+    unsafe {
+        for c in 0..ch {
+            let v = src.get_unchecked(i00 + c).to_f32() * w00
+                + src.get_unchecked(i10 + c).to_f32() * w10
+                + src.get_unchecked(i01 + c).to_f32() * w01
+                + src.get_unchecked(i11 + c).to_f32() * w11;
+            *out.get_unchecked_mut(c) = T::from_f32(v);
+        }
+    }
+}
+
+#[inline(always)]
+fn bilinear_u8_fast(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    ch: usize,
+    fx: f32,
+    fy: f32,
+    out: &mut [u8],
+) {
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    if !(fx >= 0.0 && fy >= 0.0 && fx <= max_x && fy <= max_y) {
+        for v in out.iter_mut() {
+            *v = 0;
+        }
+        return;
+    }
+    let x0 = fx as usize;
+    let y0 = fy as usize;
+    let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 };
+    let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 };
+    let tx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
+    let ty = ((fy - y0 as f32) * 256.0 + 0.5) as u32;
+    let ix = 256 - tx;
+    let iy = 256 - ty;
+    let w00 = ix * iy;
+    let w10 = tx * iy;
+    let w01 = ix * ty;
+    let w11 = tx * ty;
+    let row0 = y0 * sw * ch;
+    let row1 = y1 * sw * ch;
+    let i00 = row0 + x0 * ch;
+    let i10 = row0 + x1 * ch;
+    let i01 = row1 + x0 * ch;
+    let i11 = row1 + x1 * ch;
+    unsafe {
+        if ch == 3 {
+            let p00 = src.as_ptr().add(i00);
+            let p10 = src.as_ptr().add(i10);
+            let p01 = src.as_ptr().add(i01);
+            let p11 = src.as_ptr().add(i11);
+            let dp = out.as_mut_ptr();
+            for c in 0..3 {
+                let s = u32::from(*p00.add(c)) * w00
+                    + u32::from(*p10.add(c)) * w10
+                    + u32::from(*p01.add(c)) * w01
+                    + u32::from(*p11.add(c)) * w11;
+                *dp.add(c) = ((s + 32768) >> 16) as u8;
+            }
+        } else {
+            let s = u32::from(*src.get_unchecked(i00)) * w00
+                + u32::from(*src.get_unchecked(i10)) * w10
+                + u32::from(*src.get_unchecked(i01)) * w01
+                + u32::from(*src.get_unchecked(i11)) * w11;
+            *out.get_unchecked_mut(0) = ((s + 32768) >> 16) as u8;
+        }
     }
 }
 
@@ -126,7 +190,17 @@ pub unsafe extern "C" fn mars_isp_remap_v1(
         1 if s_samples <= isize::MAX as usize && d_samples <= isize::MAX as usize => {
             let s = unsafe { core::slice::from_raw_parts(src, s_samples) };
             let d = unsafe { core::slice::from_raw_parts_mut(dst, d_samples) };
-            remap_typed(s, sw, sh, d, dw, dh, mx, my, channels);
+            let d_row = dw * channels;
+            parallel_rows_mut(d, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+                for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                    let y = y0 + dy;
+                    let mx_row = &mx[y * dw..(y + 1) * dw];
+                    let my_row = &my[y * dw..(y + 1) * dw];
+                    for x in 0..dw {
+                        bilinear_u8_fast(s, sw, sh, channels, mx_row[x], my_row[x], &mut dr[x * channels..(x + 1) * channels]);
+                    }
+                }
+            });
             0
         }
         2 if s_samples <= isize::MAX as usize / 2 && d_samples <= isize::MAX as usize / 2
@@ -209,7 +283,28 @@ pub unsafe extern "C" fn mars_isp_polar_unwrap_v1(
         1 if s_samples <= isize::MAX as usize && d_samples <= isize::MAX as usize => {
             let s = unsafe { core::slice::from_raw_parts(src, s_samples) };
             let d = unsafe { core::slice::from_raw_parts_mut(dst, d_samples) };
-            polar_unwrap_typed(s, sw, sh, d, ow, oh, cx, cy, r_inner, r_outer, channels);
+            let mut cos_tab = Vec::with_capacity(ow);
+            let mut sin_tab = Vec::with_capacity(ow);
+            let step_a = std::f32::consts::TAU / ow as f32;
+            for x in 0..ow {
+                let (sn, cs) = (x as f32 * step_a).sin_cos();
+                cos_tab.push(cs);
+                sin_tab.push(sn);
+            }
+            let dr = if oh > 1 { (r_outer - r_inner) / (oh - 1) as f32 } else { 0.0 };
+            let d_row = ow * channels;
+            parallel_rows_mut(d, d_row, oh, ow * oh, 16_384, |y0, d_chunk| {
+                for (dy, row) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                    let rho = r_inner + (y0 + dy) as f32 * dr;
+                    for x in 0..ow {
+                        bilinear_u8_fast(
+                            s, sw, sh, channels,
+                            cx + rho * cos_tab[x], cy + rho * sin_tab[x],
+                            &mut row[x * channels..(x + 1) * channels],
+                        );
+                    }
+                }
+            });
             0
         }
         2 if s_samples <= isize::MAX as usize / 2 && d_samples <= isize::MAX as usize / 2

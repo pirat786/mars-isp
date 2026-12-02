@@ -50,22 +50,11 @@ def black_level(raw: np.ndarray, black_pct: float, white_level: float = 1023.0) 
     if black_pct <= 0.0:
         return raw
     buf = _require_bayer2d(raw, writeable=True)
-    if buf is None:
-        return None
     fn = _isp_function("mars_isp_black_level_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE))
-    if fn is not None:
-        h, w = buf.shape
-        if fn(buf.ctypes.data, w, h, float(black_pct), float(white_level), int(buf.itemsize)) == 0:
-            return buf
-    import numpy as np
-
-    wl = max(float(white_level), 1.0)
-    pedestal = wl * (float(black_pct) / 100.0)
-    scale = wl / max(wl - pedestal, 1.0)
-    max_v = 255.0 if buf.dtype == np.uint8 else 65535.0
-    res = np.clip(np.rint(np.clip(buf.astype(np.float32) - pedestal, 0.0, wl) * scale), 0.0, max_v)
-    buf[...] = res.astype(buf.dtype)
-    return buf
+    if fn is None or buf is None:
+        return None
+    h, w = buf.shape
+    return buf if fn(buf.ctypes.data, w, h, float(black_pct), float(white_level), int(buf.itemsize)) == 0 else None
 
 
 def demosaic(raw: np.ndarray, pattern: str, *, out: np.ndarray | None = None, method: str = "ea") -> np.ndarray | None:
@@ -244,39 +233,24 @@ def finish_still_rgb(
             )
             return out if status == 0 else None
 
-    loaded = _load_versioned_fn(_STILL_FINISH_SPECS)
-    if loaded is None:
+    fn_v3 = _isp_function(
+        "mars_isp_still_finish_v3",
+        (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE),
+    )
+    if fn_v3 is None:
         return None
-    ver, native = loaded
     src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
-    if ver == 3:
-        shade_arr = None
-        if shade is not None:
-            shade_arr = np.ascontiguousarray(shade, dtype=np.float32)
-            if shade_arr.shape != (7,):
-                return None
-        status = native(
-            src.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, mat_arr.ctypes.data,
-            int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
-            shade_arr.ctypes.data if shade_arr is not None else 0,
-            lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
-        )
-    elif ver == 2:
-        if shade is not None:
-            radial_shade(src, *shade)
-        status = native(
-            src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
-            int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
-            lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
-        )
-    else:
-        if shade is not None:
-            radial_shade(src, *shade)
-        status = native(
-            src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
-            int(bool(use_ccm)), float(lift), float(white_level),
-            lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
-        )
+    shade_arr = None
+    if shade is not None:
+        shade_arr = np.ascontiguousarray(shade, dtype=np.float32)
+        if shade_arr.shape != (7,):
+            return None
+    status = fn_v3(
+        src.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, mat_arr.ctypes.data,
+        int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
+        shade_arr.ctypes.data if shade_arr is not None else 0,
+        lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
+    )
     return out if status == 0 else None
 
 
@@ -340,27 +314,17 @@ def defringe(rgb: np.ndarray, strength: float = 0.85) -> np.ndarray | None:
     return buf if native(buf.ctypes.data, w, h, float(strength), int(buf.itemsize)) == 0 else None
 
 
-_DENOISE_CHROMA_SPECS = (
-    (2, "mars_isp_denoise_chroma_v2", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE)),
-    (1, "mars_isp_denoise_chroma_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE)),
-)
-
-
 def denoise_chroma(rgb: np.ndarray, strength: int = 4, *, gray_floor: bool = True) -> np.ndarray | None:
     """Denoise chroma on uint8/uint16 RGB preserving luminance, or return None if unavailable."""
     import numpy as np
 
-    loaded = _load_versioned_fn(_DENOISE_CHROMA_SPECS)
+    native = _isp_function("mars_isp_denoise_chroma_v2", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE))
     src = _require_rgb3d(rgb)
-    if loaded is None or src is None:
+    if native is None or src is None:
         return None
-    ver, native = loaded
     h, w = src.shape[:2]
     out = np.empty_like(src)
-    if ver == 2:
-        rc = native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(bool(gray_floor)), int(src.itemsize))
-    else:
-        rc = native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(src.itemsize))
+    rc = native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(bool(gray_floor)), int(src.itemsize))
     return out if rc == 0 else None
 
 
@@ -418,19 +382,11 @@ def srgb_lut(white_level: float = 255.0, *, gamma: float = 1.0, shoulder: float 
         return cached
     dtype = np.uint16 if out16 else np.uint8
     native = _isp_function("mars_isp_srgb_lut_v1", (_C_PTR, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE))
-    if native is not None:
-        out = np.empty(n, dtype=dtype)
-        if native(out.ctypes.data, n, g, sh, out.itemsize) == 0:
-            _SRGB_LUT_CACHE[key] = out
-            return out
-    x = np.arange(n, dtype=np.float32) / float(max(n - 1, 1))
-    if sh > 0.0:
-        x = ((1.0 + sh) * x) / (1.0 + sh * x)
-    curve = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(np.maximum(x, 0.0031308), 1.0 / 2.4) - 0.055)
-    if abs(g - 1.0) > 1e-4:
-        curve = np.power(np.clip(curve, 0.0, 1.0), g)
-    scale = 65535.0 if out16 else 255.0
-    out = np.clip(np.rint(curve * scale), 0, int(scale)).astype(dtype)
+    if native is None:
+        raise RuntimeError("mars_isp_srgb_lut_v1 unavailable")
+    out = np.empty(n, dtype=dtype)
+    if native(out.ctypes.data, n, g, sh, out.itemsize) != 0:
+        raise RuntimeError("mars_isp_srgb_lut_v1 failed")
     _SRGB_LUT_CACHE[key] = out
     return out
 
@@ -568,22 +524,18 @@ def auto_wb_lift(
                 return None
             return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
 
-    loaded = _load_versioned_fn(_AUTO_WB_SPECS)
-    if loaded is None:
+    fn_v2 = _isp_function(
+        "mars_isp_auto_wb_lift_v2",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR),
+    )
+    if fn_v2 is None:
         return None
-    ver, fn = loaded
     src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
-    if ver == 2:
-        rc = fn(
-            src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
-            float(white_level), int(bool(compute_wb)), float(ring[0]), float(ring[1]),
-            float(chroma_max), float(target_med), g_arr.ctypes.data, ctypes.byref(lift_val),
-        )
-    else:
-        rc = fn(
-            src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
-            float(white_level), int(bool(compute_wb)), g_arr.ctypes.data, ctypes.byref(lift_val),
-        )
+    rc = fn_v2(
+        src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
+        float(white_level), int(bool(compute_wb)), float(ring[0]), float(ring[1]),
+        float(chroma_max), float(target_med), g_arr.ctypes.data, ctypes.byref(lift_val),
+    )
     if rc != 0:
         return None
     return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
