@@ -998,68 +998,53 @@ pub unsafe extern "C" fn mars_isp_defringe_v1(
         return -1;
     };
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
-        .min(height);
-    let band_rows = if pixels >= 131_072 && threads > 1 {
+    let threads = crate::parallel_threads(height, pixels, 131_072);
+    let band_rows = if threads > 1 {
         height.div_ceil(threads).max(64)
     } else {
         DEFRINGE_BAND_ROWS
     };
 
-    match sample_bytes {
-        1 if samples <= isize::MAX as usize => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
-            let src_copy = buf.to_vec();
-            let stride = width * 3;
-            let band_bytes = band_rows * stride;
-            let num_bands = height.div_ceil(band_rows);
-            if num_bands > 1 && pixels >= 131_072 {
-                std::thread::scope(|scope| {
-                    for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                        let y0 = b_idx * band_rows;
-                        let y1 = (y0 + band_rows).min(height);
-                        let src_ref = &src_copy;
-                        scope.spawn(move || {
-                            defringe_band_u8(chunk, src_ref, y0, y1, width, height, strength);
-                        });
-                    }
-                });
-            } else {
+    fn run_defringe<T: Copy + Send + Sync>(
+        buf: &mut [T],
+        width: usize,
+        height: usize,
+        band_rows: usize,
+        pixels: usize,
+        strength: f32,
+        band_fn: fn(&mut [T], &[T], usize, usize, usize, usize, f32),
+    ) {
+        let src_copy = buf.to_vec();
+        let stride = width * 3;
+        let band_bytes = band_rows * stride;
+        let num_bands = height.div_ceil(band_rows);
+        if num_bands > 1 && pixels >= 131_072 {
+            std::thread::scope(|scope| {
                 for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
                     let y0 = b_idx * band_rows;
                     let y1 = (y0 + band_rows).min(height);
-                    defringe_band_u8(chunk, &src_copy, y0, y1, width, height, strength);
+                    let src_ref = &src_copy;
+                    scope.spawn(move || band_fn(chunk, src_ref, y0, y1, width, height, strength));
                 }
+            });
+        } else {
+            for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
+                let y0 = b_idx * band_rows;
+                let y1 = (y0 + band_rows).min(height);
+                band_fn(chunk, &src_copy, y0, y1, width, height, strength);
             }
+        }
+    }
+
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
+            run_defringe(buf, width, height, band_rows, pixels, strength, defringe_band_u8);
             0
         }
         2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
             let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
-            let src_copy = buf.to_vec();
-            let stride = width * 3;
-            let band_bytes = band_rows * stride;
-            let num_bands = height.div_ceil(band_rows);
-            if num_bands > 1 && pixels >= 131_072 {
-                std::thread::scope(|scope| {
-                    for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                        let y0 = b_idx * band_rows;
-                        let y1 = (y0 + band_rows).min(height);
-                        let src_ref = &src_copy;
-                        scope.spawn(move || {
-                            defringe_band_u16(chunk, src_ref, y0, y1, width, height, strength);
-                        });
-                    }
-                });
-            } else {
-                for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                    let y0 = b_idx * band_rows;
-                    let y1 = (y0 + band_rows).min(height);
-                    defringe_band_u16(chunk, &src_copy, y0, y1, width, height, strength);
-                }
-            }
+            run_defringe(buf, width, height, band_rows, pixels, strength, defringe_band_u16);
             0
         }
         _ => -1,
@@ -1533,18 +1518,7 @@ fn denoise_chroma_impl<T: ChromaSample>(
         }
     };
 
-    if height >= 128 && width * height >= 131_072 && threads > 1 {
-        let up_threads = threads.min(height);
-        let rows_per = height.div_ceil(up_threads);
-        std::thread::scope(|scope| {
-            for (t_idx, chunk) in dst.chunks_mut(rows_per * row_samples).enumerate() {
-                let y_start = t_idx * rows_per;
-                scope.spawn(move || process_rows(y_start, chunk));
-            }
-        });
-        return;
-    }
-    process_rows(0, dst);
+    crate::parallel_rows_mut(dst, row_samples, height, width * height, 131_072, process_rows);
 }
 
 /// Denoise chroma (Cr/Cb at reduced resolution) with optional deep-shadow gray floor.
@@ -1652,11 +1626,6 @@ pub unsafe extern "C" fn mars_isp_radial_shade_v1(
     let max_gain = if ref_r > start && boost > 1.0 { boost } else { 1.0 };
     let inv_slope = 1.0 / slope;
     let row_samples = width * 3;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
-        .min(height);
 
     let gain_at = |dx: f32, dy2: f32| -> f32 {
         let d = (dx * dx + dy2).sqrt();
@@ -1668,86 +1637,48 @@ pub unsafe extern "C" fn mars_isp_radial_shade_v1(
         g.max(edge)
     };
 
+    fn shade_typed<T: Copy + Send + Sync>(
+        buf: &mut [T],
+        height: usize,
+        pixels: usize,
+        row_samples: usize,
+        cx: f32,
+        cy: f32,
+        gain_at: impl Fn(f32, f32) -> f32 + Sync,
+        scale_px: impl Fn(T, f32) -> T + Sync,
+    ) {
+        crate::parallel_rows_mut(buf, row_samples, height, pixels, 131_072, |y0, chunk| {
+            for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
+                let dy = (y0 + dy_i) as f32 - cy;
+                let dy2 = dy * dy;
+                for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                    let g = gain_at(x as f32 - cx, dy2);
+                    px[0] = scale_px(px[0], g);
+                    px[1] = scale_px(px[1], g);
+                    px[2] = scale_px(px[2], g);
+                }
+            }
+        });
+    }
+
     match sample_bytes {
         4 if samples <= isize::MAX as usize / size_of::<f32>() && rgb.cast::<f32>().is_aligned() => {
             let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<f32>(), samples) };
-            let process = |y0: usize, chunk: &mut [f32]| {
-                for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
-                    let dy = (y0 + dy_i) as f32 - cy;
-                    let dy2 = dy * dy;
-                    for (x, px) in row.chunks_exact_mut(3).enumerate() {
-                        let g = gain_at(x as f32 - cx, dy2);
-                        px[0] *= g;
-                        px[1] *= g;
-                        px[2] *= g;
-                    }
-                }
-            };
-            if height >= 128 && pixels >= 131_072 && threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (t_idx, chunk) in buf.chunks_mut(rows_per * row_samples).enumerate() {
-                        let y0 = t_idx * rows_per;
-                        scope.spawn(move || process(y0, chunk));
-                    }
-                });
-            } else {
-                process(0, buf);
-            }
+            shade_typed(buf, height, pixels, row_samples, cx, cy, gain_at, |v, g| v * g);
             0
         }
         2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
             let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
-            let process = |y0: usize, chunk: &mut [u16]| {
-                for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
-                    let dy = (y0 + dy_i) as f32 - cy;
-                    let dy2 = dy * dy;
-                    for (x, px) in row.chunks_exact_mut(3).enumerate() {
-                        let g = gain_at(x as f32 - cx, dy2);
-                        px[0] = (px[0] as f32 * g + 0.5).clamp(0.0, 65535.0) as u16;
-                        px[1] = (px[1] as f32 * g + 0.5).clamp(0.0, 65535.0) as u16;
-                        px[2] = (px[2] as f32 * g + 0.5).clamp(0.0, 65535.0) as u16;
-                    }
-                }
-            };
-            if height >= 128 && pixels >= 131_072 && threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (t_idx, chunk) in buf.chunks_mut(rows_per * row_samples).enumerate() {
-                        let y0 = t_idx * rows_per;
-                        scope.spawn(move || process(y0, chunk));
-                    }
-                });
-            } else {
-                process(0, buf);
-            }
+            shade_typed(buf, height, pixels, row_samples, cx, cy, gain_at, |v, g| {
+                (v as f32 * g + 0.5).clamp(0.0, 65535.0) as u16
+            });
             0
         }
         1 if samples <= isize::MAX as usize => {
             let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
-            let process = |y0: usize, chunk: &mut [u8]| {
-                for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
-                    let dy = (y0 + dy_i) as f32 - cy;
-                    let dy2 = dy * dy;
-                    for (x, px) in row.chunks_exact_mut(3).enumerate() {
-                        let g = gain_at(x as f32 - cx, dy2);
-                        px[0] = (px[0] as f32 * g + 0.5).clamp(0.0, 255.0) as u8;
-                        px[1] = (px[1] as f32 * g + 0.5).clamp(0.0, 255.0) as u8;
-                        px[2] = (px[2] as f32 * g + 0.5).clamp(0.0, 255.0) as u8;
-                    }
-                }
-            };
-            if height >= 128 && pixels >= 131_072 && threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (t_idx, chunk) in buf.chunks_mut(rows_per * row_samples).enumerate() {
-                        let y0 = t_idx * rows_per;
-                        scope.spawn(move || process(y0, chunk));
-                    }
-                });
-            } else {
-                process(0, buf);
-            }
+            shade_typed(buf, height, pixels, row_samples, cx, cy, gain_at, |v, g| {
+                (v as f32 * g + 0.5).clamp(0.0, 255.0) as u8
+            });
             0
         }
         _ => -1,

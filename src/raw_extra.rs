@@ -3,44 +3,46 @@
 use core::mem::size_of;
 use core::slice;
 
-#[inline(always)]
-fn median8_u16(mut v: [u16; 8]) -> u16 {
+trait Median8Sample: Ord + Copy {
+    fn abs_diff(self, other: Self) -> Self;
+    fn avg2(a: Self, b: Self) -> Self;
+    fn to_f32(self) -> f32;
+}
+
+impl Median8Sample for u16 {
     #[inline(always)]
-    fn cmp_swap(v: &mut [u16; 8], a: usize, b: usize) {
-        let va = v[a];
-        let vb = v[b];
-        v[a] = va.min(vb);
-        v[b] = va.max(vb);
+    fn abs_diff(self, other: Self) -> Self {
+        u16::abs_diff(self, other)
     }
-    cmp_swap(&mut v, 0, 1);
-    cmp_swap(&mut v, 2, 3);
-    cmp_swap(&mut v, 4, 5);
-    cmp_swap(&mut v, 6, 7);
+    #[inline(always)]
+    fn avg2(a: Self, b: Self) -> Self {
+        ((u32::from(a) + u32::from(b) + 1) >> 1) as u16
+    }
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f32::from(self)
+    }
+}
 
-    cmp_swap(&mut v, 0, 2);
-    cmp_swap(&mut v, 1, 3);
-    cmp_swap(&mut v, 4, 6);
-    cmp_swap(&mut v, 5, 7);
-
-    cmp_swap(&mut v, 1, 2);
-    cmp_swap(&mut v, 5, 6);
-
-    cmp_swap(&mut v, 0, 4);
-    cmp_swap(&mut v, 1, 5);
-    cmp_swap(&mut v, 2, 6);
-    cmp_swap(&mut v, 3, 7);
-
-    cmp_swap(&mut v, 2, 4);
-    cmp_swap(&mut v, 3, 5);
-
-    cmp_swap(&mut v, 3, 4);
-    ((u32::from(v[3]) + u32::from(v[4]) + 1) >> 1) as u16
+impl Median8Sample for u8 {
+    #[inline(always)]
+    fn abs_diff(self, other: Self) -> Self {
+        u8::abs_diff(self, other)
+    }
+    #[inline(always)]
+    fn avg2(a: Self, b: Self) -> Self {
+        ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
+    }
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f32::from(self)
+    }
 }
 
 #[inline(always)]
-fn median8_u8(mut v: [u8; 8]) -> u8 {
+fn median8<T: Median8Sample>(mut v: [T; 8]) -> T {
     #[inline(always)]
-    fn cmp_swap(v: &mut [u8; 8], a: usize, b: usize) {
+    fn cmp_swap<T: Ord + Copy>(v: &mut [T; 8], a: usize, b: usize) {
         let va = v[a];
         let vb = v[b];
         v[a] = va.min(vb);
@@ -68,7 +70,7 @@ fn median8_u8(mut v: [u8; 8]) -> u8 {
     cmp_swap(&mut v, 3, 5);
 
     cmp_swap(&mut v, 3, 4);
-    ((u16::from(v[3]) + u16::from(v[4]) + 1) >> 1) as u8
+    T::avg2(v[3], v[4])
 }
 
 #[inline(always)]
@@ -367,7 +369,59 @@ unsafe fn hotpix_row_u8_neon(
     x
 }
 
-fn hotpix_subplane_u16(plane: &[u16], sw: usize, sh: usize, sigma: f32, use_avx2: bool) -> Vec<u16> {
+trait HotpixSample: Median8Sample {
+    fn threshold(sigma: f32, mad: f32) -> Option<Self>;
+    fn simd_row(rm: &[Self], r0: &[Self], rp: &[Self], out_row: &mut [Self], thr: Self, use_avx2: bool) -> usize;
+}
+
+impl HotpixSample for u16 {
+    #[inline(always)]
+    fn threshold(sigma: f32, mad: f32) -> Option<Self> {
+        Some((sigma * mad).max(4.0).floor().clamp(1.0, 65534.0) as u16)
+    }
+    #[inline(always)]
+    fn simd_row(rm: &[Self], r0: &[Self], rp: &[Self], out_row: &mut [Self], thr: Self, use_avx2: bool) -> usize {
+        let _ = (rm, r0, rp, &*out_row, thr, use_avx2);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            return unsafe { hotpix_row_u16_avx2(rm, r0, rp, out_row, thr) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return unsafe { hotpix_row_u16_neon(rm, r0, rp, out_row, thr) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        1
+    }
+}
+
+impl HotpixSample for u8 {
+    #[inline(always)]
+    fn threshold(sigma: f32, mad: f32) -> Option<Self> {
+        let thr_f = (sigma * mad).max(4.0).floor();
+        if thr_f >= 255.0 {
+            None
+        } else {
+            Some(thr_f.max(1.0) as u8)
+        }
+    }
+    #[inline(always)]
+    fn simd_row(rm: &[Self], r0: &[Self], rp: &[Self], out_row: &mut [Self], thr: Self, use_avx2: bool) -> usize {
+        let _ = (rm, r0, rp, &*out_row, thr, use_avx2);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            return unsafe { hotpix_row_u8_avx2(rm, r0, rp, out_row, thr) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return unsafe { hotpix_row_u8_neon(rm, r0, rp, out_row, thr) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        1
+    }
+}
+
+fn hotpix_subplane<T: HotpixSample>(plane: &[T], sw: usize, sh: usize, sigma: f32, use_avx2: bool) -> Vec<T> {
     let mut out = plane.to_vec();
     if sw < 3 || sh < 3 {
         return out;
@@ -378,7 +432,7 @@ fn hotpix_subplane_u16(plane: &[u16], sw: usize, sh: usize, sigma: f32, use_avx2
         let r0 = &plane[y * sw..(y + 1) * sw];
         let rp = &plane[(y + 1) * sw..(y + 2) * sw];
         for x in (1..sw - 1).step_by(7) {
-            let m = median8_u16([
+            let m = median8([
                 rm[x - 1], rm[x], rm[x + 1],
                 r0[x - 1],        r0[x + 1],
                 rp[x - 1], rp[x], rp[x + 1],
@@ -391,31 +445,20 @@ fn hotpix_subplane_u16(plane: &[u16], sw: usize, sh: usize, sigma: f32, use_avx2
     }
     let mid = sample_diffs.len() / 2;
     let (_, nth, _) = sample_diffs.select_nth_unstable(mid);
-    let mad = (f32::from(*nth) * 1.4826).max(1.0);
-    let thr = (sigma * mad).max(4.0).floor().clamp(1.0, 65534.0) as u16;
+    let mad = (nth.to_f32() * 1.4826).max(1.0);
+    let Some(thr) = T::threshold(sigma, mad) else {
+        return out;
+    };
 
     for y in 1..sh - 1 {
         let rm = &plane[(y - 1) * sw..y * sw];
         let r0 = &plane[y * sw..(y + 1) * sw];
         let rp = &plane[(y + 1) * sw..(y + 2) * sw];
         let out_row = &mut out[y * sw..(y + 1) * sw];
-
-        #[allow(unused_mut, unused_assignments)]
-        let mut x = 1usize;
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            x = unsafe { hotpix_row_u16_avx2(rm, r0, rp, out_row, thr) };
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = use_avx2;
-        #[cfg(target_arch = "aarch64")]
-        {
-            x = unsafe { hotpix_row_u16_neon(rm, r0, rp, out_row, thr) };
-        }
-
+        let mut x = T::simd_row(rm, r0, rp, out_row, thr, use_avx2);
         while x < sw - 1 {
             let c = r0[x];
-            let m = median8_u16([
+            let m = median8([
                 rm[x - 1], rm[x], rm[x + 1],
                 r0[x - 1],        r0[x + 1],
                 rp[x - 1], rp[x], rp[x + 1],
@@ -429,91 +472,31 @@ fn hotpix_subplane_u16(plane: &[u16], sw: usize, sh: usize, sigma: f32, use_avx2
     out
 }
 
-fn hotpix_subplane_u8(plane: &[u8], sw: usize, sh: usize, sigma: f32, use_avx2: bool) -> Vec<u8> {
-    let mut out = plane.to_vec();
-    if sw < 3 || sh < 3 {
-        return out;
-    }
-    let mut sample_diffs = Vec::with_capacity((sh / 7 + 1) * (sw / 7 + 1));
-    for y in (1..sh - 1).step_by(7) {
-        let rm = &plane[(y - 1) * sw..y * sw];
-        let r0 = &plane[y * sw..(y + 1) * sw];
-        let rp = &plane[(y + 1) * sw..(y + 2) * sw];
-        for x in (1..sw - 1).step_by(7) {
-            let m = median8_u8([
-                rm[x - 1], rm[x], rm[x + 1],
-                r0[x - 1],        r0[x + 1],
-                rp[x - 1], rp[x], rp[x + 1],
-            ]);
-            sample_diffs.push(r0[x].abs_diff(m));
-        }
-    }
-    if sample_diffs.is_empty() {
-        return out;
-    }
-    let mid = sample_diffs.len() / 2;
-    let (_, nth, _) = sample_diffs.select_nth_unstable(mid);
-    let mad = (f32::from(*nth) * 1.4826).max(1.0);
-    let thr_f = (sigma * mad).max(4.0).floor();
-    if thr_f >= 255.0 {
-        return out;
-    }
-    let thr = thr_f.max(1.0) as u8;
-
-    for y in 1..sh - 1 {
-        let rm = &plane[(y - 1) * sw..y * sw];
-        let r0 = &plane[y * sw..(y + 1) * sw];
-        let rp = &plane[(y + 1) * sw..(y + 2) * sw];
-        let out_row = &mut out[y * sw..(y + 1) * sw];
-
-        #[allow(unused_mut, unused_assignments)]
-        let mut x = 1usize;
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            x = unsafe { hotpix_row_u8_avx2(rm, r0, rp, out_row, thr) };
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = use_avx2;
-        #[cfg(target_arch = "aarch64")]
-        {
-            x = unsafe { hotpix_row_u8_neon(rm, r0, rp, out_row, thr) };
-        }
-
-        while x < sw - 1 {
-            let c = r0[x];
-            let m = median8_u8([
-                rm[x - 1], rm[x], rm[x + 1],
-                r0[x - 1],        r0[x + 1],
-                rp[x - 1], rp[x], rp[x + 1],
-            ]);
-            if c.abs_diff(m) > thr {
-                out_row[x] = m;
-            }
-            x += 1;
-        }
-    }
-    out
-}
-
-fn hotpix_cfa_impl<T: Copy + Send + Sync>(
+fn cfa_subplanes_process<T, S, F, G, H>(
     buf: &mut [T],
     width: usize,
     height: usize,
-    sigma: f32,
-    use_avx2: bool,
-    filter_sub: fn(&[T], usize, usize, f32, bool) -> Vec<T>,
-) {
-    let process_phase = |oy: usize, ox: usize| -> (usize, usize, Vec<T>) {
+    to_sub: F,
+    process_sub: G,
+    from_sub: H,
+) where
+    T: Copy + Send + Sync,
+    S: Send,
+    F: Fn(T) -> S + Sync,
+    G: Fn(&[S], usize, usize) -> Vec<S> + Sync,
+    H: Fn(S) -> T + Sync,
+{
+    let process_phase = |oy: usize, ox: usize| -> (usize, usize, Vec<S>) {
         let sh = (height - oy).div_ceil(2);
         let sw = (width - ox).div_ceil(2);
         let mut sub = Vec::with_capacity(sw * sh);
         for sy in 0..sh {
             let row = &buf[(oy + sy * 2) * width..];
             for sx in 0..sw {
-                sub.push(row[ox + sx * 2]);
+                sub.push(to_sub(row[ox + sx * 2]));
             }
         }
-        (sw, sh, filter_sub(&sub, sw, sh, sigma, use_avx2))
+        (sw, sh, process_sub(&sub, sw, sh))
     };
 
     let results = std::thread::scope(|scope| {
@@ -525,13 +508,33 @@ fn hotpix_cfa_impl<T: Copy + Send + Sync>(
     });
 
     for ((oy, ox), (sw, sh, clean)) in [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().zip(results) {
+        let mut it = clean.into_iter();
         for sy in 0..sh {
             let row = &mut buf[(oy + sy * 2) * width..];
             for sx in 0..sw {
-                row[ox + sx * 2] = clean[sy * sw + sx];
+                if let Some(v) = it.next() {
+                    row[ox + sx * 2] = from_sub(v);
+                }
             }
         }
     }
+}
+
+fn hotpix_cfa_impl<T: HotpixSample + Send + Sync>(
+    buf: &mut [T],
+    width: usize,
+    height: usize,
+    sigma: f32,
+    use_avx2: bool,
+) {
+    cfa_subplanes_process(
+        buf,
+        width,
+        height,
+        |v| v,
+        |sub, sw, sh| hotpix_subplane(sub, sw, sh, sigma, use_avx2),
+        |v| v,
+    );
 }
 
 /// Filter isolated hot/cold pixels on Bayer CFA per sub-plane using 8-neighbor median + MAD.
@@ -560,12 +563,12 @@ pub unsafe extern "C" fn mars_isp_hotpix_cfa_v1(
     match sample_bytes {
         1 if pixels <= isize::MAX as usize => {
             let buf = unsafe { slice::from_raw_parts_mut(raw, pixels) };
-            hotpix_cfa_impl(buf, width, height, sigma, use_avx2, hotpix_subplane_u8);
+            hotpix_cfa_impl(buf, width, height, sigma, use_avx2);
             0
         }
         2 if pixels <= isize::MAX as usize / size_of::<u16>() && raw.cast::<u16>().is_aligned() => {
             let buf = unsafe { slice::from_raw_parts_mut(raw.cast::<u16>(), pixels) };
-            hotpix_cfa_impl(buf, width, height, sigma, use_avx2, hotpix_subplane_u16);
+            hotpix_cfa_impl(buf, width, height, sigma, use_avx2);
             0
         }
         _ => -1,
@@ -792,35 +795,14 @@ fn denoise_bayer_impl<T: Copy + Send + Sync>(
     to_f32: fn(T) -> f32,
     from_f32: fn(f32) -> T,
 ) {
-    let process_phase = |oy: usize, ox: usize| -> (usize, usize, Vec<f32>) {
-        let sh = (height - oy).div_ceil(2);
-        let sw = (width - ox).div_ceil(2);
-        let mut sub = Vec::with_capacity(sw * sh);
-        for sy in 0..sh {
-            let row = &buf[(oy + sy * 2) * width..];
-            for sx in 0..sw {
-                sub.push(to_f32(row[ox + sx * 2]));
-            }
-        }
-        (sw, sh, denoise_anscombe_subplane(&sub, sw, sh, strength, white_level))
-    };
-
-    let results = std::thread::scope(|scope| {
-        let h0 = scope.spawn(|| process_phase(0, 0));
-        let h1 = scope.spawn(|| process_phase(0, 1));
-        let h2 = scope.spawn(|| process_phase(1, 0));
-        let r3 = process_phase(1, 1);
-        [h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap(), r3]
-    });
-
-    for ((oy, ox), (sw, sh, clean)) in [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().zip(results) {
-        for sy in 0..sh {
-            let row = &mut buf[(oy + sy * 2) * width..];
-            for sx in 0..sw {
-                row[ox + sx * 2] = from_f32(clean[sy * sw + sx]);
-            }
-        }
-    }
+    cfa_subplanes_process(
+        buf,
+        width,
+        height,
+        to_f32,
+        |sub, sw, sh| denoise_anscombe_subplane(sub, sw, sh, strength, white_level),
+        from_f32,
+    );
 }
 
 /// Variance-stabilized (Anscombe) Bayer CFA denoising per sub-plane before demosaic.
@@ -1032,29 +1014,11 @@ fn sharpen_y_impl<T: Copy + Send + Sync>(
     let n = width * height;
     let mut y_plane = vec![0.0f32; n];
     let row_samples = width * 3;
-    if height >= 128 && n >= 131_072 {
-        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8).min(height);
-        if threads > 1 {
-            let rows_per = height.div_ceil(threads);
-            std::thread::scope(|scope| {
-                for (yc, bc) in y_plane.chunks_mut(rows_per * width).zip(buf.chunks(rows_per * row_samples)) {
-                    scope.spawn(move || {
-                        for (i, px) in bc.chunks_exact(3).enumerate() {
-                            yc[i] = 0.299 * to_f32(px[0]) + 0.587 * to_f32(px[1]) + 0.114 * to_f32(px[2]);
-                        }
-                    });
-                }
-            });
-        } else {
-            for (i, px) in buf.chunks_exact(3).enumerate() {
-                y_plane[i] = 0.299 * to_f32(px[0]) + 0.587 * to_f32(px[1]) + 0.114 * to_f32(px[2]);
-            }
+    crate::parallel_zip_rows(buf, &mut y_plane, row_samples, width, height, n, 131_072, |_, bc, yc| {
+        for (i, px) in bc.chunks_exact(3).enumerate() {
+            yc[i] = 0.299 * to_f32(px[0]) + 0.587 * to_f32(px[1]) + 0.114 * to_f32(px[2]);
         }
-    } else {
-        for (i, px) in buf.chunks_exact(3).enumerate() {
-            y_plane[i] = 0.299 * to_f32(px[0]) + 0.587 * to_f32(px[1]) + 0.114 * to_f32(px[2]);
-        }
-    }
+    });
 
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
@@ -1142,20 +1106,7 @@ fn sharpen_y_impl<T: Copy + Send + Sync>(
         }
     };
 
-    if height >= 128 && n >= 131_072 {
-        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8).min(height);
-        if threads > 1 {
-            let rows_per = height.div_ceil(threads);
-            std::thread::scope(|scope| {
-                for (ti, chunk) in buf.chunks_mut(rows_per * row_samples).enumerate() {
-                    let y0 = ti * rows_per;
-                    scope.spawn(move || process(y0, chunk));
-                }
-            });
-            return;
-        }
-    }
-    process(0, buf);
+    crate::parallel_rows_mut(buf, row_samples, height, n, 131_072, process);
 }
 
 /// Despeckle single-pixel luma spikes and sharpen luminance in-place (RGB uint8/uint16).
@@ -1268,20 +1219,7 @@ fn lsc_mesh_impl<T: Copy + Send + Sync>(
         }
     };
 
-    if height >= 128 && width * height >= 131_072 {
-        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8).min(height);
-        if threads > 1 {
-            let rows_per = height.div_ceil(threads);
-            std::thread::scope(|scope| {
-                for (ti, chunk) in buf.chunks_mut(rows_per * row_elems).enumerate() {
-                    let y0 = ti * rows_per;
-                    scope.spawn(move || process(y0, chunk));
-                }
-            });
-            return;
-        }
-    }
-    process(0, buf);
+    crate::parallel_rows_mut(buf, row_elems, height, width * height, 131_072, process);
 }
 
 /// Apply 2D per-channel LSC gain mesh in-place (4 channels for Bayer 2D, 3 channels for RGB).

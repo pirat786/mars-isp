@@ -1483,27 +1483,18 @@ fn run_banded<T: Sample>(
     let stride = width * 3;
     let pixels = width * height;
     let band_fn = if mode == 0 { rcd_band::<T> } else { ahd_band::<T> };
-    #[cfg(not(target_os = "android"))]
-    {
-        if height >= 128 && pixels >= 131_072 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(height);
-            if threads > 1 {
-                let rows_per = height.div_ceil(threads).max(BAND_ROWS.min(height));
-                let band_elems = rows_per * stride;
-                std::thread::scope(|scope| {
-                    for (b_idx, chunk) in dst.chunks_mut(band_elems).enumerate() {
-                        let y0 = b_idx * rows_per;
-                        let y1 = (y0 + chunk.len() / stride).min(height);
-                        scope.spawn(move || band_fn(src, chunk, y0, y1, width, height, colors, max_val));
-                    }
-                });
-                return;
+    let threads = crate::parallel_threads(height, pixels, 131_072);
+    if threads > 1 {
+        let rows_per = height.div_ceil(threads).max(BAND_ROWS.min(height));
+        let band_elems = rows_per * stride;
+        std::thread::scope(|scope| {
+            for (b_idx, chunk) in dst.chunks_mut(band_elems).enumerate() {
+                let y0 = b_idx * rows_per;
+                let y1 = (y0 + chunk.len() / stride).min(height);
+                scope.spawn(move || band_fn(src, chunk, y0, y1, width, height, colors, max_val));
             }
-        }
+        });
+        return;
     }
     band_fn(src, dst, 0, height, width, height, colors, max_val);
 }

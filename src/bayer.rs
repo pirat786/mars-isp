@@ -666,35 +666,9 @@ fn demosaic<T: Sample>(src: &[T], dst: &mut [T], width: usize, height: usize, co
     let inner_rows = height - 2;
     let inner_dst = &mut dst[stride..(height - 1) * stride];
 
-    #[cfg(not(target_os = "android"))]
-    {
-        if inner_rows >= 128 && width * height >= 262_144 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(inner_rows);
-            if threads > 1 {
-                let rows_per = inner_rows.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (t_idx, chunk) in inner_dst.chunks_mut(rows_per * stride).enumerate() {
-                        let y_start = 1 + t_idx * rows_per;
-                        scope.spawn(move || {
-                            demosaic_rows(src, chunk, y_start, width, colors, use_simd);
-                        });
-                    }
-                });
-                dst.copy_within(stride..2 * stride, 0);
-                dst.copy_within(
-                    (height - 2) * stride..(height - 1) * stride,
-                    (height - 1) * stride,
-                );
-                return;
-            }
-        }
-    }
-
-    demosaic_rows(src, inner_dst, 1, width, colors, use_simd);
+    crate::parallel_rows_mut(inner_dst, stride, inner_rows, width * height, 262_144, |dy, chunk| {
+        demosaic_rows(src, chunk, 1 + dy, width, colors, use_simd);
+    });
     dst.copy_within(stride..2 * stride, 0);
     dst.copy_within(
         (height - 2) * stride..(height - 1) * stride,
@@ -1342,29 +1316,9 @@ fn demosaic_malvar<T: Sample>(
     let use_simd = false;
 
     let stride = width * 3;
-    #[cfg(not(target_os = "android"))]
-    {
-        if height >= 128 && width * height >= 262_144 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(height);
-            if threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (t_idx, chunk) in dst.chunks_mut(rows_per * stride).enumerate() {
-                        let y_start = t_idx * rows_per;
-                        scope.spawn(move || {
-                            demosaic_malvar_rows(src, chunk, y_start, width, height, colors, max_val, use_simd);
-                        });
-                    }
-                });
-                return;
-            }
-        }
-    }
-    demosaic_malvar_rows(src, dst, 0, width, height, colors, max_val, use_simd);
+    crate::parallel_rows_mut(dst, stride, height, width * height, 262_144, |y0, chunk| {
+        demosaic_malvar_rows(src, chunk, y0, width, height, colors, max_val, use_simd);
+    });
 }
 
 /// 5x5 Malvar-He-Cutler (HQ Linear) Bayer conversion to interleaved RGB (8- or 16-bit).
@@ -1480,32 +1434,9 @@ pub unsafe extern "C" fn mars_isp_unpack_mono10_v1(
     let input = unsafe { slice::from_raw_parts(src, input_len) };
     let output = unsafe { slice::from_raw_parts_mut(dst, pixels) };
 
-    #[cfg(not(target_os = "android"))]
-    {
-        if height >= 128 && pixels >= 262_144 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(height);
-            if threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (in_chunk, out_chunk) in input
-                        .chunks(rows_per * stride)
-                        .zip(output.chunks_mut(rows_per * width))
-                    {
-                        scope.spawn(move || {
-                            unpack_mono10_rows(in_chunk, out_chunk, width, stride, row_bytes);
-                        });
-                    }
-                });
-                return 0;
-            }
-        }
-    }
-
-    unpack_mono10_rows(input, output, width, stride, row_bytes);
+    crate::parallel_zip_rows(input, output, stride, width, height, pixels, 262_144, |_, in_chunk, out_chunk| {
+        unpack_mono10_rows(in_chunk, out_chunk, width, stride, row_bytes);
+    });
     0
 }
 
@@ -1578,78 +1509,34 @@ pub unsafe extern "C" fn mars_isp_bayer_cells_v1(
         return -1;
     };
 
-    let run = |s_u8: Option<&[u8]>, d_u8: Option<&mut [u8]>, s_u16: Option<&[u16]>, d_u16: Option<&mut [u16]>| {
+    let run_typed = |s: &[u8], d: &mut [u8]| {
         let dst_stride = out_w * 3;
-        match (s_u8, d_u8, s_u16, d_u16) {
-            (Some(s), Some(d), _, _) => {
-                #[cfg(not(target_os = "android"))]
-                if out_h >= 128 && out_w * out_h >= 65_536 {
-                    let threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(8)
-                        .min(out_h);
-                    if threads > 1 {
-                        let rows_per = out_h.div_ceil(threads);
-                        std::thread::scope(|scope| {
-                            for (t_idx, chunk) in d.chunks_mut(rows_per * dst_stride).enumerate() {
-                                let oy_start = t_idx * rows_per;
-                                scope.spawn(move || {
-                                    bayer_cells_rows(s, chunk, oy_start, width, out_w, pattern, step);
-                                });
-                            }
-                        });
-                        return;
-                    }
-                }
-                bayer_cells_rows(s, d, 0, width, out_w, pattern, step);
-            }
-            (_, _, Some(s), Some(d)) => {
-                #[cfg(not(target_os = "android"))]
-                if out_h >= 128 && out_w * out_h >= 65_536 {
-                    let threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(8)
-                        .min(out_h);
-                    if threads > 1 {
-                        let rows_per = out_h.div_ceil(threads);
-                        std::thread::scope(|scope| {
-                            for (t_idx, chunk) in d.chunks_mut(rows_per * dst_stride).enumerate() {
-                                let oy_start = t_idx * rows_per;
-                                scope.spawn(move || {
-                                    bayer_cells_rows(s, chunk, oy_start, width, out_w, pattern, step);
-                                });
-                            }
-                        });
-                        return;
-                    }
-                }
-                bayer_cells_rows(s, d, 0, width, out_w, pattern, step);
-            }
-            _ => {}
-        }
+        crate::parallel_rows_mut(d, dst_stride, out_h, out_w * out_h, 65_536, |oy_start, chunk| {
+            bayer_cells_rows(s, chunk, oy_start, width, out_w, pattern, step);
+        });
+    };
+    let run_typed_u16 = |s: &[u16], d: &mut [u16]| {
+        let dst_stride = out_w * 3;
+        crate::parallel_rows_mut(d, dst_stride, out_h, out_w * out_h, 65_536, |oy_start, chunk| {
+            bayer_cells_rows(s, chunk, oy_start, width, out_w, pattern, step);
+        });
     };
 
     unsafe {
         match sample_bytes {
             1 if dst_samples <= isize::MAX as usize => {
-                run(
-                    Some(slice::from_raw_parts(src, src_pixels)),
-                    Some(slice::from_raw_parts_mut(dst, dst_samples)),
-                    None,
-                    None,
+                run_typed(
+                    slice::from_raw_parts(src, src_pixels),
+                    slice::from_raw_parts_mut(dst, dst_samples),
                 );
             }
             2 if dst_samples <= isize::MAX as usize / size_of::<u16>()
                 && src.cast::<u16>().is_aligned()
                 && dst.cast::<u16>().is_aligned() =>
             {
-                run(
-                    None,
-                    None,
-                    Some(slice::from_raw_parts(src.cast::<u16>(), src_pixels)),
-                    Some(slice::from_raw_parts_mut(dst.cast::<u16>(), dst_samples)),
+                run_typed_u16(
+                    slice::from_raw_parts(src.cast::<u16>(), src_pixels),
+                    slice::from_raw_parts_mut(dst.cast::<u16>(), dst_samples),
                 );
             }
             _ => return -1,
@@ -1802,39 +1689,23 @@ pub unsafe extern "C" fn mars_isp_dpc_v1(
     let dst_slice = unsafe { slice::from_raw_parts_mut(dst, pixels) };
     let abs_thr = abs_thr_10bit * white_level / 1023.0;
 
-    let mut fixed: usize;
-    #[cfg(not(target_os = "android"))]
-    {
-        if height >= 128 && pixels >= 262_144 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(height);
-            if threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                let counts: std::vec::Vec<usize> = std::thread::scope(|scope| {
-                    let mut handles = std::vec::Vec::with_capacity(threads);
-                    for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * width).enumerate() {
-                        let y_start = t_idx * rows_per;
-                        handles.push(scope.spawn(move || {
-                            dpc_rows(src_slice, chunk, y_start, width, height, abs_thr, rel_thr)
-                        }));
-                    }
-                    handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
-                });
-                fixed = counts.into_iter().sum();
-            } else {
-                fixed = dpc_rows(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr);
+    let threads = crate::parallel_threads(height, pixels, 262_144);
+    let mut fixed = if threads > 1 {
+        let rows_per = height.div_ceil(threads);
+        let counts: std::vec::Vec<usize> = std::thread::scope(|scope| {
+            let mut handles = std::vec::Vec::with_capacity(threads);
+            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * width).enumerate() {
+                let y_start = t_idx * rows_per;
+                handles.push(scope.spawn(move || {
+                    dpc_rows(src_slice, chunk, y_start, width, height, abs_thr, rel_thr)
+                }));
             }
-        } else {
-            fixed = dpc_rows(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr);
-        }
-    }
-    #[cfg(target_os = "android")]
-    {
-        fixed = dpc_rows(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr);
-    }
+            handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
+        });
+        counts.into_iter().sum()
+    } else {
+        dpc_rows(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr)
+    };
 
     if defect_count > 0 && !defect_ys.is_null() && !defect_xs.is_null() {
         let ys = unsafe { slice::from_raw_parts(defect_ys, defect_count) };

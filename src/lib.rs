@@ -37,6 +37,77 @@ pub extern "C" fn mars_isp_abi_version() -> u32 {
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
+pub(crate) fn parallel_threads(rows: usize, pixels: usize, min_pixels: usize) -> usize {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (rows, pixels, min_pixels);
+        return 1;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if rows < 128 || pixels < min_pixels {
+            return 1;
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(rows)
+    }
+}
+
+pub(crate) fn parallel_rows_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
+    buf: &mut [T],
+    row_elems: usize,
+    rows: usize,
+    pixels: usize,
+    min_pixels: usize,
+    f: F,
+) {
+    let threads = parallel_threads(rows, pixels, min_pixels);
+    if threads > 1 && row_elems > 0 {
+        let rows_per = rows.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t_idx, chunk) in buf.chunks_mut(rows_per * row_elems).enumerate() {
+                let y0 = t_idx * rows_per;
+                let f_ref = &f;
+                scope.spawn(move || f_ref(y0, chunk));
+            }
+        });
+    } else {
+        f(0, buf);
+    }
+}
+
+pub(crate) fn parallel_zip_rows<S: Sync, D: Send, F: Fn(usize, &[S], &mut [D]) + Sync>(
+    src: &[S],
+    dst: &mut [D],
+    src_row: usize,
+    dst_row: usize,
+    rows: usize,
+    pixels: usize,
+    min_pixels: usize,
+    f: F,
+) {
+    let threads = parallel_threads(rows, pixels, min_pixels);
+    if threads > 1 && src_row > 0 && dst_row > 0 {
+        let rows_per = rows.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t_idx, (sc, dc)) in src
+                .chunks(rows_per * src_row)
+                .zip(dst.chunks_mut(rows_per * dst_row))
+                .enumerate()
+            {
+                let y0 = t_idx * rows_per;
+                let f_ref = &f;
+                scope.spawn(move || f_ref(y0, sc, dc));
+            }
+        });
+    } else {
+        f(0, src, dst);
+    }
+}
+
 /// Apply three channel-major WB tables, a row-major Q10 matrix and a tone table.
 ///
 /// # Safety
@@ -245,28 +316,9 @@ pub unsafe extern "C" fn mars_isp_apply_flipped_v1(
         }
     };
 
-    #[cfg(not(target_os = "android"))]
-    {
-        if height >= 128 && pixels >= 262_144 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(height);
-            if threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * row_bytes).enumerate() {
-                        let y_start = t_idx * rows_per;
-                        scope.spawn(move || process_rows(chunk, y_start));
-                    }
-                });
-                return 0;
-            }
-        }
-    }
-
-    process_rows(dst_slice, 0);
+    parallel_rows_mut(dst_slice, row_bytes, height, pixels, 262_144, |y0, chunk| {
+        process_rows(chunk, y0);
+    });
     0
 }
 
@@ -344,6 +396,43 @@ pub unsafe extern "C" fn mars_isp_still_finish_v1(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_still_v2_typed<L: Copy + Send + Sync>(
+    src_slice: &[f32],
+    dst_slice: &mut [L],
+    lut_slice: &[L],
+    pixels: usize,
+    gains: [f32; 3],
+    m: [f32; 9],
+    ccm_on: bool,
+    lift: f32,
+    white_level: f32,
+    hi_thr: f32,
+    max_idx: f32,
+) {
+    let run_chunk = |_: usize, s_chunk: &[f32], d_chunk: &mut [L]| {
+        for (sp, dp) in s_chunk.chunks_exact(3).zip(d_chunk.chunks_exact_mut(3)) {
+            let [i0, i1, i2] = still_finish_pixel(
+                sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
+            );
+            dp[0] = lut_slice[i0];
+            dp[1] = lut_slice[i1];
+            dp[2] = lut_slice[i2];
+        }
+    };
+    let threads = parallel_threads(pixels, pixels, 262_144);
+    if threads > 1 {
+        let px_per = pixels.div_ceil(threads) * 3;
+        std::thread::scope(|scope| {
+            for (sc, dc) in src_slice.chunks(px_per).zip(dst_slice.chunks_mut(px_per)) {
+                scope.spawn(move || run_chunk(0, sc, dc));
+            }
+        });
+    } else {
+        run_chunk(0, src_slice, dst_slice);
+    }
+}
+
 /// Fused linear still ISP with configurable highlight protection threshold.
 ///
 /// # Safety
@@ -398,69 +487,13 @@ pub unsafe extern "C" fn mars_isp_still_finish_v2(
         1 => {
             let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, samples) };
             let lut_slice = unsafe { core::slice::from_raw_parts(lut, lut_len) };
-            let run_chunk = |s_chunk: &[f32], d_chunk: &mut [u8]| {
-                for (sp, dp) in s_chunk.chunks_exact(3).zip(d_chunk.chunks_exact_mut(3)) {
-                    let [i0, i1, i2] = still_finish_pixel(
-                        sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
-                    );
-                    dp[0] = lut_slice[i0];
-                    dp[1] = lut_slice[i1];
-                    dp[2] = lut_slice[i2];
-                }
-            };
-            #[cfg(not(target_os = "android"))]
-            {
-                if pixels >= 262_144 {
-                    let threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(8);
-                    if threads > 1 {
-                        let px_per = pixels.div_ceil(threads) * 3;
-                        std::thread::scope(|scope| {
-                            for (sc, dc) in src_slice.chunks(px_per).zip(dst_slice.chunks_mut(px_per)) {
-                                scope.spawn(move || run_chunk(sc, dc));
-                            }
-                        });
-                        return 0;
-                    }
-                }
-            }
-            run_chunk(src_slice, dst_slice);
+            finish_still_v2_typed(src_slice, dst_slice, lut_slice, pixels, gains, m, ccm_on, lift, white_level, hi_thr, max_idx);
             0
         }
         2 if dst.cast::<u16>().is_aligned() && lut.cast::<u16>().is_aligned() => {
             let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
             let lut_slice = unsafe { core::slice::from_raw_parts(lut.cast::<u16>(), lut_len) };
-            let run_chunk = |s_chunk: &[f32], d_chunk: &mut [u16]| {
-                for (sp, dp) in s_chunk.chunks_exact(3).zip(d_chunk.chunks_exact_mut(3)) {
-                    let [i0, i1, i2] = still_finish_pixel(
-                        sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
-                    );
-                    dp[0] = lut_slice[i0];
-                    dp[1] = lut_slice[i1];
-                    dp[2] = lut_slice[i2];
-                }
-            };
-            #[cfg(not(target_os = "android"))]
-            {
-                if pixels >= 262_144 {
-                    let threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(8);
-                    if threads > 1 {
-                        let px_per = pixels.div_ceil(threads) * 3;
-                        std::thread::scope(|scope| {
-                            for (sc, dc) in src_slice.chunks(px_per).zip(dst_slice.chunks_mut(px_per)) {
-                                scope.spawn(move || run_chunk(sc, dc));
-                            }
-                        });
-                        return 0;
-                    }
-                }
-            }
-            run_chunk(src_slice, dst_slice);
+            finish_still_v2_typed(src_slice, dst_slice, lut_slice, pixels, gains, m, ccm_on, lift, white_level, hi_thr, max_idx);
             0
         }
         _ => -1,
@@ -771,23 +804,7 @@ fn finish_still_v3_typed<L: Copy + Send + Sync>(
         }
     };
 
-    #[cfg(not(target_os = "android"))]
-    {
-        if height >= 128 && pixels >= 262_144 {
-            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(height);
-            if threads > 1 {
-                let rows_per = height.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (ti, (sc, dc)) in src_slice.chunks(rows_per * row_samples).zip(dst_slice.chunks_mut(rows_per * row_samples)).enumerate() {
-                        let y0 = ti * rows_per;
-                        scope.spawn(move || run_rows(y0, sc, dc));
-                    }
-                });
-                return;
-            }
-        }
-    }
-    run_rows(0, src_slice, dst_slice);
+    parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
 }
 
 /// Fused linear WB -> optional radial shading -> CCM (highlight protection) -> lift -> sRGB LUT.
