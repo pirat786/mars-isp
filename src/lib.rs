@@ -14,6 +14,11 @@ mod aravis;
 mod bayer;
 
 #[cfg(not(target_os = "android"))]
+mod demosaic_hq;
+#[cfg(not(target_os = "android"))]
+pub use demosaic_hq::{mars_isp_demosaic_ahd_v1, mars_isp_demosaic_rcd_v1};
+
+#[cfg(not(target_os = "android"))]
 mod post;
 
 #[cfg(target_arch = "aarch64")]
@@ -449,6 +454,57 @@ pub unsafe extern "C" fn mars_isp_still_finish_v2(
     }
 }
 
+/// Build an sRGB tone LUT (uint8 or uint16) with optional extra shadow gamma and Reinhard shoulder.
+///
+/// # Safety
+/// `lut` must be valid, writable and aligned for `len` elements of `sample_bytes` bytes.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_srgb_lut_v1(
+    lut: *mut u8,
+    len: usize,
+    gamma: f32,
+    shoulder: f32,
+    sample_bytes: usize,
+) -> i32 {
+    if lut.is_null() || len < 2 || !gamma.is_finite() || gamma <= 0.0 || !shoulder.is_finite() || shoulder < 0.0 {
+        return -1;
+    }
+    let denom = (len - 1) as f32;
+    let eval = |i: usize| -> f32 {
+        let mut x = (i as f32) / denom;
+        if shoulder > 0.0 {
+            x = ((1.0 + shoulder) * x) / (1.0 + shoulder * x);
+        }
+        let mut y = if x <= 0.003_130_8 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
+        if (gamma - 1.0).abs() > 1e-4 {
+            y = y.clamp(0.0, 1.0).powf(gamma);
+        }
+        y.clamp(0.0, 1.0)
+    };
+    match sample_bytes {
+        1 if len <= isize::MAX as usize => {
+            let out = unsafe { core::slice::from_raw_parts_mut(lut, len) };
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = (eval(i) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+            0
+        }
+        2 if len <= isize::MAX as usize / core::mem::size_of::<u16>() && lut.cast::<u16>().is_aligned() => {
+            let out = unsafe { core::slice::from_raw_parts_mut(lut.cast::<u16>(), len) };
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = (eval(i) * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16;
+            }
+            0
+        }
+        _ => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,5 +674,21 @@ mod tests {
             );
         }
         assert_eq!(&dst16[..3], &[100 * 64, 100 * 64, 50 * 64]);
+    }
+
+    #[test]
+    fn srgb_lut_v1_gamma_and_shoulder() {
+        let mut lut_base = [0u8; 256];
+        let mut lut_dark = [0u8; 256];
+        let mut lut_sh = [0u8; 256];
+        unsafe {
+            assert_eq!(mars_isp_srgb_lut_v1(lut_base.as_mut_ptr(), 256, 1.0, 0.0, 1), 0);
+            assert_eq!(mars_isp_srgb_lut_v1(lut_dark.as_mut_ptr(), 256, 1.4, 0.0, 1), 0);
+            assert_eq!(mars_isp_srgb_lut_v1(lut_sh.as_mut_ptr(), 256, 1.4, 2.0, 1), 0);
+        }
+        assert_eq!(lut_base[0], 0);
+        assert_eq!(lut_base[255], 255);
+        assert!(lut_dark[64] < lut_base[64]);
+        assert!(lut_sh[64] > lut_dark[64]);
     }
 }

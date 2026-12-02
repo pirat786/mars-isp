@@ -1,8 +1,12 @@
 use core::{mem::size_of, slice};
 
-const PATTERNS: [[usize; 4]; 4] = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]];
+pub(crate) const PATTERNS: [[usize; 4]; 4] = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]];
 
-trait Sample: Copy + Default + Send + Sync {
+pub(crate) fn bayer_colors(pattern: usize) -> Option<[usize; 4]> {
+    PATTERNS.get(pattern).copied()
+}
+
+pub(crate) trait Sample: Copy + Default + Send + Sync {
     fn to_u32(self) -> u32;
     fn from_u32(v: u32) -> Self;
     fn demosaic_row_simd(
@@ -744,7 +748,7 @@ fn malvar_pixel<T: Sample>(
 }
 
 #[inline(always)]
-fn reflect_cfa(i: isize, len: usize) -> usize {
+pub(crate) fn reflect_cfa(i: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }

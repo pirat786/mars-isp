@@ -72,12 +72,23 @@ int mars_isp_demosaic_malvar_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     size_t pattern, size_t sample_bytes);
 
+int mars_isp_demosaic_rcd_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t pattern, size_t sample_bytes);
+
+int mars_isp_demosaic_ahd_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t pattern, size_t sample_bytes);
+
 int mars_isp_defringe_v1(
     uint8_t *rgb, size_t width, size_t height, float strength, size_t sample_bytes);
 
 int mars_isp_denoise_chroma_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     size_t strength, size_t sample_bytes);
+
+int mars_isp_srgb_lut_v1(
+    uint8_t *lut, size_t len, float gamma, float shoulder, size_t sample_bytes);
 
 int mars_isp_bayer_cells_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,

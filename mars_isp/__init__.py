@@ -11,7 +11,7 @@ import threading
 __all__ = [
     "available", "discover", "NativeBayerStream", "try_apply",
     "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
-    "finish_still_rgb", "defringe", "denoise_chroma",
+    "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma",
     "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
 ]
@@ -78,7 +78,7 @@ _BAYER_PATTERNS = {"RGGB": 0, "BGGR": 1, "GRBG": 2, "GBRG": 3}
 def demosaic(raw, pattern: str, *, out=None, method: str = "ea"):
     """Convert 2D uint8 or uint16 Bayer to RGB with the same dtype, or return None if unavailable.
 
-    method: ``"ea"`` (3x3 edge-aware, fastest) or ``"malvar5x5"`` (5x5 HQ linear).
+    method: ``"ea"`` (3x3 edge-aware), ``"malvar5x5"`` (5x5 HQ), ``"rcd"``, or ``"ahd"``.
     """
     import numpy as np
 
@@ -91,9 +91,15 @@ def demosaic(raw, pattern: str, *, out=None, method: str = "ea"):
         or not out.flags.aligned or not out.flags.writeable or np.shares_memory(raw, out)
     ):
         raise ValueError("Expected a separate, contiguous and writable RGB output buffer")
-    symbol = "mars_isp_demosaic_malvar_v1" if method == "malvar5x5" else "mars_isp_demosaic_v1"
+    symbol_map = {
+        "ea": "mars_isp_demosaic_v1",
+        "malvar5x5": "mars_isp_demosaic_malvar_v1",
+        "rcd": "mars_isp_demosaic_rcd_v1",
+        "ahd": "mars_isp_demosaic_ahd_v1",
+    }
+    symbol = symbol_map.get(method, "mars_isp_demosaic_v1")
     native = _load_bayer_function(symbol)
-    if native is None and method == "malvar5x5":
+    if native is None and symbol != "mars_isp_demosaic_v1":
         native = _load_bayer_function("mars_isp_demosaic_v1")
     if native is None:
         return None
@@ -240,8 +246,9 @@ def _load_still_finish_fn():
 
 
 def finish_still_rgb(
-    rgb, gains, matrix, lift: float, lut, white_level: float,
+    rgb, gains, matrix, lift: float, lut=None, white_level: float = 255.0,
     *, use_ccm: bool = True, highlight_threshold: float = 0.70,
+    gamma: float = 1.0, shoulder: float = 0.0,
 ):
     """Fused linear WB -> CCM (highlight protection) -> lift -> sRGB LUT, or None if unavailable."""
     import numpy as np
@@ -250,6 +257,8 @@ def finish_still_rgb(
     if loaded is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
     ver, native = loaded
+    if lut is None:
+        lut = srgb_lut(white_level, gamma=gamma, shoulder=shoulder)
     lut_arr = np.require(lut, requirements=["C", "A"])
     if lut_arr.ndim != 1 or lut_arr.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         return None
@@ -329,15 +338,52 @@ def denoise_chroma(rgb, strength: int = 4):
     return out
 
 
-@lru_cache(maxsize=32)
-def _srgb_curve(gamma: float):
+_SRGB_LUT_CACHE: dict[tuple[int, float, float, bool], object] = {}
+
+
+@lru_cache(maxsize=1)
+def _load_srgb_lut_fn():
+    fn = getattr(_load_native_mars_library(), "mars_isp_srgb_lut_v1", None)
+    if fn is not None:
+        s = ctypes.c_size_t
+        fn.argtypes = [ctypes.c_void_p, s, ctypes.c_float, ctypes.c_float, s]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def srgb_lut(white_level: float = 255.0, *, gamma: float = 1.0, shoulder: float = 0.0, out16: bool = False):
+    """Build (and cache) an sRGB tone LUT with optional extra shadow gamma and Reinhard shoulder."""
     import numpy as np
 
-    x = np.arange(256, dtype=np.float32) / 255.0
-    curve = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1.0 / 2.4) - 0.055)
-    if abs(gamma - 1.0) > 1e-4:
-        curve = np.power(np.clip(curve, 0.0, 1.0), gamma)
-    return np.clip(np.rint(curve * 255.0), 0, 255).astype(np.uint8)
+    n = max(int(round(float(white_level))), 1) + 1
+    g = float(gamma)
+    sh = max(0.0, float(shoulder))
+    key = (n, round(g, 4), round(sh, 4), bool(out16))
+    cached = _SRGB_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    dtype = np.uint16 if out16 else np.uint8
+    native = _load_srgb_lut_fn()
+    if native is not None:
+        out = np.empty(n, dtype=dtype)
+        if native(out.ctypes.data, n, g, sh, out.itemsize) == 0:
+            _SRGB_LUT_CACHE[key] = out
+            return out
+    x = np.arange(n, dtype=np.float32) / float(max(n - 1, 1))
+    if sh > 0.0:
+        x = ((1.0 + sh) * x) / (1.0 + sh * x)
+    curve = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(np.maximum(x, 0.0031308), 1.0 / 2.4) - 0.055)
+    if abs(g - 1.0) > 1e-4:
+        curve = np.power(np.clip(curve, 0.0, 1.0), g)
+    scale = 65535.0 if out16 else 255.0
+    out = np.clip(np.rint(curve * scale), 0, int(scale)).astype(dtype)
+    _SRGB_LUT_CACHE[key] = out
+    return out
+
+
+@lru_cache(maxsize=32)
+def _srgb_curve(gamma: float, shoulder: float = 0.0):
+    return srgb_lut(255.0, gamma=gamma, shoulder=shoulder, out16=False)
 
 
 def preview_tables(gains, *, lift: float = 1.0, gamma: float = 1.0, curve=None):
