@@ -45,23 +45,56 @@ fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
 #[cfg(unix)]
 mod sys_zlib {
     use super::*;
-    use core::ffi::{c_char, c_ulong};
-    use core::mem::transmute;
+    use core::ffi::{c_char, c_uint, c_ulong};
+    use core::mem::{size_of, transmute};
     use std::sync::OnceLock;
 
     const RTLD_LAZY: c_int = 1;
+    const Z_DEFLATED: c_int = 8;
+    const Z_DEFAULT_STRATEGY: c_int = 0;
+    const Z_FULL_FLUSH: c_int = 3;
+    const Z_FINISH: c_int = 4;
+    const Z_OK: c_int = 0;
+    const Z_STREAM_END: c_int = 1;
+
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
+    #[repr(C)]
+    struct ZStream {
+        next_in: *const u8,
+        avail_in: c_uint,
+        total_in: c_ulong,
+        next_out: *mut u8,
+        avail_out: c_uint,
+        total_out: c_ulong,
+        msg: *const c_char,
+        state: *mut c_void,
+        zalloc: *mut c_void,
+        zfree: *mut c_void,
+        opaque: *mut c_void,
+        data_type: c_int,
+        adler: c_ulong,
+        reserved: c_ulong,
+    }
+
     type CompressBoundFn = unsafe extern "C" fn(c_ulong) -> c_ulong;
     type Compress2Fn = unsafe extern "C" fn(*mut u8, *mut c_ulong, *const u8, c_ulong, c_int) -> c_int;
+    type ZlibVersionFn = unsafe extern "C" fn() -> *const c_char;
+    type DeflateInit2Fn = unsafe extern "C" fn(*mut ZStream, c_int, c_int, c_int, c_int, c_int, *const c_char, c_int) -> c_int;
+    type DeflateFn = unsafe extern "C" fn(*mut ZStream, c_int) -> c_int;
+    type DeflateEndFn = unsafe extern "C" fn(*mut ZStream) -> c_int;
 
     #[derive(Clone, Copy)]
     struct ZlibApi {
         compress_bound: CompressBoundFn,
         compress2: Compress2Fn,
+        zlib_version: Option<ZlibVersionFn>,
+        deflate_init2: Option<DeflateInit2Fn>,
+        deflate: Option<DeflateFn>,
+        deflate_end: Option<DeflateEndFn>,
     }
     unsafe impl Send for ZlibApi {}
     unsafe impl Sync for ZlibApi {}
@@ -89,15 +122,106 @@ mod sys_zlib {
             if cb.is_null() || c2.is_null() {
                 return None;
             }
+            let zv = dlsym(handle, b"zlibVersion\0".as_ptr().cast());
+            let di = dlsym(handle, b"deflateInit2_\0".as_ptr().cast());
+            let df = dlsym(handle, b"deflate\0".as_ptr().cast());
+            let de = dlsym(handle, b"deflateEnd\0".as_ptr().cast());
             Some(ZlibApi {
                 compress_bound: transmute::<*mut c_void, CompressBoundFn>(cb),
                 compress2: transmute::<*mut c_void, Compress2Fn>(c2),
+                zlib_version: (!zv.is_null()).then(|| transmute::<*mut c_void, ZlibVersionFn>(zv)),
+                deflate_init2: (!di.is_null()).then(|| transmute::<*mut c_void, DeflateInit2Fn>(di)),
+                deflate: (!df.is_null()).then(|| transmute::<*mut c_void, DeflateFn>(df)),
+                deflate_end: (!de.is_null()).then(|| transmute::<*mut c_void, DeflateEndFn>(de)),
             })
         })
     }
 
-    pub(super) fn compress_zlib(src: &[u8], level: c_int) -> Option<Vec<u8>> {
+    fn adler32_combine(a1: u32, a2: u32, len2: usize) -> u32 {
+        const BASE: u64 = 65521;
+        let rem = (len2 as u64) % BASE;
+        let mut s1 = u64::from(a1 & 0xFFFF);
+        let mut s2 = (rem * s1) % BASE;
+        s1 += u64::from(a2 & 0xFFFF) + BASE - 1;
+        s2 += u64::from((a1 >> 16) & 0xFFFF) + u64::from((a2 >> 16) & 0xFFFF) + BASE - rem;
+        s1 %= BASE;
+        s2 %= BASE;
+        ((s2 as u32) << 16) | (s1 as u32)
+    }
+
+    fn compress_raw_strip(api: ZlibApi, strip: &[u8], level: c_int, last: bool) -> Option<(Vec<u8>, u32, usize)> {
+        let ver_fn = api.zlib_version?;
+        let init2 = api.deflate_init2?;
+        let deflate_fn = api.deflate?;
+        let end_fn = api.deflate_end?;
+        unsafe {
+            let ver = ver_fn();
+            let mut strm: ZStream = core::mem::zeroed();
+            if init2(
+                &mut strm,
+                level,
+                Z_DEFLATED,
+                -15,
+                8,
+                Z_DEFAULT_STRATEGY,
+                ver,
+                size_of::<ZStream>() as c_int,
+            ) != Z_OK
+            {
+                return None;
+            }
+            let bound = (api.compress_bound)(strip.len() as c_ulong) as usize + 64;
+            let mut out = vec![0u8; bound];
+            strm.next_in = strip.as_ptr();
+            strm.avail_in = strip.len() as c_uint;
+            strm.next_out = out.as_mut_ptr();
+            strm.avail_out = out.len() as c_uint;
+            let flush = if last { Z_FINISH } else { Z_FULL_FLUSH };
+            let rc = deflate_fn(&mut strm, flush);
+            let produced = strm.total_out as usize;
+            end_fn(&mut strm);
+            let ok = if last { rc == Z_STREAM_END } else { rc == Z_OK && strm.avail_in == 0 };
+            if !ok {
+                return None;
+            }
+            out.truncate(produced);
+            Some((out, adler32(strip), strip.len()))
+        }
+    }
+
+    pub(super) fn compress_zlib(src: &[u8], level: c_int, rows: usize, scan_stride: usize) -> Option<Vec<u8>> {
         let api = load_zlib()?;
+        let threads = crate::parallel_threads(rows, src.len(), 262_144);
+        if threads > 1 && api.deflate_init2.is_some() && src.len() <= u32::MAX as usize {
+            let rows_per = rows.div_ceil(threads);
+            let strip_bytes = rows_per * scan_stride;
+            let chunks: Vec<&[u8]> = src.chunks(strip_bytes).collect();
+            let n = chunks.len();
+            let results: Vec<Option<(Vec<u8>, u32, usize)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        let is_last = i + 1 == n;
+                        scope.spawn(move || compress_raw_strip(api, c, level, is_last))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+            });
+            if results.iter().all(Option::is_some) {
+                let total: usize = results.iter().flatten().map(|r| r.0.len()).sum();
+                let mut out = Vec::with_capacity(2 + total + 4);
+                out.push(0x78);
+                out.push(0x01);
+                let mut adler = 1u32;
+                for item in results.into_iter().flatten() {
+                    out.extend_from_slice(&item.0);
+                    adler = adler32_combine(adler, item.1, item.2);
+                }
+                out.extend_from_slice(&adler.to_be_bytes());
+                return Some(out);
+            }
+        }
         unsafe {
             let src_len = src.len() as c_ulong;
             let bound = (api.compress_bound)(src_len) as usize;
@@ -116,7 +240,7 @@ mod sys_zlib {
 #[cfg(not(unix))]
 mod sys_zlib {
     use super::*;
-    pub(super) fn compress_zlib(_src: &[u8], _level: c_int) -> Option<Vec<u8>> {
+    pub(super) fn compress_zlib(_src: &[u8], _level: c_int, _rows: usize, _scan_stride: usize) -> Option<Vec<u8>> {
         None
     }
 }
@@ -229,7 +353,7 @@ pub unsafe extern "C" fn mars_isp_encode_png_v1(
     }
 
     let z_level = level.clamp(0, 9);
-    let compressed = match sys_zlib::compress_zlib(&raw_scanlines, z_level) {
+    let compressed = match sys_zlib::compress_zlib(&raw_scanlines, z_level, height, row_bytes + 1) {
         Some(c) => c,
         None if z_level == 0 => compress_zlib_stored(&raw_scanlines),
         None => return -2,

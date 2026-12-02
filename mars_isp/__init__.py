@@ -13,7 +13,7 @@ __all__ = [
     "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
     "hotpix_cfa", "denoise_bayer", "sharpen_y", "lsc_mesh",
     "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma", "radial_shade", "mask_ring",
-    "flip_rgb", "auto_wb_lift", "encode_png",
+    "flip_rgb", "auto_wb_lift", "encode_png", "neutralize_clipped", "IspPipeline",
     "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
 ]
@@ -581,15 +581,24 @@ def flip_rgb(frame, *, hflip: bool = False, vflip: bool = False):
     return out if rc == 0 else None
 
 
-def auto_wb_lift(rgb, matrix, white_level: float, *, use_ccm: bool = True, gains=None):
-    """Compute gray-world WB gains (if gains is None) and dim-lift gain over the fisheye ring."""
+def auto_wb_lift(
+    rgb,
+    matrix,
+    white_level: float,
+    *,
+    use_ccm: bool = True,
+    gains=None,
+    ring: tuple[float, float] = (0.32, 0.78),
+    chroma_max: float = 0.22,
+    target_med: float = 0.16,
+):
+    """Compute gray-world WB gains (if gains is None) and dim-lift gain over the given ring/region.
+
+    Pass ``ring=(0.0, 1.0)`` to sample the entire frame instead of a fisheye ring.
+    """
     import numpy as np
 
-    fn = _isp_function(
-        "mars_isp_auto_wb_lift_v1",
-        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_PTR, _C_PTR),
-    )
-    if fn is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+    if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
     src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
     mat_arr = np.ascontiguousarray(matrix, dtype=np.float32)
@@ -601,13 +610,51 @@ def auto_wb_lift(rgb, matrix, white_level: float, *, use_ccm: bool = True, gains
         return None
     lift_val = _C_FLOAT(1.0)
     h, w = src.shape[:2]
-    rc = fn(
-        src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
-        float(white_level), int(bool(compute_wb)), g_arr.ctypes.data, ctypes.byref(lift_val),
+
+    fn2 = _isp_function(
+        "mars_isp_auto_wb_lift_v2",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR),
     )
+    if fn2 is not None:
+        r_lo, r_hi = float(ring[0]), float(ring[1])
+        rc = fn2(
+            src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
+            float(white_level), int(bool(compute_wb)), r_lo, r_hi, float(chroma_max), float(target_med),
+            g_arr.ctypes.data, ctypes.byref(lift_val),
+        )
+    else:
+        fn = _isp_function(
+            "mars_isp_auto_wb_lift_v1",
+            (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_PTR, _C_PTR),
+        )
+        if fn is None:
+            return None
+        rc = fn(
+            src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
+            float(white_level), int(bool(compute_wb)), g_arr.ctypes.data, ctypes.byref(lift_val),
+        )
     if rc != 0:
         return None
     return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
+
+
+def neutralize_clipped(rgb, white_level: float, gains):
+    """Neutralize sensor-clipped pixels (green >= 0.98 * white_level) in-place on uint16/float32 RGB."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_neutralize_clipped_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE))
+    if fn is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+        return None
+    if rgb.dtype not in (np.dtype("uint16"), np.dtype("float32")):
+        return None
+    if not rgb.flags.c_contiguous or not rgb.flags.aligned or not rgb.flags.writeable:
+        return None
+    g_arr = np.ascontiguousarray(gains, dtype=np.float32)
+    if g_arr.shape != (3,):
+        return None
+    h, w = rgb.shape[:2]
+    rc = fn(rgb.ctypes.data, w, h, float(white_level), g_arr.ctypes.data, int(rgb.itemsize))
+    return rgb if rc == 0 else None
 
 
 class AravisError(RuntimeError):
@@ -1197,3 +1244,9 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, 
     if np.shares_memory(dst, tone):
         tone = tone.copy()
     return _run_stream_isp(apply, src, dst, coeff, tables, tone, hflip=hflip, vflip=vflip)
+
+
+try:
+    from mars_isp.pipeline import IspPipeline  # noqa: E402
+except ImportError:
+    IspPipeline = None
