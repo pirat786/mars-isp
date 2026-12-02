@@ -107,7 +107,46 @@ _DIRECT_OPS: dict[str, Callable[..., Any]] = {
     "radial_shade": ops.radial_shade,
     "flip": ops.flip_rgb,
     "neutralize_clipped": ops.neutralize_clipped,
+    "frame_stats": ops.frame_stats,
+    "remap": ops.remap,
+    "polar_unwrap": ops.polar_unwrap,
+    "resize": ops.resize,
+    "blend_feather": ops.blend_feather,
 }
+
+
+class IspWorkspace:
+    """Reusable preallocated buffers for zero-alloc IspPipeline execution across frame series."""
+
+    def __init__(self) -> None:
+        self._demosaic: Any = None
+        self._out: Any = None
+
+    def get_demosaic(self, shape: tuple[int, ...], dtype: Any):
+        import numpy as np
+
+        if (
+            self._demosaic is None
+            or self._demosaic.shape != shape
+            or self._demosaic.dtype != dtype
+            or not self._demosaic.flags.c_contiguous
+            or not self._demosaic.flags.writeable
+        ):
+            self._demosaic = np.empty(shape, dtype=dtype)
+        return self._demosaic
+
+    def get_out(self, shape: tuple[int, ...], dtype: Any):
+        import numpy as np
+
+        if (
+            self._out is None
+            or self._out.shape != shape
+            or self._out.dtype != dtype
+            or not self._out.flags.c_contiguous
+            or not self._out.flags.writeable
+        ):
+            self._out = np.empty(shape, dtype=dtype)
+        return self._out
 
 
 def available_steps() -> dict[str, tuple[str, ...]]:
@@ -219,7 +258,7 @@ class IspPipeline:
         parts.extend(self.post_steps)
         return " -> ".join(parts)
 
-    def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0):
+    def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0, *, workspace: IspWorkspace | None = None):
         """Execute the configured pipeline on a 2D uint8/uint16 Bayer array."""
         import numpy as np
 
@@ -238,7 +277,8 @@ class IspPipeline:
         else:
             work_dem = work
 
-        rgb = ops.demosaic(work_dem, pattern, method=self.demosaic)
+        dem_buf = workspace.get_demosaic((*work_dem.shape, 3), work_dem.dtype) if workspace is not None else None
+        rgb = ops.demosaic(work_dem, pattern, out=dem_buf, method=self.demosaic)
         if rgb is None:
             raise RuntimeError(f"mars_isp.demosaic unavailable for method={self.demosaic!r}")
 
@@ -253,10 +293,6 @@ class IspPipeline:
                 out = _step_flip(out, self)
             return out
 
-        rgb_f = np.ascontiguousarray(rgb, dtype=np.float32)
-        if self.linear_hook is not None:
-            rgb_f = np.ascontiguousarray(self.linear_hook(rgb_f), dtype=np.float32)
-
         ccm_arr = np.asarray(self.ccm, dtype=np.float32).reshape(3, 3)
         if isinstance(self.awb, (tuple, list)):
             gains_in = tuple(float(v) for v in self.awb[:3])
@@ -265,8 +301,15 @@ class IspPipeline:
         else:
             gains_in = None
 
+        if rgb.dtype == np.dtype("uint16") and self.linear_hook is None and not self.do_neutralize_clipped:
+            rgb_in = rgb
+        else:
+            rgb_in = np.ascontiguousarray(rgb, dtype=np.float32)
+            if self.linear_hook is not None:
+                rgb_in = np.ascontiguousarray(self.linear_hook(rgb_in), dtype=np.float32)
+
         wb_lift = ops.auto_wb_lift(
-            rgb_f, ccm_arr, wl,
+            rgb_in, ccm_arr, wl,
             use_ccm=self.use_ccm, gains=gains_in,
             ring=self.ring, chroma_max=self.chroma_max, target_med=self.target_med,
         )
@@ -276,14 +319,16 @@ class IspPipeline:
             gains, auto_lift = (gains_in or (1.0, 1.0, 1.0)), 1.0
 
         if self.do_neutralize_clipped:
-            ops.neutralize_clipped(rgb_f, wl, gains)
+            ops.neutralize_clipped(rgb_in, wl, gains)
 
         lift_val = float(self.lift) if self.lift is not None else float(auto_lift)
         lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16)
+        out_dtype = np.uint16 if self.out16 else np.uint8
+        out_buf = workspace.get_out(rgb_in.shape, out_dtype) if workspace is not None else None
         out = ops.finish_still_rgb(
-            rgb_f, gains, ccm_arr, lift_val, lut=lut, white_level=wl,
+            rgb_in, gains, ccm_arr, lift_val, lut=lut, white_level=wl,
             use_ccm=self.use_ccm, highlight_threshold=float(self.highlight_threshold),
-            shade=self.shade,
+            shade=self.shade, out=out_buf,
         )
         if out is None:
             raise RuntimeError("mars_isp.finish_still_rgb unavailable")

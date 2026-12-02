@@ -204,26 +204,51 @@ def finish_still_rgb(
     gamma: float = 1.0,
     shoulder: float = 0.0,
     shade: tuple[float, ...] | None = None,
+    out: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Fused linear WB -> optional radial shade -> CCM (highlight protection) -> lift -> sRGB LUT."""
     import numpy as np
 
-    loaded = _load_versioned_fn(_STILL_FINISH_SPECS)
-    if loaded is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+    if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
-    ver, native = loaded
     if lut is None:
         lut = srgb_lut(white_level, gamma=gamma, shoulder=shoulder)
     lut_arr = np.require(lut, requirements=["C", "A"])
     if lut_arr.ndim != 1 or lut_arr.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         return None
-    src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
     gains_arr = np.ascontiguousarray(gains, dtype=np.float32)
     mat_arr = np.ascontiguousarray(matrix, dtype=np.float32)
     if gains_arr.shape != (3,) or mat_arr.shape != (3, 3):
         return None
-    h, w = src.shape[:2]
-    out = np.empty((h, w, 3), dtype=lut_arr.dtype)
+    h, w = rgb.shape[:2]
+    if out is None or out.shape != (h, w, 3) or out.dtype != lut_arr.dtype or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty((h, w, 3), dtype=lut_arr.dtype)
+
+    if rgb.dtype == np.dtype("uint16"):
+        fn_u16 = _isp_function(
+            "mars_isp_still_finish_u16_v1",
+            (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE),
+        )
+        if fn_u16 is not None:
+            shade_arr = None
+            if shade is not None:
+                shade_arr = np.ascontiguousarray(shade, dtype=np.float32)
+                if shade_arr.shape != (7,):
+                    return None
+            src_u16 = np.require(rgb, dtype=np.uint16, requirements=["C", "A"])
+            status = fn_u16(
+                src_u16.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, mat_arr.ctypes.data,
+                int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
+                shade_arr.ctypes.data if shade_arr is not None else 0,
+                lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
+            )
+            return out if status == 0 else None
+
+    loaded = _load_versioned_fn(_STILL_FINISH_SPECS)
+    if loaded is None:
+        return None
+    ver, native = loaded
+    src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
     if ver == 3:
         shade_arr = None
         if shade is not None:
@@ -515,11 +540,8 @@ def auto_wb_lift(
     """Compute gray-world WB gains (if gains is None) and dim-lift gain over the given ring/region."""
     import numpy as np
 
-    loaded = _load_versioned_fn(_AUTO_WB_SPECS)
-    if loaded is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
+    if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
-    ver, fn = loaded
-    src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
     mat_arr = np.ascontiguousarray(matrix, dtype=np.float32)
     if mat_arr.shape != (3, 3):
         return None
@@ -528,7 +550,29 @@ def auto_wb_lift(
     if g_arr.shape != (3,):
         return None
     lift_val = _C_FLOAT(1.0)
-    h, w = src.shape[:2]
+    h, w = rgb.shape[:2]
+
+    if rgb.dtype == np.dtype("uint16"):
+        fn_u16 = _isp_function(
+            "mars_isp_auto_wb_lift_u16_v1",
+            (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR),
+        )
+        if fn_u16 is not None:
+            src_u16 = np.require(rgb, dtype=np.uint16, requirements=["C", "A"])
+            rc = fn_u16(
+                src_u16.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
+                float(white_level), int(bool(compute_wb)), float(ring[0]), float(ring[1]),
+                float(chroma_max), float(target_med), g_arr.ctypes.data, ctypes.byref(lift_val),
+            )
+            if rc != 0:
+                return None
+            return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
+
+    loaded = _load_versioned_fn(_AUTO_WB_SPECS)
+    if loaded is None:
+        return None
+    ver, fn = loaded
+    src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
     if ver == 2:
         rc = fn(
             src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
@@ -697,3 +741,186 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, 
     if np.shares_memory(dst, tone):
         tone = tone.copy()
     return _run_stream_isp(apply, src, dst, coeff, tables, tone, hflip=hflip, vflip=vflip)
+
+
+def frame_stats(buf: np.ndarray, white_level: float | None = None) -> dict[str, float] | None:
+    """Compute single-pass frame stats (min, max, mean, clipped_pct, focus) on 2D/3D uint8/uint16."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_frame_stats_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR))
+    if fn is None or buf is None or buf.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    if buf.ndim == 2:
+        h, w = buf.shape
+        ch = 1
+    elif buf.ndim == 3 and buf.shape[2] in (1, 3):
+        h, w, ch = buf.shape
+    else:
+        return None
+    src = np.require(buf, requirements=["C", "A"])
+    wl = float(white_level) if white_level is not None else (255.0 if src.dtype == np.dtype("uint8") else 1023.0)
+    out = (_C_FLOAT * 5)()
+    if fn(src.ctypes.data, w, h, ch, int(src.itemsize), wl, out) != 0:
+        return None
+    return {"min": float(out[0]), "max": float(out[1]), "mean": float(out[2]), "clipped_pct": float(out[3]), "focus": float(out[4])}
+
+
+def remap(src: np.ndarray, map_x: np.ndarray, map_y: np.ndarray, *, out: np.ndarray | None = None) -> np.ndarray | None:
+    """Multi-threaded bilinear remap (BORDER_CONSTANT 0) for uint8/uint16 1ch or 3ch images."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_remap_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE))
+    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    if src.ndim == 2:
+        sh, sw = src.shape
+        ch = 1
+        tail = ()
+    elif src.ndim == 3 and src.shape[2] in (1, 3):
+        sh, sw, ch = src.shape
+        tail = (ch,)
+    else:
+        return None
+    mx = np.require(map_x, dtype=np.float32, requirements=["C", "A"])
+    my = np.require(map_y, dtype=np.float32, requirements=["C", "A"])
+    if mx.ndim != 2 or mx.shape != my.shape:
+        return None
+    dh, dw = mx.shape
+    src_c = np.require(src, requirements=["C", "A"])
+    out_shape = (dh, dw, *tail)
+    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty(out_shape, dtype=src_c.dtype)
+    if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, dw, dh, mx.ctypes.data, my.ctypes.data, ch, int(src_c.itemsize)) != 0:
+        return None
+    return out
+
+
+def polar_unwrap(
+    src: np.ndarray,
+    cx: float,
+    cy: float,
+    r_inner: float,
+    r_outer: float,
+    out_w: int,
+    out_h: int,
+    *,
+    out: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Direct 360-degree polar ring unwrap without intermediate map_x/map_y buffers."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_polar_unwrap_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_SIZE))
+    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    if src.ndim == 2:
+        sh, sw = src.shape
+        ch = 1
+        tail = ()
+    elif src.ndim == 3 and src.shape[2] in (1, 3):
+        sh, sw, ch = src.shape
+        tail = (ch,)
+    else:
+        return None
+    src_c = np.require(src, requirements=["C", "A"])
+    out_shape = (int(out_h), int(out_w), *tail)
+    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty(out_shape, dtype=src_c.dtype)
+    if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, int(out_w), int(out_h), float(cx), float(cy), float(r_inner), float(r_outer), ch, int(src_c.itemsize)) != 0:
+        return None
+    return out
+
+
+def resize(src: np.ndarray, width: int, height: int, *, mode: str = "area", out: np.ndarray | None = None) -> np.ndarray | None:
+    """Multi-threaded resize ('area' or 'bilinear') for uint8/uint16 1ch or 3ch images."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_resize_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT))
+    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    if src.ndim == 2:
+        sh, sw = src.shape
+        ch = 1
+        tail = ()
+    elif src.ndim == 3 and src.shape[2] in (1, 3):
+        sh, sw, ch = src.shape
+        tail = (ch,)
+    else:
+        return None
+    src_c = np.require(src, requirements=["C", "A"])
+    out_shape = (int(height), int(width), *tail)
+    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty(out_shape, dtype=src_c.dtype)
+    mode_i = 1 if mode == "area" else 0
+    if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, int(width), int(height), ch, int(src_c.itemsize), mode_i) != 0:
+        return None
+    return out
+
+
+def align_sad(
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    min_overlap_x: int = 16,
+    max_overlap_x: int = 256,
+    max_dy: int = 8,
+    stride_step: int = 2,
+) -> tuple[int, int, float] | None:
+    """Find horizontal strip overlap (dx, dy, confidence) via coarse-to-fine SAD."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_align_sad_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE, _C_PTR, _C_PTR, _C_PTR))
+    if fn is None or a is None or b is None or a.dtype != np.dtype("uint8") or b.dtype != np.dtype("uint8") or a.ndim != b.ndim:
+        return None
+    if a.ndim == 2:
+        ah, aw = a.shape
+        bh, bw = b.shape
+        ch = 1
+    elif a.ndim == 3 and a.shape[2] == b.shape[2] and a.shape[2] in (1, 3):
+        ah, aw, ch = a.shape
+        bh, bw, _ = b.shape
+    else:
+        return None
+    ac = np.require(a, requirements=["C", "A"])
+    bc = np.require(b, requirements=["C", "A"])
+    dx, dy, conf = _C_INT(0), _C_INT(0), _C_FLOAT(0.0)
+    if fn(ac.ctypes.data, aw, ah, bc.ctypes.data, bw, bh, ch, int(min_overlap_x), int(max_overlap_x), int(max_dy), int(stride_step), ctypes.byref(dx), ctypes.byref(dy), ctypes.byref(conf)) != 0:
+        return None
+    return int(dx.value), int(dy.value), float(conf.value)
+
+
+def blend_feather(
+    left: np.ndarray,
+    right: np.ndarray,
+    dx: int,
+    dy: int = 0,
+    *,
+    cosine: bool = True,
+    out: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Horizontal feather blend (cosine or linear) of two uint8 strips."""
+    import numpy as np
+
+    fn = _isp_function("mars_isp_blend_feather_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE, _C_INT))
+    if fn is None or left is None or right is None or left.dtype != np.dtype("uint8") or right.dtype != np.dtype("uint8") or left.ndim != right.ndim:
+        return None
+    if left.ndim == 2:
+        lh, lw = left.shape
+        rh, rw = right.shape
+        ch = 1
+        tail = ()
+    elif left.ndim == 3 and left.shape[2] == right.shape[2] and left.shape[2] in (1, 3):
+        lh, lw, ch = left.shape
+        rh, rw, _ = right.shape
+        tail = (ch,)
+    else:
+        return None
+    lc = np.require(left, requirements=["C", "A"])
+    rc = np.require(right, requirements=["C", "A"])
+    dw = max(lw, int(dx) + rw)
+    dh = max(lh, max(0, int(dy)) + rh)
+    out_shape = (dh, dw, *tail)
+    if out is None or out.shape != out_shape or out.dtype != np.dtype("uint8") or not out.flags.c_contiguous or not out.flags.writeable:
+        out = np.empty(out_shape, dtype=np.uint8)
+    if fn(lc.ctypes.data, lw, lh, rc.ctypes.data, rw, rh, out.ctypes.data, dw, dh, int(dx), int(dy), ch, int(bool(cosine))) != 0:
+        return None
+    return out

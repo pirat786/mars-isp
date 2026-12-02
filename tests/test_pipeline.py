@@ -57,3 +57,28 @@ def test_key_registry_and_black_level():
     plane = np.array([[100, 1023], [50, 500]], dtype=np.uint16)
     res = mars_isp.apply_step(plane.copy(), "black_level", black_pct=10.0, white_level=1023.0)
     assert res[0, 0] == 0 and res[0, 1] == 1023 and res[1, 0] == 0
+
+
+def test_workspace_u16_stats_and_geometry():
+    raw = np.full((32, 32), 300, dtype=np.uint16)
+    ws = mars_isp.IspWorkspace()
+    pipe = mars_isp.IspPipeline(raw_steps=("dpc",), post_steps=("defringe",), ring=(0.0, 1.0))
+    out1 = pipe.run(raw, workspace=ws)
+    out2 = pipe.run(raw, workspace=ws)
+    assert out1 is out2 and out1.dtype == np.uint8 and ws._demosaic is not None
+
+    st = mars_isp.frame_stats(raw, white_level=1023.0)
+    assert st is not None and st["min"] == 300.0 and st["max"] == 300.0 and st["clipped_pct"] == 0.0
+
+    src = np.full((16, 16, 3), 120, dtype=np.uint8)
+    mx = np.full((8, 8), 4.0, dtype=np.float32)
+    my = np.full((8, 8), 4.0, dtype=np.float32)
+    assert np.all(mars_isp.remap(src, mx, my) == 120)
+    assert mars_isp.resize(src, 8, 8).shape == (8, 8, 3)
+    assert mars_isp.polar_unwrap(src, 8.0, 8.0, 2.0, 6.0, 32, 4).shape == (4, 32, 3)
+
+    strip = ((np.arange(96)[None, :] * 7 + np.arange(16)[:, None] * 13) & 0xFF).astype(np.uint8)
+    dx, dy, conf = mars_isp.align_sad(strip[:, :64], strip[:, 32:96], min_overlap_x=16, max_overlap_x=48, max_dy=2, stride_step=1)
+    assert (dx, dy) == (32, 0) and conf > 0.99
+    blended = mars_isp.blend_feather(strip[:, :64], strip[:, 32:96], dx, dy)
+    assert np.array_equal(blended, strip)

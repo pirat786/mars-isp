@@ -24,6 +24,14 @@ pub use demosaic_hq::{mars_isp_demosaic_ahd_v1, mars_isp_demosaic_rcd_v1};
 mod post;
 
 #[cfg(not(target_os = "android"))]
+mod geometry;
+#[cfg(not(target_os = "android"))]
+pub use geometry::{
+    mars_isp_align_sad_v1, mars_isp_blend_feather_v1, mars_isp_polar_unwrap_v1,
+    mars_isp_remap_v1, mars_isp_resize_v1,
+};
+
+#[cfg(not(target_os = "android"))]
 mod raw_extra;
 #[cfg(not(target_os = "android"))]
 pub use raw_extra::{
@@ -915,6 +923,148 @@ pub unsafe extern "C" fn mars_isp_still_finish_v3(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_still_u16_typed<L: Copy + Send + Sync>(
+    src_slice: &[u16],
+    dst_slice: &mut [L],
+    lut_slice: &[L],
+    width: usize,
+    height: usize,
+    sh: Option<[f32; 7]>,
+    gains: [f32; 3],
+    m: [f32; 9],
+    ccm_on: bool,
+    lift: f32,
+    white_level: f32,
+    hi_thr: f32,
+    max_idx: f32,
+) {
+    let row_samples = width * 3;
+    let pixels = width * height;
+    let run_rows = |y0: usize, s_chunk: &[u16], d_chunk: &mut [L]| {
+        if let Some([cx, cy, edge, start, slope, ref_r, boost]) = sh {
+            let ref_scale = if ref_r > start && boost > 1.0 { 1.0 + (ref_r - start) / slope } else { 1.0 };
+            let max_gain = if ref_r > start && boost > 1.0 { boost } else { 1.0 };
+            let inv_slope = 1.0 / slope;
+            for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
+                let dy = (y0 + dy_i) as f32 - cy;
+                let dy2 = dy * dy;
+                for x in 0..width {
+                    let dx = x as f32 - cx;
+                    let d = (dx * dx + dy2).sqrt();
+                    let over = (d - start).max(0.0);
+                    let mut sg = 1.0 / (1.0 + over * inv_slope);
+                    if ref_scale > 1.0 {
+                        sg = (sg * ref_scale).min(max_gain);
+                    }
+                    sg = sg.max(edge);
+                    let o = x * 3;
+                    let [i0, i1, i2] = still_finish_pixel(
+                        f32::from(sr[o]) * sg, f32::from(sr[o + 1]) * sg, f32::from(sr[o + 2]) * sg,
+                        gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
+                    );
+                    dr[o] = lut_slice[i0];
+                    dr[o + 1] = lut_slice[i1];
+                    dr[o + 2] = lut_slice[i2];
+                }
+            }
+        } else {
+            for (sr, dr) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)) {
+                for (sp, dp) in sr.chunks_exact(3).zip(dr.chunks_exact_mut(3)) {
+                    let [i0, i1, i2] = still_finish_pixel(
+                        f32::from(sp[0]), f32::from(sp[1]), f32::from(sp[2]),
+                        gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
+                    );
+                    dp[0] = lut_slice[i0];
+                    dp[1] = lut_slice[i1];
+                    dp[2] = lut_slice[i2];
+                }
+            }
+        }
+    };
+    parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
+}
+
+/// Zero-alloc `uint16` version of `mars_isp_still_finish_v3` (skips 240 MB float32 conversion).
+///
+/// # Safety
+/// `src` must have `width * height * 3` `u16` elements; `dst` and `lut` must be valid for `out_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_still_finish_u16_v1(
+    src: *const u16,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    gains: *const [f32; 3],
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    lift: f32,
+    white_level: f32,
+    highlight_threshold: f32,
+    shade_params: *const [f32; 7],
+    lut: *const u8,
+    lut_len: usize,
+    out_bytes: usize,
+) -> i32 {
+    if src.is_null()
+        || dst.is_null()
+        || gains.is_null()
+        || matrix.is_null()
+        || lut.is_null()
+        || !src.is_aligned()
+        || lut_len == 0
+        || !white_level.is_finite()
+        || white_level <= 0.0
+        || !lift.is_finite()
+        || lift < 0.0
+        || !highlight_threshold.is_finite()
+    {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    if pixels == 0 {
+        return 0;
+    }
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    if samples > isize::MAX as usize / core::mem::size_of::<u16>() {
+        return -1;
+    }
+    let sh = if shade_params.is_null() {
+        None
+    } else {
+        let s = unsafe { *shade_params };
+        if !s[4].is_finite() || s[4] <= 0.0 {
+            return -1;
+        }
+        Some(s)
+    };
+    let gains = unsafe { *gains };
+    let m = unsafe { *matrix };
+    let ccm_on = use_ccm != 0;
+    let hi_thr = highlight_threshold.clamp(0.0, 1.0);
+    let max_idx = (lut_len - 1) as f32;
+    let src_slice = unsafe { core::slice::from_raw_parts(src, samples) };
+    match out_bytes {
+        1 => {
+            let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, samples) };
+            let lut_slice = unsafe { core::slice::from_raw_parts(lut, lut_len) };
+            finish_still_u16_typed(src_slice, dst_slice, lut_slice, width, height, sh, gains, m, ccm_on, lift, white_level, hi_thr, max_idx);
+            0
+        }
+        2 if dst.cast::<u16>().is_aligned() && lut.cast::<u16>().is_aligned() => {
+            let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
+            let lut_slice = unsafe { core::slice::from_raw_parts(lut.cast::<u16>(), lut_len) };
+            finish_still_u16_typed(src_slice, dst_slice, lut_slice, width, height, sh, gains, m, ccm_on, lift, white_level, hi_thr, max_idx);
+            0
+        }
+        _ => -1,
+    }
+}
+
 /// Build an sRGB tone LUT (uint8 or uint16) with optional extra shadow gamma and Reinhard shoulder.
 ///
 /// # Safety
@@ -1041,6 +1191,161 @@ pub unsafe extern "C" fn mars_isp_flip_rgb_v1(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn auto_wb_lift_impl<S: Copy>(
+    src: &[S],
+    to_f32: impl Fn(S) -> f32,
+    width: usize,
+    height: usize,
+    m: [f32; 9],
+    use_ccm: i32,
+    white_level: f32,
+    compute_wb: i32,
+    ring_lo: f32,
+    ring_hi: f32,
+    chroma_max: f32,
+    target_med: f32,
+    gains: &mut [f32; 3],
+) -> f32 {
+    let pixels = width * height;
+    let step = if pixels > 80_000 {
+        ((pixels as f32 / 80_000.0).sqrt() as usize).max(1)
+    } else {
+        1
+    };
+    let sh = height.div_ceil(step);
+    let sw = width.div_ceil(step);
+    let cy = (sh.saturating_sub(1)) as f32 * 0.5;
+    let cx = (sw.saturating_sub(1)) as f32 * 0.5;
+    let rmax = cy.min(cx).max(1.0);
+    let full_frame = ring_lo <= 0.0 && ring_hi >= 1.0;
+    let r2_lo = (ring_lo.max(0.0) * rmax) * (ring_lo.max(0.0) * rmax);
+    let r2_hi = (ring_hi.max(ring_lo) * rmax) * (ring_hi.max(ring_lo) * rmax);
+    let chroma_thr = f64::from(if chroma_max.is_finite() && chroma_max > 0.0 { chroma_max } else { 0.22 });
+    let tgt_frac = if target_med.is_finite() && target_med > 0.0 { target_med } else { 0.16 };
+    let floor = (white_level * 0.004).max(2.0);
+
+    if compute_wb != 0 {
+        let mut sum_r = 0.0f64;
+        let mut sum_g = 0.0f64;
+        let mut sum_b = 0.0f64;
+        let mut cnt = 0usize;
+        let mut neu_r = 0.0f64;
+        let mut neu_g = 0.0f64;
+        let mut neu_b = 0.0f64;
+        let mut neu_cnt = 0usize;
+        let wb_floor = (white_level * 0.02).max(2.0);
+        let wb_ceil = white_level * 0.90;
+        for sy in 0..sh {
+            let dy = sy as f32 - cy;
+            let dy2 = dy * dy;
+            let y = sy * step;
+            let row = &src[y * width * 3..(y + 1) * width * 3];
+            for sx in 0..sw {
+                if !full_frame {
+                    let dx = sx as f32 - cx;
+                    let r2 = dx * dx + dy2;
+                    if r2 < r2_lo || r2 > r2_hi {
+                        continue;
+                    }
+                }
+                let o = (sx * step) * 3;
+                let r = to_f32(row[o]);
+                let g = to_f32(row[o + 1]);
+                let b = to_f32(row[o + 2]);
+                let mx = r.max(g).max(b);
+                if mx > wb_floor && mx <= wb_ceil {
+                    let rf = f64::from(r.max(0.0));
+                    let gf = f64::from(g.max(0.0));
+                    let bf = f64::from(b.max(0.0));
+                    sum_r += rf;
+                    sum_g += gf;
+                    sum_b += bf;
+                    cnt += 1;
+                    let g_den = gf.max(1.0);
+                    let chroma = (rf - gf).abs().max((bf - gf).abs()) / g_den;
+                    if chroma < chroma_thr {
+                        neu_r += rf;
+                        neu_g += gf;
+                        neu_b += bf;
+                        neu_cnt += 1;
+                    }
+                }
+            }
+        }
+        let (sr, sg, sb, use_cnt) = if neu_cnt >= 128 {
+            (neu_r, neu_g, neu_b, neu_cnt)
+        } else {
+            (sum_r, sum_g, sum_b, cnt)
+        };
+        if use_cnt >= 64 && sr > 1.0 && sg > 1.0 && sb > 1.0 {
+            gains[0] = ((sg / sr) as f32).clamp(0.01, 4.0);
+            gains[1] = 1.0;
+            gains[2] = ((sg / sb) as f32).clamp(0.01, 4.0);
+        }
+    }
+
+    let ccm_on = use_ccm != 0;
+    let mut ring_vals = Vec::with_capacity(sh * sw / 2 + 16);
+    let mut all_vals = Vec::with_capacity(sh * sw / 4 + 16);
+    for sy in 0..sh {
+        let dy = sy as f32 - cy;
+        let dy2 = dy * dy;
+        let y = sy * step;
+        let row = &src[y * width * 3..(y + 1) * width * 3];
+        for sx in 0..sw {
+            let in_ring = if full_frame {
+                true
+            } else {
+                let dx = sx as f32 - cx;
+                let r2 = dx * dx + dy2;
+                r2 >= r2_lo && r2 <= r2_hi
+            };
+            let o = (sx * step) * 3;
+            let mut r = (to_f32(row[o]) * gains[0]).clamp(0.0, white_level);
+            let mut g = (to_f32(row[o + 1]) * gains[1]).clamp(0.0, white_level);
+            let mut b = (to_f32(row[o + 2]) * gains[2]).clamp(0.0, white_level);
+            if ccm_on {
+                let nr = (m[0] * r + m[1] * g + m[2] * b).clamp(0.0, white_level);
+                let ng = (m[3] * r + m[4] * g + m[5] * b).clamp(0.0, white_level);
+                let nb = (m[6] * r + m[7] * g + m[8] * b).clamp(0.0, white_level);
+                r = nr;
+                g = ng;
+                b = nb;
+            }
+            let luma = r.max(g).max(b);
+            if luma > floor {
+                if in_ring {
+                    ring_vals.push(luma);
+                } else if ring_vals.len() < 256 {
+                    all_vals.push(luma);
+                }
+            }
+        }
+    }
+
+    let vals = if ring_vals.len() >= 256 {
+        &mut ring_vals
+    } else {
+        ring_vals.extend_from_slice(&all_vals);
+        &mut ring_vals
+    };
+    if vals.len() < 256 {
+        1.0
+    } else {
+        let mid = vals.len() / 2;
+        let (_, nth, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        let med = *nth;
+        let target = tgt_frac * white_level;
+        if med >= target {
+            1.0
+        } else {
+            let g = (target / med.max(1.0)).min(3.5);
+            if g >= 1.05 { g } else { 1.0 }
+        }
+    }
+}
+
 /// Compute gray-world WB gains (when `compute_wb != 0`) and dim-lift gain over a configurable ring/region.
 /// Set `ring_lo <= 0.0` and `ring_hi >= 1.0` to sample the entire frame (non-fisheye).
 ///
@@ -1086,145 +1391,167 @@ pub unsafe extern "C" fn mars_isp_auto_wb_lift_v2(
     let src = unsafe { core::slice::from_raw_parts(rgb, samples) };
     let m = unsafe { *matrix };
     let mut gains = unsafe { *in_out_gains };
+    let lift = auto_wb_lift_impl(
+        src, |v| v, width, height, m, use_ccm, white_level, compute_wb,
+        ring_lo, ring_hi, chroma_max, target_med, &mut gains,
+    );
+    unsafe {
+        *in_out_gains = gains;
+        *out_lift = lift;
+    }
+    0
+}
 
-    let step = if pixels > 80_000 {
-        ((pixels as f32 / 80_000.0).sqrt() as usize).max(1)
-    } else {
-        1
+/// Zero-alloc `uint16` version of `mars_isp_auto_wb_lift_v2`.
+///
+/// # Safety
+/// `rgb` must be valid and aligned for `width * height * 3` `u16` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_auto_wb_lift_u16_v1(
+    rgb: *const u16,
+    width: usize,
+    height: usize,
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    white_level: f32,
+    compute_wb: i32,
+    ring_lo: f32,
+    ring_hi: f32,
+    chroma_max: f32,
+    target_med: f32,
+    in_out_gains: *mut [f32; 3],
+    out_lift: *mut f32,
+) -> i32 {
+    if rgb.is_null()
+        || matrix.is_null()
+        || in_out_gains.is_null()
+        || out_lift.is_null()
+        || !rgb.is_aligned()
+        || width == 0
+        || height == 0
+        || !white_level.is_finite()
+        || white_level <= 0.0
+    {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
     };
-    let sh = height.div_ceil(step);
-    let sw = width.div_ceil(step);
-    let cy = (sh.saturating_sub(1)) as f32 * 0.5;
-    let cx = (sw.saturating_sub(1)) as f32 * 0.5;
-    let rmax = cy.min(cx).max(1.0);
-    let full_frame = ring_lo <= 0.0 && ring_hi >= 1.0;
-    let r2_lo = (ring_lo.max(0.0) * rmax) * (ring_lo.max(0.0) * rmax);
-    let r2_hi = (ring_hi.max(ring_lo) * rmax) * (ring_hi.max(ring_lo) * rmax);
-    let chroma_thr = f64::from(if chroma_max.is_finite() && chroma_max > 0.0 { chroma_max } else { 0.22 });
-    let tgt_frac = if target_med.is_finite() && target_med > 0.0 { target_med } else { 0.16 };
-    let floor = (white_level * 0.004).max(2.0);
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    if samples > isize::MAX as usize / core::mem::size_of::<u16>() {
+        return -1;
+    }
+    let src = unsafe { core::slice::from_raw_parts(rgb, samples) };
+    let m = unsafe { *matrix };
+    let mut gains = unsafe { *in_out_gains };
+    let lift = auto_wb_lift_impl(
+        src, f32::from, width, height, m, use_ccm, white_level, compute_wb,
+        ring_lo, ring_hi, chroma_max, target_med, &mut gains,
+    );
+    unsafe {
+        *in_out_gains = gains;
+        *out_lift = lift;
+    }
+    0
+}
 
-    if compute_wb != 0 {
-        let mut sum_r = 0.0f64;
-        let mut sum_g = 0.0f64;
-        let mut sum_b = 0.0f64;
-        let mut cnt = 0usize;
-        let mut neu_r = 0.0f64;
-        let mut neu_g = 0.0f64;
-        let mut neu_b = 0.0f64;
-        let mut neu_cnt = 0usize;
-        let wb_floor = (white_level * 0.02).max(2.0);
-        let wb_ceil = white_level * 0.90;
-        for sy in 0..sh {
-            let dy = sy as f32 - cy;
-            let dy2 = dy * dy;
-            let y = sy * step;
-            let row = &src[y * width * 3..(y + 1) * width * 3];
-            for sx in 0..sw {
-                if !full_frame {
-                    let dx = sx as f32 - cx;
-                    let r2 = dx * dx + dy2;
-                    if r2 < r2_lo || r2 > r2_hi {
-                        continue;
-                    }
-                }
-                let o = (sx * step) * 3;
-                let r = row[o];
-                let g = row[o + 1];
-                let b = row[o + 2];
-                let mx = r.max(g).max(b);
-                if mx > wb_floor && mx <= wb_ceil {
-                    let rf = f64::from(r.max(0.0));
-                    let gf = f64::from(g.max(0.0));
-                    let bf = f64::from(b.max(0.0));
-                    sum_r += rf;
-                    sum_g += gf;
-                    sum_b += bf;
-                    cnt += 1;
-                    let g_den = gf.max(1.0);
-                    let chroma = (rf - gf).abs().max((bf - gf).abs()) / g_den;
-                    if chroma < chroma_thr {
-                        neu_r += rf;
-                        neu_g += gf;
-                        neu_b += bf;
-                        neu_cnt += 1;
-                    }
-                }
+/// Compute single-pass frame statistics `[min, max, mean, clipped_pct, focus_tenengrad]`.
+///
+/// # Safety
+/// `buf` must be valid for `width * height * channels * sample_bytes`; `out_stats` for 5 `f32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_frame_stats_v1(
+    buf: *const u8,
+    width: usize,
+    height: usize,
+    channels: usize,
+    sample_bytes: usize,
+    white_level: f32,
+    out_stats: *mut [f32; 5],
+) -> i32 {
+    if buf.is_null() || out_stats.is_null() || width < 3 || height < 3 || (channels != 1 && channels != 3) {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(channels) else {
+        return -1;
+    };
+    let wl = if white_level.is_finite() && white_level > 0.0 { white_level } else { 255.0 };
+    let clip_thr = wl * 0.98;
+
+    fn stats_typed<T: Copy>(
+        s: &[T],
+        to_f32: impl Fn(T) -> f32,
+        w: usize,
+        h: usize,
+        ch: usize,
+        clip_thr: f32,
+    ) -> [f32; 5] {
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        let mut sum = 0.0f64;
+        let mut clipped = 0usize;
+        let mut grad_sum = 0.0f64;
+        let mut grad_cnt = 0usize;
+        let step = if w * h > 250_000 { 2 } else { 1 };
+        let stride = w * ch;
+        for y in (1..h - 1).step_by(step) {
+            let row = &s[y * stride..(y + 1) * stride];
+            let prev = &s[(y - 1) * stride..y * stride];
+            let next = &s[(y + 1) * stride..(y + 2) * stride];
+            for x in (1..w - 1).step_by(step) {
+                let o = x * ch;
+                let v = if ch == 1 {
+                    to_f32(row[o])
+                } else {
+                    (to_f32(row[o]) + to_f32(row[o + 1]) + to_f32(row[o + 2])) * (1.0 / 3.0)
+                };
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
+                sum += f64::from(v);
+                let is_clip = if ch == 1 {
+                    v >= clip_thr
+                } else {
+                    to_f32(row[o]).max(to_f32(row[o + 1])).max(to_f32(row[o + 2])) >= clip_thr
+                };
+                if is_clip { clipped += 1; }
+                let (l, r, u, d) = if ch == 1 {
+                    (to_f32(row[o - 1]), to_f32(row[o + 1]), to_f32(prev[o]), to_f32(next[o]))
+                } else {
+                    (to_f32(row[o - 2]), to_f32(row[o + 4]), to_f32(prev[o + 1]), to_f32(next[o + 1]))
+                };
+                let gx = r - l;
+                let gy = d - u;
+                grad_sum += f64::from(gx * gx + gy * gy);
+                grad_cnt += 1;
             }
         }
-        let (sr, sg, sb, use_cnt) = if neu_cnt >= 128 {
-            (neu_r, neu_g, neu_b, neu_cnt)
-        } else {
-            (sum_r, sum_g, sum_b, cnt)
-        };
-        if use_cnt >= 64 && sr > 1.0 && sg > 1.0 && sb > 1.0 {
-            gains[0] = ((sg / sr) as f32).clamp(0.01, 4.0);
-            gains[1] = 1.0;
-            gains[2] = ((sg / sb) as f32).clamp(0.01, 4.0);
-            unsafe { *in_out_gains = gains };
-        }
+        let cnt = grad_cnt.max(1) as f64;
+        [
+            if mn.is_finite() { mn } else { 0.0 },
+            if mx.is_finite() { mx } else { 0.0 },
+            (sum / cnt) as f32,
+            (clipped as f64 / cnt * 100.0) as f32,
+            (grad_sum / cnt).sqrt() as f32,
+        ]
     }
 
-    let ccm_on = use_ccm != 0;
-    let mut ring_vals = Vec::with_capacity(sh * sw / 2 + 16);
-    let mut all_vals = Vec::with_capacity(sh * sw / 4 + 16);
-    for sy in 0..sh {
-        let dy = sy as f32 - cy;
-        let dy2 = dy * dy;
-        let y = sy * step;
-        let row = &src[y * width * 3..(y + 1) * width * 3];
-        for sx in 0..sw {
-            let in_ring = if full_frame {
-                true
-            } else {
-                let dx = sx as f32 - cx;
-                let r2 = dx * dx + dy2;
-                r2 >= r2_lo && r2 <= r2_hi
-            };
-            let o = (sx * step) * 3;
-            let mut r = (row[o] * gains[0]).clamp(0.0, white_level);
-            let mut g = (row[o + 1] * gains[1]).clamp(0.0, white_level);
-            let mut b = (row[o + 2] * gains[2]).clamp(0.0, white_level);
-            if ccm_on {
-                let nr = (m[0] * r + m[1] * g + m[2] * b).clamp(0.0, white_level);
-                let ng = (m[3] * r + m[4] * g + m[5] * b).clamp(0.0, white_level);
-                let nb = (m[6] * r + m[7] * g + m[8] * b).clamp(0.0, white_level);
-                r = nr;
-                g = ng;
-                b = nb;
-            }
-            let luma = r.max(g).max(b);
-            if luma > floor {
-                if in_ring {
-                    ring_vals.push(luma);
-                } else if ring_vals.len() < 256 {
-                    all_vals.push(luma);
-                }
-            }
+    let res = match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let s = unsafe { core::slice::from_raw_parts(buf, samples) };
+            stats_typed(s, f32::from, width, height, channels, clip_thr)
         }
-    }
-
-    let vals = if ring_vals.len() >= 256 {
-        &mut ring_vals
-    } else {
-        ring_vals.extend_from_slice(&all_vals);
-        &mut ring_vals
-    };
-    let lift = if vals.len() < 256 {
-        1.0
-    } else {
-        let mid = vals.len() / 2;
-        let (_, nth, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-        let med = *nth;
-        let target = tgt_frac * white_level;
-        if med >= target {
-            1.0
-        } else {
-            let g = (target / med.max(1.0)).min(3.5);
-            if g >= 1.05 { g } else { 1.0 }
+        2 if samples <= isize::MAX as usize / core::mem::size_of::<u16>() && buf.cast::<u16>().is_aligned() => {
+            let s = unsafe { core::slice::from_raw_parts(buf.cast::<u16>(), samples) };
+            stats_typed(s, f32::from, width, height, channels, clip_thr)
         }
+        _ => return -1,
     };
-    unsafe { *out_lift = lift };
+    unsafe { *out_stats = res };
     0
 }
 
