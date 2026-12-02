@@ -101,6 +101,28 @@ int mars_isp_mask_ring_v1(
     float cx, float cy, float core_mask, float rim_mask,
     size_t sample_bytes);
 
+uint32_t mars_isp_abi_version(void);
+
+int mars_isp_still_finish_v3(
+    const float *src, uint8_t *dst, size_t width, size_t height,
+    const float gains[3], const float matrix[9], int use_ccm,
+    float lift, float white_level, float highlight_threshold,
+    const float shade_params[7],
+    const uint8_t *lut, size_t lut_len, size_t out_bytes);
+
+int mars_isp_hotpix_cfa_v1(
+    uint8_t *raw, size_t width, size_t height, float sigma, size_t sample_bytes);
+
+int mars_isp_denoise_bayer_v1(
+    uint8_t *raw, size_t width, size_t height, float strength, float white_level, size_t sample_bytes);
+
+int mars_isp_sharpen_y_v1(
+    uint8_t *rgb, size_t width, size_t height, float amount, float spike_thresh, size_t sample_bytes);
+
+int mars_isp_lsc_mesh_v1(
+    uint8_t *buf, size_t width, size_t height,
+    const float *mesh, size_t mesh_w, size_t mesh_h, size_t channels, size_t sample_bytes);
+
 int mars_isp_srgb_lut_v1(
     uint8_t *lut, size_t len, float gamma, float shoulder, size_t sample_bytes);
 

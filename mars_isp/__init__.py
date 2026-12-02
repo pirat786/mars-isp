@@ -9,8 +9,9 @@ import sys
 import threading
 
 __all__ = [
-    "available", "discover", "NativeBayerStream", "try_apply",
+    "available", "abi_version", "discover", "NativeBayerStream", "try_apply",
     "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
+    "hotpix_cfa", "denoise_bayer", "sharpen_y", "lsc_mesh",
     "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma", "radial_shade", "mask_ring",
     "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "encode_jpeg",
@@ -224,21 +225,31 @@ def correct_defect_pixels(
     return dst, int(fixed.value)
 
 
+def abi_version() -> int:
+    """Return the native ABI version, or 0 if unavailable."""
+    fn = getattr(_load_native_mars_library(), "mars_isp_abi_version", None)
+    if fn is None:
+        return 0
+    fn.restype = ctypes.c_uint32
+    return int(fn())
+
+
 @lru_cache(maxsize=1)
 def _load_still_finish_fn():
-    fn_v2 = getattr(_load_native_mars_library(), "mars_isp_still_finish_v2", None)
+    lib = _load_native_mars_library()
+    s, p, f = ctypes.c_size_t, ctypes.c_void_p, ctypes.c_float
+    fn_v3 = getattr(lib, "mars_isp_still_finish_v3", None)
+    if fn_v3 is not None:
+        fn_v3.argtypes = [p, p, s, s, p, p, ctypes.c_int, f, f, f, p, p, s, s]
+        fn_v3.restype = ctypes.c_int
+        return (3, fn_v3)
+    fn_v2 = getattr(lib, "mars_isp_still_finish_v2", None)
     if fn_v2 is not None:
-        s = ctypes.c_size_t
-        p = ctypes.c_void_p
-        f = ctypes.c_float
         fn_v2.argtypes = [p, p, s, p, p, ctypes.c_int, f, f, f, p, s, s]
         fn_v2.restype = ctypes.c_int
         return (2, fn_v2)
-    fn_v1 = getattr(_load_native_mars_library(), "mars_isp_still_finish_v1", None)
+    fn_v1 = getattr(lib, "mars_isp_still_finish_v1", None)
     if fn_v1 is not None:
-        s = ctypes.c_size_t
-        p = ctypes.c_void_p
-        f = ctypes.c_float
         fn_v1.argtypes = [p, p, s, p, p, ctypes.c_int, f, f, p, s, s]
         fn_v1.restype = ctypes.c_int
         return (1, fn_v1)
@@ -248,9 +259,9 @@ def _load_still_finish_fn():
 def finish_still_rgb(
     rgb, gains, matrix, lift: float, lut=None, white_level: float = 255.0,
     *, use_ccm: bool = True, highlight_threshold: float = 0.70,
-    gamma: float = 1.0, shoulder: float = 0.0,
+    gamma: float = 1.0, shoulder: float = 0.0, shade=None,
 ):
-    """Fused linear WB -> CCM (highlight protection) -> lift -> sRGB LUT, or None if unavailable."""
+    """Fused linear WB -> optional radial shade -> CCM (highlight protection) -> lift -> sRGB LUT."""
     import numpy as np
 
     loaded = _load_still_finish_fn()
@@ -269,19 +280,103 @@ def finish_still_rgb(
         return None
     h, w = src.shape[:2]
     out = np.empty((h, w, 3), dtype=lut_arr.dtype)
-    if ver == 2:
+    if ver == 3:
+        shade_arr = None
+        if shade is not None:
+            shade_arr = np.ascontiguousarray(shade, dtype=np.float32)
+            if shade_arr.shape != (7,):
+                return None
+        status = native(
+            src.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, mat_arr.ctypes.data,
+            int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
+            shade_arr.ctypes.data if shade_arr is not None else 0,
+            lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
+        )
+    elif ver == 2:
+        if shade is not None:
+            radial_shade(src, *shade)
         status = native(
             src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
             int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
             lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
         )
     else:
+        if shade is not None:
+            radial_shade(src, *shade)
         status = native(
             src.ctypes.data, out.ctypes.data, h * w, gains_arr.ctypes.data, mat_arr.ctypes.data,
             int(bool(use_ccm)), float(lift), float(white_level),
             lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
         )
     return out if status == 0 else None
+
+
+def hotpix_cfa(raw, sigma: float = 6.0):
+    """Filter hot/cold pixels on uint8/uint16 Bayer CFA in-place."""
+    import numpy as np
+
+    fn = getattr(_load_native_mars_library(), "mars_isp_hotpix_cfa_v1", None)
+    if fn is None or raw is None or getattr(raw, "ndim", 0) != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    if not raw.flags.c_contiguous or not raw.flags.aligned or not raw.flags.writeable:
+        raw = np.require(raw, requirements=["C", "A", "W"])
+    h, w = raw.shape
+    return raw if fn(raw.ctypes.data, w, h, float(sigma), int(raw.itemsize)) == 0 else None
+
+
+def denoise_bayer(raw, strength: float = 1.0, white_level: float = 1023.0):
+    """Anscombe variance-stabilized Bayer CFA denoising before demosaic."""
+    import numpy as np
+
+    fn = getattr(_load_native_mars_library(), "mars_isp_denoise_bayer_v1", None)
+    if fn is None or raw is None or getattr(raw, "ndim", 0) != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, ctypes.c_float, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    if not raw.flags.c_contiguous or not raw.flags.aligned or not raw.flags.writeable:
+        raw = np.require(raw, requirements=["C", "A", "W"])
+    h, w = raw.shape
+    return raw if fn(raw.ctypes.data, w, h, float(strength), float(white_level), int(raw.itemsize)) == 0 else None
+
+
+def sharpen_y(rgb, amount: float = 0.25, spike_thresh: float = 6.0):
+    """Despeckle luma spikes and sharpen luminance in-place on uint8/uint16 RGB."""
+    import numpy as np
+
+    fn = getattr(_load_native_mars_library(), "mars_isp_sharpen_y_v1", None)
+    if fn is None or rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3 or rgb.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        return None
+    if not rgb.flags.c_contiguous or not rgb.flags.aligned or not rgb.flags.writeable:
+        return None
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, ctypes.c_float, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    h, w = rgb.shape[:2]
+    return rgb if fn(rgb.ctypes.data, w, h, float(amount), float(spike_thresh), int(rgb.itemsize)) == 0 else None
+
+
+def lsc_mesh(buf, mesh):
+    """Apply 2D per-channel LSC gain mesh [mesh_h, mesh_w, 3|4] in-place on Bayer or RGB."""
+    import numpy as np
+
+    fn = getattr(_load_native_mars_library(), "mars_isp_lsc_mesh_v1", None)
+    if fn is None or buf is None or mesh is None or not buf.flags.c_contiguous or not buf.flags.aligned or not buf.flags.writeable:
+        return None
+    m = np.ascontiguousarray(mesh, dtype=np.float32)
+    if m.ndim != 3 or m.shape[2] not in (3, 4):
+        return None
+    if buf.ndim == 2 and m.shape[2] == 4:
+        h, w = buf.shape
+    elif buf.ndim == 3 and buf.shape[2] == 3 and m.shape[2] == 3:
+        h, w = buf.shape[:2]
+    else:
+        return None
+    s = ctypes.c_size_t
+    fn.argtypes = [ctypes.c_void_p, s, s, ctypes.c_void_p, s, s, s, s]
+    fn.restype = ctypes.c_int
+    mh, mw, ch = m.shape
+    return buf if fn(buf.ctypes.data, w, h, m.ctypes.data, mw, mh, ch, int(buf.itemsize)) == 0 else None
 
 
 @lru_cache(maxsize=1)

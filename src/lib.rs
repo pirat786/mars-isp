@@ -21,6 +21,19 @@ pub use demosaic_hq::{mars_isp_demosaic_ahd_v1, mars_isp_demosaic_rcd_v1};
 #[cfg(not(target_os = "android"))]
 mod post;
 
+#[cfg(not(target_os = "android"))]
+mod raw_extra;
+#[cfg(not(target_os = "android"))]
+pub use raw_extra::{
+    mars_isp_denoise_bayer_v1, mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1,
+};
+
+/// Return the native library ABI version (currently 3).
+#[unsafe(no_mangle)]
+pub extern "C" fn mars_isp_abi_version() -> u32 {
+    3
+}
+
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
@@ -448,6 +461,170 @@ pub unsafe extern "C" fn mars_isp_still_finish_v2(
                 }
             }
             run_chunk(src_slice, dst_slice);
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// Fused linear WB -> optional radial shading -> CCM (highlight protection) -> lift -> sRGB LUT.
+/// `shade_params`: optional pointer to 7 f32 `[cx, cy, edge, start, slope, ref_r, boost]` (or null).
+///
+/// # Safety
+/// Same requirements as `mars_isp_still_finish_v2`, plus `src` must have `width * height * 3` f32s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_still_finish_v3(
+    src: *const f32,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    gains: *const [f32; 3],
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    lift: f32,
+    white_level: f32,
+    highlight_threshold: f32,
+    shade_params: *const [f32; 7],
+    lut: *const u8,
+    lut_len: usize,
+    out_bytes: usize,
+) -> i32 {
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    if shade_params.is_null() {
+        return unsafe {
+            mars_isp_still_finish_v2(
+                src, dst, pixels, gains, matrix, use_ccm, lift, white_level,
+                highlight_threshold, lut, lut_len, out_bytes,
+            )
+        };
+    }
+    if src.is_null()
+        || dst.is_null()
+        || gains.is_null()
+        || matrix.is_null()
+        || lut.is_null()
+        || !src.is_aligned()
+        || lut_len == 0
+        || !white_level.is_finite()
+        || white_level <= 0.0
+        || !lift.is_finite()
+        || lift < 0.0
+        || !highlight_threshold.is_finite()
+    {
+        return -1;
+    }
+    if pixels == 0 {
+        return 0;
+    }
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    if samples > isize::MAX as usize / core::mem::size_of::<f32>() {
+        return -1;
+    }
+    let sh = unsafe { *shade_params };
+    let [cx, cy, edge, start, slope, ref_r, boost] = sh;
+    if !slope.is_finite() || slope <= 0.0 {
+        return -1;
+    }
+    let ref_scale = if ref_r > start && boost > 1.0 { 1.0 + (ref_r - start) / slope } else { 1.0 };
+    let max_gain = if ref_r > start && boost > 1.0 { boost } else { 1.0 };
+    let inv_slope = 1.0 / slope;
+    let gains = unsafe { *gains };
+    let m = unsafe { *matrix };
+    let ccm_on = use_ccm != 0;
+    let hi_thr = highlight_threshold.clamp(0.0, 1.0);
+    let max_idx = (lut_len - 1) as f32;
+    let src_slice = unsafe { core::slice::from_raw_parts(src, samples) };
+    let row_samples = width * 3;
+
+    let shade_gain_at = |dx: f32, dy2: f32| -> f32 {
+        let d = (dx * dx + dy2).sqrt();
+        let over = (d - start).max(0.0);
+        let mut g = 1.0 / (1.0 + over * inv_slope);
+        if ref_scale > 1.0 {
+            g = (g * ref_scale).min(max_gain);
+        }
+        g.max(edge)
+    };
+
+    match out_bytes {
+        1 => {
+            let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, samples) };
+            let lut_slice = unsafe { core::slice::from_raw_parts(lut, lut_len) };
+            let run_rows = |y0: usize, s_chunk: &[f32], d_chunk: &mut [u8]| {
+                for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
+                    let dy = (y0 + dy_i) as f32 - cy;
+                    let dy2 = dy * dy;
+                    for (x, (sp, dp)) in sr.chunks_exact(3).zip(dr.chunks_exact_mut(3)).enumerate() {
+                        let sg = shade_gain_at(x as f32 - cx, dy2);
+                        let [i0, i1, i2] = still_finish_pixel(
+                            sp[0] * sg, sp[1] * sg, sp[2] * sg,
+                            gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
+                        );
+                        dp[0] = lut_slice[i0];
+                        dp[1] = lut_slice[i1];
+                        dp[2] = lut_slice[i2];
+                    }
+                }
+            };
+            #[cfg(not(target_os = "android"))]
+            {
+                if height >= 128 && pixels >= 262_144 {
+                    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(height);
+                    if threads > 1 {
+                        let rows_per = height.div_ceil(threads);
+                        std::thread::scope(|scope| {
+                            for (ti, (sc, dc)) in src_slice.chunks(rows_per * row_samples).zip(dst_slice.chunks_mut(rows_per * row_samples)).enumerate() {
+                                let y0 = ti * rows_per;
+                                scope.spawn(move || run_rows(y0, sc, dc));
+                            }
+                        });
+                        return 0;
+                    }
+                }
+            }
+            run_rows(0, src_slice, dst_slice);
+            0
+        }
+        2 if dst.cast::<u16>().is_aligned() && lut.cast::<u16>().is_aligned() => {
+            let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
+            let lut_slice = unsafe { core::slice::from_raw_parts(lut.cast::<u16>(), lut_len) };
+            let run_rows = |y0: usize, s_chunk: &[f32], d_chunk: &mut [u16]| {
+                for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
+                    let dy = (y0 + dy_i) as f32 - cy;
+                    let dy2 = dy * dy;
+                    for (x, (sp, dp)) in sr.chunks_exact(3).zip(dr.chunks_exact_mut(3)).enumerate() {
+                        let sg = shade_gain_at(x as f32 - cx, dy2);
+                        let [i0, i1, i2] = still_finish_pixel(
+                            sp[0] * sg, sp[1] * sg, sp[2] * sg,
+                            gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
+                        );
+                        dp[0] = lut_slice[i0];
+                        dp[1] = lut_slice[i1];
+                        dp[2] = lut_slice[i2];
+                    }
+                }
+            };
+            #[cfg(not(target_os = "android"))]
+            {
+                if height >= 128 && pixels >= 262_144 {
+                    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(height);
+                    if threads > 1 {
+                        let rows_per = height.div_ceil(threads);
+                        std::thread::scope(|scope| {
+                            for (ti, (sc, dc)) in src_slice.chunks(rows_per * row_samples).zip(dst_slice.chunks_mut(rows_per * row_samples)).enumerate() {
+                                let y0 = ti * rows_per;
+                                scope.spawn(move || run_rows(y0, sc, dc));
+                            }
+                        });
+                        return 0;
+                    }
+                }
+            }
+            run_rows(0, src_slice, dst_slice);
             0
         }
         _ => -1,
