@@ -460,6 +460,52 @@ def encode_png(frame: np.ndarray, level: int = 1) -> bytes | None:
     return result if status == 0 else None
 
 
+def encode_png16_gray(raw: np.ndarray, level: int = 3) -> bytes | None:
+    """Encode a contiguous 2D uint16 Bayer/grayscale frame to 16-bit PNG in Rust."""
+    import numpy as np
+
+    encode = _isp_function("mars_isp_encode_png16_gray_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_INT, _JpegVisitor, _C_PTR))
+    if encode is None or raw is None or getattr(raw, "ndim", 0) != 2 or raw.dtype != np.uint16:
+        return None
+    buf = np.ascontiguousarray(raw)
+    height, width = buf.shape
+    result = None
+
+    @_JpegVisitor
+    def receive(data, size, _context):
+        nonlocal result
+        result = ctypes.string_at(data, size)
+
+    status = encode(buf.ctypes.data, width, height, int(level), receive, None)
+    return result if status == 0 else None
+
+
+def compress_strip_bgr(bgr: np.ndarray, adler_in: int = 1, level: int = 1) -> tuple[bytes, int] | None:
+    """Fused BGR->RGB + Sub filter + parallel raw deflate (Z_FULL_FLUSH) for IncrementalPng."""
+    import numpy as np
+
+    fn = _isp_function(
+        "mars_isp_compress_strip_bgr_v1",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_INT, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), _JpegVisitor, _C_PTR),
+    )
+    if fn is None or bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.shape[2] != 3 or bgr.dtype != np.uint8:
+        return None
+    buf = np.ascontiguousarray(bgr)
+    height, width = buf.shape[:2]
+    result = None
+    adler_out = ctypes.c_uint32(0)
+
+    @_JpegVisitor
+    def receive(data, size, _context):
+        nonlocal result
+        result = ctypes.string_at(data, size)
+
+    status = fn(buf.ctypes.data, width, height, int(level), int(adler_in) & 0xFFFFFFFF, ctypes.byref(adler_out), receive, None)
+    if status != 0 or result is None:
+        return None
+    return result, int(adler_out.value)
+
+
 def flip_rgb(frame: np.ndarray, *, hflip: bool = False, vflip: bool = False) -> np.ndarray | None:
     """Flip a contiguous RGB8/RGB16 frame in Rust, returning a new array or None if unavailable."""
     import numpy as np
