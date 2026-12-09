@@ -1,0 +1,425 @@
+use crate::parallel_rows_mut;
+use super::{GeoSample, bilinear_sample};
+
+fn resize_u8_fast(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: &mut [u8],
+    dw: usize,
+    dh: usize,
+    ch: usize,
+    area: bool,
+) {
+    let d_row = dw * ch;
+    let d_pixels = dw * dh;
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let use_area = area && dw <= sw && dh <= sh && (scale_x > 1.05 || scale_y > 1.05);
+
+    if use_area && sw == dw * 2 && sh == dh * 2 {
+        let s_row = sw * ch;
+        parallel_rows_mut(dst, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let sy = (y0 + dy) * 2;
+                let r0 = &src[sy * s_row..(sy + 1) * s_row];
+                let r1 = &src[(sy + 1) * s_row..(sy + 2) * s_row];
+                if ch == 3 {
+                    for x in 0..dw {
+                        let sx = x * 6;
+                        let dx = x * 3;
+                        for c in 0..3 {
+                            let s = u32::from(r0[sx + c])
+                                + u32::from(r0[sx + 3 + c])
+                                + u32::from(r1[sx + c])
+                                + u32::from(r1[sx + 3 + c]);
+                            dr[dx + c] = ((s + 2) >> 2) as u8;
+                        }
+                    }
+                } else {
+                    for x in 0..dw {
+                        let sx = x * 2;
+                        let s = u32::from(r0[sx])
+                            + u32::from(r0[sx + 1])
+                            + u32::from(r1[sx])
+                            + u32::from(r1[sx + 1]);
+                        dr[x] = ((s + 2) >> 2) as u8;
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    if use_area {
+        let x_spans: Vec<(usize, usize)> = (0..dw)
+            .map(|x| {
+                let sx0 = (x as f32 * scale_x) as usize;
+                let sx1 = (((x + 1) as f32 * scale_x).ceil() as usize).min(sw).max(sx0 + 1);
+                (sx0, sx1)
+            })
+            .collect();
+        parallel_rows_mut(dst, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let y = y0 + dy;
+                let sy0 = (y as f32 * scale_y) as usize;
+                let sy1 = (((y + 1) as f32 * scale_y).ceil() as usize).min(sh).max(sy0 + 1);
+                let h_cnt = (sy1 - sy0) as u32;
+                for (x, &(sx0, sx1)) in x_spans.iter().enumerate() {
+                    let cnt = h_cnt * (sx1 - sx0) as u32;
+                    let inv_q16 = (65536 + (cnt >> 1)) / cnt;
+                    let mut acc = [0u32; 3];
+                    unsafe {
+                        for sy in sy0..sy1 {
+                            let rbase = sy * sw * ch;
+                            for sx in sx0..sx1 {
+                                let idx = rbase + sx * ch;
+                                if ch == 3 {
+                                    acc[0] += u32::from(*src.get_unchecked(idx));
+                                    acc[1] += u32::from(*src.get_unchecked(idx + 1));
+                                    acc[2] += u32::from(*src.get_unchecked(idx + 2));
+                                } else {
+                                    acc[0] += u32::from(*src.get_unchecked(idx));
+                                }
+                            }
+                        }
+                        let dp = dr.as_mut_ptr().add(x * ch);
+                        for c in 0..ch {
+                            *dp.add(c) = ((acc[c] * inv_q16 + 32768) >> 16).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        let x_tabs: Vec<(usize, usize, u32, u32)> = (0..dw)
+            .map(|x| {
+                let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = fx as usize;
+                let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 };
+                let tx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
+                (x0 * ch, x1 * ch, 256 - tx, tx)
+            })
+            .collect();
+        parallel_rows_mut(dst, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let fy = (((y0 + dy) as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+                let y_idx = fy as usize;
+                let y1 = if y_idx + 1 < sh { y_idx + 1 } else { y_idx };
+                let ty = ((fy - y_idx as f32) * 256.0 + 0.5) as i32;
+                let r0 = y_idx * sw * ch;
+                let r1 = y1 * sw * ch;
+                unsafe {
+                    if ch == 3 {
+                        let p0_base = src.as_ptr().add(r0);
+                        let p1_base = src.as_ptr().add(r1);
+                        let dp_base = dr.as_mut_ptr();
+                        for (x, &(xo0, xo1, _ix, tx)) in x_tabs.iter().enumerate() {
+                            let tx_i = tx as i32;
+                            let p00 = p0_base.add(xo0);
+                            let p10 = p0_base.add(xo1);
+                            let p01 = p1_base.add(xo0);
+                            let p11 = p1_base.add(xo1);
+                            let dp = dp_base.add(x * 3);
+
+                            let a0 = (i32::from(*p00) << 8) + (i32::from(*p10) - i32::from(*p00)) * tx_i;
+                            let b0 = (i32::from(*p01) << 8) + (i32::from(*p11) - i32::from(*p01)) * tx_i;
+                            *dp = ((a0 + ((b0 - a0) * ty >> 8) + 128) >> 8) as u8;
+
+                            let a1 = (i32::from(*p00.add(1)) << 8) + (i32::from(*p10.add(1)) - i32::from(*p00.add(1))) * tx_i;
+                            let b1 = (i32::from(*p01.add(1)) << 8) + (i32::from(*p11.add(1)) - i32::from(*p01.add(1))) * tx_i;
+                            *dp.add(1) = ((a1 + ((b1 - a1) * ty >> 8) + 128) >> 8) as u8;
+
+                            let a2 = (i32::from(*p00.add(2)) << 8) + (i32::from(*p10.add(2)) - i32::from(*p00.add(2))) * tx_i;
+                            let b2 = (i32::from(*p01.add(2)) << 8) + (i32::from(*p11.add(2)) - i32::from(*p01.add(2))) * tx_i;
+                            *dp.add(2) = ((a2 + ((b2 - a2) * ty >> 8) + 128) >> 8) as u8;
+                        }
+                    } else {
+                        let p0_base = src.as_ptr().add(r0);
+                        let p1_base = src.as_ptr().add(r1);
+                        let dp_base = dr.as_mut_ptr();
+                        for (x, &(xo0, xo1, _ix, tx)) in x_tabs.iter().enumerate() {
+                            let tx_i = tx as i32;
+                            let a = (i32::from(*p0_base.add(xo0)) << 8)
+                                + (i32::from(*p0_base.add(xo1)) - i32::from(*p0_base.add(xo0))) * tx_i;
+                            let b = (i32::from(*p1_base.add(xo0)) << 8)
+                                + (i32::from(*p1_base.add(xo1)) - i32::from(*p1_base.add(xo0))) * tx_i;
+                            *dp_base.add(x) = ((a + ((b - a) * ty >> 8) + 128) >> 8) as u8;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn resize_typed<T: GeoSample>(
+    src: &[T],
+    sw: usize,
+    sh: usize,
+    dst: &mut [T],
+    dw: usize,
+    dh: usize,
+    ch: usize,
+    area: bool,
+) {
+    let d_row = dw * ch;
+    let d_pixels = dw * dh;
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let use_area = area && dw <= sw && dh <= sh && (scale_x > 1.05 || scale_y > 1.05);
+
+    parallel_rows_mut(dst, d_row, dh, d_pixels, 16_384, |y0, d_chunk| {
+        if use_area {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let y = y0 + dy;
+                let sy0 = (y as f32 * scale_y).floor() as usize;
+                let sy1 = (((y + 1) as f32 * scale_y).ceil() as usize).min(sh).max(sy0 + 1);
+                for x in 0..dw {
+                    let sx0 = (x as f32 * scale_x).floor() as usize;
+                    let sx1 = (((x + 1) as f32 * scale_x).ceil() as usize).min(sw).max(sx0 + 1);
+                    let mut acc = [0.0f32; 3];
+                    let cnt = ((sy1 - sy0) * (sx1 - sx0)) as f32;
+                    for sy in sy0..sy1 {
+                        let rbase = sy * sw * ch;
+                        for sx in sx0..sx1 {
+                            let idx = rbase + sx * ch;
+                            for c in 0..ch {
+                                acc[c] += src[idx + c].to_f32();
+                            }
+                        }
+                    }
+                    let inv = 1.0 / cnt;
+                    for c in 0..ch {
+                        dr[x * ch + c] = T::from_f32(acc[c] * inv);
+                    }
+                }
+            }
+        } else {
+            for (dy, dr) in d_chunk.chunks_exact_mut(d_row).enumerate() {
+                let fy = ((y0 + dy) as f32 + 0.5) * scale_y - 0.5;
+                let fy_c = fy.clamp(0.0, (sh - 1) as f32);
+                for x in 0..dw {
+                    let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                    bilinear_sample(src, sw, sh, ch, fx, fy_c, &mut dr[x * ch..(x + 1) * ch]);
+                }
+            }
+        }
+    });
+}
+
+/// Multi-threaded image resize (`mode=0` bilinear, `mode=1` area downsample) for `u8`/`u16` 1ch/3ch.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned, and non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_resize_v1(
+    src: *const u8,
+    sw: usize,
+    sh: usize,
+    dst: *mut u8,
+    dw: usize,
+    dh: usize,
+    channels: usize,
+    sample_bytes: usize,
+    mode: i32,
+) -> i32 {
+    if src.is_null() || dst.is_null() || sw == 0 || sh == 0 || dw == 0 || dh == 0
+        || (channels != 1 && channels != 3)
+    {
+        return -1;
+    }
+    let Some(s_samples) = sw.checked_mul(sh).and_then(|p| p.checked_mul(channels)) else { return -1; };
+    let Some(d_samples) = dw.checked_mul(dh).and_then(|p| p.checked_mul(channels)) else { return -1; };
+    let area = mode == 1;
+    match sample_bytes {
+        1 if s_samples <= isize::MAX as usize && d_samples <= isize::MAX as usize => {
+            let s = unsafe { core::slice::from_raw_parts(src, s_samples) };
+            let d = unsafe { core::slice::from_raw_parts_mut(dst, d_samples) };
+            resize_u8_fast(s, sw, sh, d, dw, dh, channels, area);
+            0
+        }
+        2 if s_samples <= isize::MAX as usize / 2 && d_samples <= isize::MAX as usize / 2
+            && src.cast::<u16>().is_aligned() && dst.cast::<u16>().is_aligned() =>
+        {
+            let s = unsafe { core::slice::from_raw_parts(src.cast::<u16>(), s_samples) };
+            let d = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u16>(), d_samples) };
+            resize_typed(s, sw, sh, d, dw, dh, channels, area);
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// Coarse-to-fine SAD overlap aligner for two `u8` frames (1ch or 3ch), ported from `corestitch`.
+/// Returns `(dx, dy, confidence)` in `out_*`.
+///
+/// # Safety
+/// `a` and `b` must be valid for their dimensions; `out_dx`, `out_dy`, `out_conf` must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_align_sad_v1(
+    a: *const u8,
+    aw: usize,
+    ah: usize,
+    b: *const u8,
+    bw: usize,
+    bh: usize,
+    channels: usize,
+    min_overlap_x: usize,
+    max_overlap_x: usize,
+    max_dy: i32,
+    stride_step: usize,
+    out_dx: *mut i32,
+    out_dy: *mut i32,
+    out_conf: *mut f32,
+) -> i32 {
+    if a.is_null() || b.is_null() || out_dx.is_null() || out_dy.is_null() || out_conf.is_null()
+        || aw == 0 || ah == 0 || bw == 0 || bh == 0 || (channels != 1 && channels != 3)
+    {
+        return -1;
+    }
+    let a_slice = unsafe { core::slice::from_raw_parts(a, aw * ah * channels) };
+    let b_slice = unsafe { core::slice::from_raw_parts(b, bw * bh * channels) };
+    let max_ov = max_overlap_x.min(aw).min(bw);
+    let min_ov = min_overlap_x.max(1).min(max_ov);
+    let step = stride_step.max(1);
+    let dy_lim = max_dy.max(0);
+
+    let eval_sad = |ov: usize, dy: i32| -> f32 {
+        let ax0 = aw - ov;
+        let y_start = 0i32.max(-dy) as usize;
+        let y_end = (ah as i32).min(bh as i32 - dy).max(0) as usize;
+        if y_end <= y_start {
+            return f32::INFINITY;
+        }
+        let mut sum = 0u64;
+        let mut cnt = 0u64;
+        for y in (y_start..y_end).step_by(step) {
+            let by = (y as i32 + dy) as usize;
+            let ar = &a_slice[(y * aw + ax0) * channels..];
+            let br = &b_slice[(by * bw) * channels..];
+            for x in (0..ov).step_by(step) {
+                let o = x * channels;
+                for c in 0..channels {
+                    sum += u64::from(ar[o + c].abs_diff(br[o + c]));
+                }
+                cnt += channels as u64;
+            }
+        }
+        if cnt == 0 { f32::INFINITY } else { sum as f32 / cnt as f32 }
+    };
+
+    let mut best_ov = min_ov;
+    let mut best_dy = 0i32;
+    let mut best_sad = f32::INFINITY;
+    let coarse_step = if max_ov - min_ov > 48 { 4 } else { 1 };
+    for ov in (min_ov..=max_ov).step_by(coarse_step) {
+        for dy in -dy_lim..=dy_lim {
+            let sad = eval_sad(ov, dy);
+            if sad < best_sad {
+                best_sad = sad;
+                best_ov = ov;
+                best_dy = dy;
+            }
+        }
+    }
+    if coarse_step > 1 {
+        let lo = best_ov.saturating_sub(coarse_step).max(min_ov);
+        let hi = (best_ov + coarse_step).min(max_ov);
+        for ov in lo..=hi {
+            for dy in -dy_lim..=dy_lim {
+                let sad = eval_sad(ov, dy);
+                if sad < best_sad {
+                    best_sad = sad;
+                    best_ov = ov;
+                    best_dy = dy;
+                }
+            }
+        }
+    }
+    let conf = if best_sad.is_finite() { (1.0 - best_sad / 255.0).clamp(0.0, 1.0) } else { 0.0 };
+    unsafe {
+        *out_dx = (aw - best_ov) as i32;
+        *out_dy = best_dy;
+        *out_conf = conf;
+    }
+    0
+}
+
+/// Horizontal feather blend (`cosine != 0` uses cosine ramp, else linear) of `left` and `right` `u8` strips into `dst`.
+///
+/// # Safety
+/// `left`, `right`, and `dst` must be valid for their dimensions; `dst` must be `dw * dh * channels` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_blend_feather_v1(
+    left: *const u8,
+    lw: usize,
+    lh: usize,
+    right: *const u8,
+    rw: usize,
+    rh: usize,
+    dst: *mut u8,
+    dw: usize,
+    dh: usize,
+    dx: usize,
+    dy: i32,
+    channels: usize,
+    cosine: i32,
+) -> i32 {
+    if left.is_null() || right.is_null() || dst.is_null()
+        || lw == 0 || lh == 0 || rw == 0 || rh == 0 || dw == 0 || dh == 0
+        || (channels != 1 && channels != 3)
+    {
+        return -1;
+    }
+    let l_slice = unsafe { core::slice::from_raw_parts(left, lw * lh * channels) };
+    let r_slice = unsafe { core::slice::from_raw_parts(right, rw * rh * channels) };
+    let d_slice = unsafe { core::slice::from_raw_parts_mut(dst, dw * dh * channels) };
+    d_slice.fill(0);
+
+    let overlap = lw.saturating_sub(dx).min(rw);
+    let mut weights = Vec::with_capacity(overlap);
+    for i in 0..overlap {
+        let t = (i as f32 + 0.5) / overlap.max(1) as f32;
+        let w = if cosine != 0 {
+            0.5 * (1.0 - (std::f32::consts::PI * t).cos())
+        } else {
+            t
+        };
+        weights.push(w);
+    }
+
+    for y in 0..lh.min(dh) {
+        let copy_w = lw.min(dw) * channels;
+        d_slice[y * dw * channels..y * dw * channels + copy_w]
+            .copy_from_slice(&l_slice[y * lw * channels..y * lw * channels + copy_w]);
+    }
+    for ry in 0..rh {
+        let out_y = ry as i32 + dy;
+        if out_y < 0 || out_y >= dh as i32 {
+            continue;
+        }
+        let oy = out_y as usize;
+        let r_row = &r_slice[ry * rw * channels..(ry + 1) * rw * channels];
+        let d_row = &mut d_slice[oy * dw * channels..(oy + 1) * dw * channels];
+        let max_rx = rw.min(dw.saturating_sub(dx));
+        for rx in 0..max_rx {
+            let ox = dx + rx;
+            if rx < overlap && oy < lh {
+                let w = weights[rx];
+                let iw = 1.0 - w;
+                for c in 0..channels {
+                    let lv = f32::from(d_row[ox * channels + c]);
+                    let rv = f32::from(r_row[rx * channels + c]);
+                    d_row[ox * channels + c] = (lv * iw + rv * w).round().clamp(0.0, 255.0) as u8;
+                }
+            } else {
+                for c in 0..channels {
+                    d_row[ox * channels + c] = r_row[rx * channels + c];
+                }
+            }
+        }
+    }
+    0
+}
+

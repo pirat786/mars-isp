@@ -1,0 +1,596 @@
+use core::{mem::size_of, slice};
+use super::clamp_idx;
+use super::defringe_simd::*;
+
+pub(super) const DEFRINGE_CONTRAST_LO: f32 = 0.12;
+const DEFRINGE_CONTRAST_HI: f32 = 0.30;
+pub(super) const DEFRINGE_BRIGHT_LO: f32 = 0.35;
+const DEFRINGE_BRIGHT_SPAN: f32 = 0.20;
+const DEFRINGE_SOBEL_GAIN: f32 = 4.0;
+const DEFRINGE_BAND_ROWS: usize = 256;
+const DEFRINGE_LUMA_SHIFT: f32 = 0.704;
+const DEFRINGE_MAX_FRAC: f32 = 0.12;
+
+
+struct DefringeScratch {
+    lum: Vec<f32>,
+    m_buf: Vec<f32>,
+    edge: Vec<f32>,
+    hmax3: Vec<f32>,
+    hmax5: Vec<f32>,
+    shifts: Vec<f32>,
+}
+
+impl DefringeScratch {
+    fn new(max_bh: usize, sub_rows: usize, bw: usize) -> Self {
+        let n = max_bh * bw;
+        Self {
+            lum: vec![0.0; n],
+            m_buf: vec![0.0; n],
+            edge: vec![0.0; n],
+            hmax3: vec![0.0; n],
+            hmax5: vec![0.0; n],
+            shifts: vec![0.0; sub_rows * bw],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_defringe_band(
+    bw: usize,
+    bh: usize,
+    y0: usize,
+    y1: usize,
+    a: usize,
+    top: f32,
+    strength: f32,
+    sc: &mut DefringeScratch,
+) -> bool {
+    let n = bh * bw;
+    let lum = &sc.lum[..n];
+    let m_buf = &sc.m_buf[..n];
+    let mut max_lum = 0.0f32;
+    let mut has_magenta = false;
+    for (&l, &m) in lum.iter().zip(m_buf.iter()) {
+        if l > max_lum {
+            max_lum = l;
+        }
+        if m > 0.0 {
+            has_magenta = true;
+        }
+    }
+    if !has_magenta || max_lum < DEFRINGE_BRIGHT_LO * top {
+        return false;
+    }
+
+    let edge = &mut sc.edge[..n];
+    edge.fill(0.0);
+    let inv_gain = 1.0 / (DEFRINGE_SOBEL_GAIN * top);
+    let inv_span = 1.0 / (DEFRINGE_CONTRAST_HI - DEFRINGE_CONTRAST_LO);
+    let mut any_edge = false;
+
+    for y in 0..bh {
+        let ym = clamp_idx(y as isize - 1, bh);
+        let yp = clamp_idx(y as isize + 1, bh);
+        let rt = &lum[ym * bw..(ym + 1) * bw];
+        let rm = &lum[y * bw..(y + 1) * bw];
+        let rb = &lum[yp * bw..(yp + 1) * bw];
+        let e_row = &mut edge[y * bw..(y + 1) * bw];
+        if bw > 2 {
+            let mut gx = (rt[1] + 2.0 * rm[1] + rb[1]) - (rt[0] + 2.0 * rm[0] + rb[0]);
+            let mut gy = (rb[0] + 2.0 * rb[0] + rb[1]) - (rt[0] + 2.0 * rt[0] + rt[1]);
+            let e0 = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+            if e0 > 0.0 {
+                any_edge = true;
+                e_row[0] = e0.min(1.0);
+            }
+            #[allow(unused_mut)]
+            let mut x_tail = 1usize;
+            #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+            if bw >= 10 && std::arch::is_x86_feature_detected!("avx2") {
+                let (xt, any) = unsafe { sobel_row_avx2(rt, rm, rb, e_row, bw, inv_gain, inv_span) };
+                x_tail = xt;
+                if any {
+                    any_edge = true;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if bw >= 6 {
+                let (xt, any) = unsafe { sobel_row_neon(rt, rm, rb, e_row, bw, inv_gain, inv_span) };
+                x_tail = xt;
+                if any {
+                    any_edge = true;
+                }
+            }
+            for x in x_tail..bw - 1 {
+                let gxx = (rt[x + 1] + 2.0 * rm[x + 1] + rb[x + 1]) - (rt[x - 1] + 2.0 * rm[x - 1] + rb[x - 1]);
+                let gyy = (rb[x - 1] + 2.0 * rb[x] + rb[x + 1]) - (rt[x - 1] + 2.0 * rt[x] + rt[x + 1]);
+                let e = ((gxx * gxx + gyy * gyy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+                if e > 0.0 {
+                    any_edge = true;
+                    e_row[x] = e.min(1.0);
+                }
+            }
+            let lx = bw - 1;
+            gx = (rt[lx] + 2.0 * rm[lx] + rb[lx]) - (rt[lx - 1] + 2.0 * rm[lx - 1] + rb[lx - 1]);
+            gy = (rb[lx - 1] + 2.0 * rb[lx] + rb[lx]) - (rt[lx - 1] + 2.0 * rt[lx] + rt[lx]);
+            let el = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+            if el > 0.0 {
+                any_edge = true;
+                e_row[lx] = el.min(1.0);
+            }
+        } else {
+            for x in 0..bw {
+                let xm = clamp_idx(x as isize - 1, bw);
+                let xp = clamp_idx(x as isize + 1, bw);
+                let gx = (rt[xp] + 2.0 * rm[xp] + rb[xp]) - (rt[xm] + 2.0 * rm[xm] + rb[xm]);
+                let gy = (rb[xm] + 2.0 * rb[x] + rb[xp]) - (rt[xm] + 2.0 * rt[x] + rt[xp]);
+                let e = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+                if e > 0.0 {
+                    any_edge = true;
+                    e_row[x] = e.min(1.0);
+                }
+            }
+        }
+    }
+    if !any_edge {
+        return false;
+    }
+
+    // Separable 5x5 ellipse dilation (|dx| + |dy| <= 3)
+    let hmax3 = &mut sc.hmax3[..n];
+    let hmax5 = &mut sc.hmax5[..n];
+    for y in 0..bh {
+        let er = &edge[y * bw..(y + 1) * bw];
+        let h3 = &mut hmax3[y * bw..(y + 1) * bw];
+        let h5 = &mut hmax5[y * bw..(y + 1) * bw];
+        if bw > 4 {
+            for x in 0..2 {
+                let xm2 = clamp_idx(x as isize - 2, bw);
+                let xm1 = clamp_idx(x as isize - 1, bw);
+                let xp1 = clamp_idx(x as isize + 1, bw);
+                let xp2 = clamp_idx(x as isize + 2, bw);
+                let m3 = er[xm1].max(er[x]).max(er[xp1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[xm2]).max(er[xp2]);
+            }
+            #[allow(unused_mut)]
+            let mut x_tail = 2usize;
+            #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+            if bw >= 12 && std::arch::is_x86_feature_detected!("avx2") {
+                x_tail = unsafe { defringe_hmax35_row_avx2(er, h3, h5, bw) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if bw >= 8 {
+                x_tail = unsafe { defringe_hmax35_row_neon(er, h3, h5, bw) };
+            }
+            for x in x_tail..bw - 2 {
+                let m3 = er[x - 1].max(er[x]).max(er[x + 1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[x - 2]).max(er[x + 2]);
+            }
+            for x in bw - 2..bw {
+                let xm2 = clamp_idx(x as isize - 2, bw);
+                let xm1 = clamp_idx(x as isize - 1, bw);
+                let xp1 = clamp_idx(x as isize + 1, bw);
+                let xp2 = clamp_idx(x as isize + 2, bw);
+                let m3 = er[xm1].max(er[x]).max(er[xp1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[xm2]).max(er[xp2]);
+            }
+        } else {
+            for x in 0..bw {
+                let xm2 = clamp_idx(x as isize - 2, bw);
+                let xm1 = clamp_idx(x as isize - 1, bw);
+                let xp1 = clamp_idx(x as isize + 1, bw);
+                let xp2 = clamp_idx(x as isize + 2, bw);
+                let m3 = er[xm1].max(er[x]).max(er[xp1]);
+                h3[x] = m3;
+                h5[x] = m3.max(er[xm2]).max(er[xp2]);
+            }
+        }
+    }
+    let dil = &mut sc.edge[..n];
+    for y in 0..bh {
+        let ym2 = clamp_idx(y as isize - 2, bh);
+        let ym1 = clamp_idx(y as isize - 1, bh);
+        let yp1 = clamp_idx(y as isize + 1, bh);
+        let yp2 = clamp_idx(y as isize + 2, bh);
+        let r_m2 = &hmax3[ym2 * bw..(ym2 + 1) * bw];
+        let r_m1 = &hmax5[ym1 * bw..(ym1 + 1) * bw];
+        let r_0 = &hmax5[y * bw..(y + 1) * bw];
+        let r_p1 = &hmax5[yp1 * bw..(yp1 + 1) * bw];
+        let r_p2 = &hmax3[yp2 * bw..(yp2 + 1) * bw];
+        let d_row = &mut dil[y * bw..(y + 1) * bw];
+        #[allow(unused_mut)]
+        let mut x_tail = 0usize;
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        if bw >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            x_tail = unsafe { defringe_vmax5_row_avx2(r_m2, r_m1, r_0, r_p1, r_p2, d_row, bw) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if bw >= 4 {
+            x_tail = unsafe { defringe_vmax5_row_neon(r_m2, r_m1, r_0, r_p1, r_p2, d_row, bw) };
+        }
+        for x in x_tail..bw {
+            d_row[x] = r_m2[x].max(r_m1[x]).max(r_0[x]).max(r_p1[x]).max(r_p2[x]);
+        }
+    }
+
+    // Separable Gaussian blur sigma=1.5 (radius 4)
+    const KERNEL: [f32; 9] = [
+        0.007614, 0.036075, 0.109586, 0.213445, 0.266560, 0.213445, 0.109586, 0.036075, 0.007614,
+    ];
+    let tmp = &mut sc.hmax3[..n];
+    for y in 0..bh {
+        let s_row = &dil[y * bw..(y + 1) * bw];
+        let t_row = &mut tmp[y * bw..(y + 1) * bw];
+        if bw > 8 {
+            for x in 0..4 {
+                let mut acc = 0.0f32;
+                for (k_i, &kw) in KERNEL.iter().enumerate() {
+                    acc += s_row[clamp_idx(x as isize + k_i as isize - 4, bw)] * kw;
+                }
+                t_row[x] = acc;
+            }
+            #[allow(unused_mut)]
+            let mut x_tail = 4usize;
+            #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+            if bw >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                x_tail = unsafe { defringe_gauss_h9_row_avx2(s_row, t_row, &KERNEL, bw) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if bw >= 12 {
+                x_tail = unsafe { defringe_gauss_h9_row_neon(s_row, t_row, &KERNEL, bw) };
+            }
+            for x in x_tail..bw - 4 {
+                t_row[x] = s_row[x - 4] * KERNEL[0]
+                    + s_row[x - 3] * KERNEL[1]
+                    + s_row[x - 2] * KERNEL[2]
+                    + s_row[x - 1] * KERNEL[3]
+                    + s_row[x] * KERNEL[4]
+                    + s_row[x + 1] * KERNEL[5]
+                    + s_row[x + 2] * KERNEL[6]
+                    + s_row[x + 3] * KERNEL[7]
+                    + s_row[x + 4] * KERNEL[8];
+            }
+            for x in bw - 4..bw {
+                let mut acc = 0.0f32;
+                for (k_i, &kw) in KERNEL.iter().enumerate() {
+                    acc += s_row[clamp_idx(x as isize + k_i as isize - 4, bw)] * kw;
+                }
+                t_row[x] = acc;
+            }
+        } else {
+            for x in 0..bw {
+                let mut acc = 0.0f32;
+                for (k_i, &kw) in KERNEL.iter().enumerate() {
+                    acc += s_row[clamp_idx(x as isize + k_i as isize - 4, bw)] * kw;
+                }
+                t_row[x] = acc;
+            }
+        }
+    }
+
+    // Separable 9x9 max for near_bright
+    let lum_hmax = &mut sc.hmax5[..n];
+    for y in 0..bh {
+        let l_row = &lum[y * bw..(y + 1) * bw];
+        let h_row = &mut lum_hmax[y * bw..(y + 1) * bw];
+        if bw > 8 {
+            for x in 0..4 {
+                let mut mx = 0.0f32;
+                for dx in -4..=4isize {
+                    mx = mx.max(l_row[clamp_idx(x as isize + dx, bw)]);
+                }
+                h_row[x] = mx;
+            }
+            #[allow(unused_mut)]
+            let mut x_tail = 4usize;
+            #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+            if bw >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                x_tail = unsafe { defringe_hmax9_row_avx2(l_row, h_row, bw) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if bw >= 12 {
+                x_tail = unsafe { defringe_hmax9_row_neon(l_row, h_row, bw) };
+            }
+            for x in x_tail..bw - 4 {
+                h_row[x] = l_row[x - 4]
+                    .max(l_row[x - 3])
+                    .max(l_row[x - 2])
+                    .max(l_row[x - 1])
+                    .max(l_row[x])
+                    .max(l_row[x + 1])
+                    .max(l_row[x + 2])
+                    .max(l_row[x + 3])
+                    .max(l_row[x + 4]);
+            }
+            for x in bw - 4..bw {
+                let mut mx = 0.0f32;
+                for dx in -4..=4isize {
+                    mx = mx.max(l_row[clamp_idx(x as isize + dx, bw)]);
+                }
+                h_row[x] = mx;
+            }
+        } else {
+            for x in 0..bw {
+                let mut mx = 0.0f32;
+                for dx in -4..=4isize {
+                    mx = mx.max(l_row[clamp_idx(x as isize + dx, bw)]);
+                }
+                h_row[x] = mx;
+            }
+        }
+    }
+
+    let limit = DEFRINGE_MAX_FRAC * top;
+    let inv_limit = 1.0 / limit;
+    let inv_bright_span = 1.0 / DEFRINGE_BRIGHT_SPAN;
+    let inv_top = 1.0 / top;
+    let scale_k = strength / (1.0 + DEFRINGE_LUMA_SHIFT);
+
+    let m_buf = &sc.m_buf[..n];
+    let tmp = &sc.hmax3[..n];
+    let lum_hmax = &sc.hmax5[..n];
+    let out_shifts = &mut sc.shifts[..(y1 - y0) * bw];
+
+    for (local_y, y) in (y0..y1).enumerate() {
+        let by = y - a;
+        let m_row = &m_buf[by * bw..(by + 1) * bw];
+        let s_row = &mut out_shifts[local_y * bw..(local_y + 1) * bw];
+        let ym4 = clamp_idx(by as isize - 4, bh);
+        let ym3 = clamp_idx(by as isize - 3, bh);
+        let ym2 = clamp_idx(by as isize - 2, bh);
+        let ym1 = clamp_idx(by as isize - 1, bh);
+        let yp1 = clamp_idx(by as isize + 1, bh);
+        let yp2 = clamp_idx(by as isize + 2, bh);
+        let yp3 = clamp_idx(by as isize + 3, bh);
+        let yp4 = clamp_idx(by as isize + 4, bh);
+        let t0 = &tmp[ym4 * bw..(ym4 + 1) * bw];
+        let t1 = &tmp[ym3 * bw..(ym3 + 1) * bw];
+        let t2 = &tmp[ym2 * bw..(ym2 + 1) * bw];
+        let t3 = &tmp[ym1 * bw..(ym1 + 1) * bw];
+        let t4 = &tmp[by * bw..(by + 1) * bw];
+        let t5 = &tmp[yp1 * bw..(yp1 + 1) * bw];
+        let t6 = &tmp[yp2 * bw..(yp2 + 1) * bw];
+        let t7 = &tmp[yp3 * bw..(yp3 + 1) * bw];
+        let t8 = &tmp[yp4 * bw..(yp4 + 1) * bw];
+        let l0 = &lum_hmax[ym4 * bw..(ym4 + 1) * bw];
+        let l1 = &lum_hmax[ym3 * bw..(ym3 + 1) * bw];
+        let l2 = &lum_hmax[ym2 * bw..(ym2 + 1) * bw];
+        let l3 = &lum_hmax[ym1 * bw..(ym1 + 1) * bw];
+        let l4 = &lum_hmax[by * bw..(by + 1) * bw];
+        let l5 = &lum_hmax[yp1 * bw..(yp1 + 1) * bw];
+        let l6 = &lum_hmax[yp2 * bw..(yp2 + 1) * bw];
+        let l7 = &lum_hmax[yp3 * bw..(yp3 + 1) * bw];
+        let l8 = &lum_hmax[yp4 * bw..(yp4 + 1) * bw];
+        #[allow(unused_mut)]
+        let mut x_tail = 0usize;
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        if bw >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            x_tail = unsafe {
+                defringe_shift_row_avx2(
+                    m_row,
+                    [t0, t1, t2, t3, t4, t5, t6, t7, t8],
+                    [l0, l1, l2, l3, l4, l5, l6, l7, l8],
+                    &KERNEL,
+                    s_row,
+                    bw,
+                    inv_top,
+                    inv_bright_span,
+                    limit,
+                    inv_limit,
+                    scale_k,
+                )
+            };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if bw >= 4 {
+            x_tail = unsafe {
+                defringe_shift_row_neon(
+                    m_row,
+                    [t0, t1, t2, t3, t4, t5, t6, t7, t8],
+                    [l0, l1, l2, l3, l4, l5, l6, l7, l8],
+                    &KERNEL,
+                    s_row,
+                    bw,
+                    inv_top,
+                    inv_bright_span,
+                    limit,
+                    inv_limit,
+                    scale_k,
+                )
+            };
+        }
+        for x in x_tail..bw {
+            let m = m_row[x];
+            if m <= 0.0 {
+                s_row[x] = 0.0;
+                continue;
+            }
+            let blur_e = t0[x] * KERNEL[0]
+                + t1[x] * KERNEL[1]
+                + t2[x] * KERNEL[2]
+                + t3[x] * KERNEL[3]
+                + t4[x] * KERNEL[4]
+                + t5[x] * KERNEL[5]
+                + t6[x] * KERNEL[6]
+                + t7[x] * KERNEL[7]
+                + t8[x] * KERNEL[8];
+            let mx_lum = l0[x]
+                .max(l1[x])
+                .max(l2[x])
+                .max(l3[x])
+                .max(l4[x])
+                .max(l5[x])
+                .max(l6[x])
+                .max(l7[x])
+                .max(l8[x]);
+            let near_bright = ((mx_lum * inv_top - DEFRINGE_BRIGHT_LO) * inv_bright_span).clamp(0.0, 1.0);
+            let weak = ((2.0 * limit - m) * inv_limit).clamp(0.0, 1.0);
+            s_row[x] = scale_k * blur_e * near_bright * weak * m;
+        }
+    }
+    true
+}
+
+fn defringe_band_u8(band_out: &mut [u8], full_src: &[u8], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32) {
+    let sub_rows = (y1_band - y0_band).max(1);
+    let pad = 8usize;
+    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
+    let stride = width * 3;
+    let mut y0 = y0_band;
+    while y0 < y1_band {
+        let y1 = (y0 + sub_rows).min(y1_band);
+        let a = y0.saturating_sub(pad);
+        let b = (y1 + pad).min(height);
+        let bh = b - a;
+        let src_band = &full_src[a * stride..b * stride];
+        #[cfg(target_arch = "aarch64")]
+        let i_start = unsafe {
+            let n = bh * width;
+            defringe_u8_lum_neon(src_band, &mut sc.lum[..n], &mut sc.m_buf[..n])
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let i_start = 0usize;
+        for (k, px) in src_band[i_start * 3..].chunks_exact(3).enumerate() {
+            let i = i_start + k;
+            let r = px[0] as f32;
+            let g = px[1] as f32;
+            let bl = px[2] as f32;
+            sc.lum[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
+            sc.m_buf[i] = (r + bl) * 0.5 - g;
+        }
+        if process_defringe_band(width, bh, y0, y1, a, 255.0, strength, &mut sc) {
+            let out_sub = &mut band_out[(y0 - y0_band) * stride..(y1 - y0_band) * stride];
+            let shifts = &sc.shifts[..(y1 - y0) * width];
+            for (px, &sh) in out_sub.chunks_exact_mut(3).zip(shifts.iter()) {
+                if sh > 0.0 {
+                    let r = (px[0] as f32 - sh).clamp(0.0, 255.0);
+                    let g = (px[1] as f32 + DEFRINGE_LUMA_SHIFT * sh).clamp(0.0, 255.0);
+                    let bl = (px[2] as f32 - sh).clamp(0.0, 255.0);
+                    px[0] = (r + 0.5) as u8;
+                    px[1] = (g + 0.5) as u8;
+                    px[2] = (bl + 0.5) as u8;
+                }
+            }
+        }
+        y0 = y1;
+    }
+}
+
+fn defringe_band_u16(band_out: &mut [u16], full_src: &[u16], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32) {
+    let sub_rows = (y1_band - y0_band).max(1);
+    let pad = 8usize;
+    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
+    let stride = width * 3;
+    let mut y0 = y0_band;
+    while y0 < y1_band {
+        let y1 = (y0 + sub_rows).min(y1_band);
+        let a = y0.saturating_sub(pad);
+        let b = (y1 + pad).min(height);
+        let bh = b - a;
+        for (i, px) in full_src[a * stride..b * stride].chunks_exact(3).enumerate() {
+            let r = px[0] as f32;
+            let g = px[1] as f32;
+            let bl = px[2] as f32;
+            sc.lum[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
+            sc.m_buf[i] = (r + bl) * 0.5 - g;
+        }
+        if process_defringe_band(width, bh, y0, y1, a, 65535.0, strength, &mut sc) {
+            let out_sub = &mut band_out[(y0 - y0_band) * stride..(y1 - y0_band) * stride];
+            let shifts = &sc.shifts[..(y1 - y0) * width];
+            for (px, &sh) in out_sub.chunks_exact_mut(3).zip(shifts.iter()) {
+                if sh > 0.0 {
+                    let r = (px[0] as f32 - sh).clamp(0.0, 65535.0);
+                    let g = (px[1] as f32 + DEFRINGE_LUMA_SHIFT * sh).clamp(0.0, 65535.0);
+                    let bl = (px[2] as f32 - sh).clamp(0.0, 65535.0);
+                    px[0] = (r + 0.5) as u16;
+                    px[1] = (g + 0.5) as u16;
+                    px[2] = (bl + 0.5) as u16;
+                }
+            }
+        }
+        y0 = y1;
+    }
+}
+
+/// Suppress purple fringe along high-contrast edges in-place (uint8 or uint16 RGB).
+///
+/// # Safety
+/// `rgb` must be valid, writable and aligned for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_defringe_v1(
+    rgb: *mut u8,
+    width: usize,
+    height: usize,
+    strength: f32,
+    sample_bytes: usize,
+) -> i32 {
+    if rgb.is_null() || !strength.is_finite() || strength < 0.0 {
+        return -1;
+    }
+    if strength == 0.0 || width == 0 || height == 0 {
+        return 0;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+
+    let threads = crate::parallel_threads(height, pixels, 131_072);
+    let band_rows = if threads > 1 {
+        height.div_ceil(threads).max(64)
+    } else {
+        DEFRINGE_BAND_ROWS
+    };
+
+    fn run_defringe<T: Copy + Send + Sync>(
+        buf: &mut [T],
+        width: usize,
+        height: usize,
+        band_rows: usize,
+        pixels: usize,
+        strength: f32,
+        band_fn: fn(&mut [T], &[T], usize, usize, usize, usize, f32),
+    ) {
+        let src_copy = buf.to_vec();
+        let stride = width * 3;
+        let band_bytes = band_rows * stride;
+        let num_bands = height.div_ceil(band_rows);
+        if num_bands > 1 && pixels >= 131_072 {
+            std::thread::scope(|scope| {
+                for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
+                    let y0 = b_idx * band_rows;
+                    let y1 = (y0 + band_rows).min(height);
+                    let src_ref = &src_copy;
+                    scope.spawn(move || band_fn(chunk, src_ref, y0, y1, width, height, strength));
+                }
+            });
+        } else {
+            for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
+                let y0 = b_idx * band_rows;
+                let y1 = (y0 + band_rows).min(height);
+                band_fn(chunk, &src_copy, y0, y1, width, height, strength);
+            }
+        }
+    }
+
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
+            run_defringe(buf, width, height, band_rows, pixels, strength, defringe_band_u8);
+            0
+        }
+        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
+            run_defringe(buf, width, height, band_rows, pixels, strength, defringe_band_u16);
+            0
+        }
+        _ => -1,
+    }
+}
+

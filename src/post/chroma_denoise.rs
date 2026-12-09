@@ -1,0 +1,521 @@
+use core::{mem::size_of, slice};
+use super::clamp_idx;
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_chroma_u8_avx2(
+    src_row: &[u8],
+    dst_row: &mut [u8],
+    cr_row: &[f32],
+    cb_row: &[f32],
+) -> usize {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let top = _mm256_set1_ps(255.0);
+    let half = _mm256_set1_ps(0.5);
+    let kr = _mm256_set1_ps(0.299);
+    let kg = _mm256_set1_ps(0.587);
+    let kb = _mm256_set1_ps(0.114);
+    let k_cr_r = _mm256_set1_ps(1.403);
+    let k_cr_g = _mm256_set1_ps(-0.714);
+    let k_cb_g = _mm256_set1_ps(-0.344);
+    let k_cb_b = _mm256_set1_ps(1.773);
+
+    let width = cr_row.len();
+    let mut x = 0usize;
+    while x + 8 <= width {
+        unsafe {
+            let mut ra = [0.0f32; 8];
+            let mut ga = [0.0f32; 8];
+            let mut ba = [0.0f32; 8];
+            let sp = src_row.as_ptr().add(x * 3);
+            for i in 0..8 {
+                ra[i] = *sp.add(i * 3) as f32;
+                ga[i] = *sp.add(i * 3 + 1) as f32;
+                ba[i] = *sp.add(i * 3 + 2) as f32;
+            }
+            let r = _mm256_loadu_ps(ra.as_ptr());
+            let g = _mm256_loadu_ps(ga.as_ptr());
+            let b = _mm256_loadu_ps(ba.as_ptr());
+            let yv = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(kr, r), _mm256_mul_ps(kg, g)), _mm256_mul_ps(kb, b));
+            let cr = _mm256_loadu_ps(cr_row.as_ptr().add(x));
+            let cb = _mm256_loadu_ps(cb_row.as_ptr().add(x));
+
+            let r_out = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(yv, _mm256_mul_ps(k_cr_r, cr)), zero), top);
+            let g_out = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(yv, _mm256_add_ps(_mm256_mul_ps(k_cr_g, cr), _mm256_mul_ps(k_cb_g, cb))), zero), top);
+            let b_out = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(yv, _mm256_mul_ps(k_cb_b, cb)), zero), top);
+
+            let ri = _mm256_cvttps_epi32(_mm256_add_ps(r_out, half));
+            let gi = _mm256_cvttps_epi32(_mm256_add_ps(g_out, half));
+            let bi = _mm256_cvttps_epi32(_mm256_add_ps(b_out, half));
+            let mut ro = [0i32; 8];
+            let mut go = [0i32; 8];
+            let mut bo = [0i32; 8];
+            _mm256_storeu_si256(ro.as_mut_ptr().cast::<__m256i>(), ri);
+            _mm256_storeu_si256(go.as_mut_ptr().cast::<__m256i>(), gi);
+            _mm256_storeu_si256(bo.as_mut_ptr().cast::<__m256i>(), bi);
+            let dp = dst_row.as_mut_ptr().add(x * 3);
+            for i in 0..8 {
+                *dp.add(i * 3) = ro[i] as u8;
+                *dp.add(i * 3 + 1) = go[i] as u8;
+                *dp.add(i * 3 + 2) = bo[i] as u8;
+            }
+        }
+        x += 8;
+    }
+    x
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn apply_chroma_u8_neon(
+    src_row: &[u8],
+    dst_row: &mut [u8],
+    cr_row: &[f32],
+    cb_row: &[f32],
+) -> usize {
+    use core::arch::aarch64::*;
+    let zero = unsafe { vdupq_n_f32(0.0) };
+    let top = unsafe { vdupq_n_f32(255.0) };
+    let half = unsafe { vdupq_n_f32(0.5) };
+    let kr = unsafe { vdupq_n_f32(0.299) };
+    let kg = unsafe { vdupq_n_f32(0.587) };
+    let kb = unsafe { vdupq_n_f32(0.114) };
+    let k_cr_r = unsafe { vdupq_n_f32(1.403) };
+    let k_cr_g = unsafe { vdupq_n_f32(-0.714) };
+    let k_cb_g = unsafe { vdupq_n_f32(-0.344) };
+    let k_cb_b = unsafe { vdupq_n_f32(1.773) };
+
+    let width = cr_row.len();
+    let mut x = 0usize;
+    while x + 8 <= width {
+        unsafe {
+            let px = vld3_u8(src_row.as_ptr().add(x * 3));
+            let r16 = vmovl_u8(px.0);
+            let g16 = vmovl_u8(px.1);
+            let b16 = vmovl_u8(px.2);
+
+            let r_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16)));
+            let g_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+            let b_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16)));
+            let y_lo = vfmaq_f32(vfmaq_f32(vmulq_f32(kr, r_lo), kg, g_lo), kb, b_lo);
+            let cr_lo = vld1q_f32(cr_row.as_ptr().add(x));
+            let cb_lo = vld1q_f32(cb_row.as_ptr().add(x));
+            let ro_lo = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(vfmaq_f32(y_lo, k_cr_r, cr_lo), zero), top), half));
+            let go_lo = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(vfmaq_f32(vfmaq_f32(y_lo, k_cr_g, cr_lo), k_cb_g, cb_lo), zero), top), half));
+            let bo_lo = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(vfmaq_f32(y_lo, k_cb_b, cb_lo), zero), top), half));
+
+            let r_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16)));
+            let g_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
+            let b_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16)));
+            let y_hi = vfmaq_f32(vfmaq_f32(vmulq_f32(kr, r_hi), kg, g_hi), kb, b_hi);
+            let cr_hi = vld1q_f32(cr_row.as_ptr().add(x + 4));
+            let cb_hi = vld1q_f32(cb_row.as_ptr().add(x + 4));
+            let ro_hi = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(vfmaq_f32(y_hi, k_cr_r, cr_hi), zero), top), half));
+            let go_hi = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(vfmaq_f32(vfmaq_f32(y_hi, k_cr_g, cr_hi), k_cb_g, cb_hi), zero), top), half));
+            let bo_hi = vcvtq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32(vfmaq_f32(y_hi, k_cb_b, cb_hi), zero), top), half));
+
+            let out_rgb = uint8x8x3_t(
+                vqmovn_u16(vcombine_u16(vqmovn_u32(ro_lo), vqmovn_u32(ro_hi))),
+                vqmovn_u16(vcombine_u16(vqmovn_u32(go_lo), vqmovn_u32(go_hi))),
+                vqmovn_u16(vcombine_u16(vqmovn_u32(bo_lo), vqmovn_u32(bo_hi))),
+            );
+            vst3_u8(dst_row.as_mut_ptr().add(x * 3), out_rgb);
+        }
+        x += 8;
+    }
+    x
+}
+
+trait ChromaSample: Copy + Send + Sync {
+    fn to_u32(self) -> u32;
+    fn to_f32(self) -> f32;
+    fn from_f32(v: f32) -> Self;
+    fn apply_chroma_row_simd(
+        _src_row: &[Self],
+        _dst_row: &mut [Self],
+        _cr_row: &[f32],
+        _cb_row: &[f32],
+        _use_avx2: bool,
+    ) -> usize {
+        0
+    }
+}
+
+impl ChromaSample for u8 {
+    #[inline(always)]
+    fn to_u32(self) -> u32 { self as u32 }
+    #[inline(always)]
+    fn to_f32(self) -> f32 { self as f32 }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self { (v + 0.5) as u8 }
+    #[inline(always)]
+    fn apply_chroma_row_simd(
+        src_row: &[Self],
+        dst_row: &mut [Self],
+        cr_row: &[f32],
+        cb_row: &[f32],
+        use_avx2: bool,
+    ) -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        if use_avx2 && cr_row.len() >= 8 {
+            return unsafe { apply_chroma_u8_avx2(src_row, dst_row, cr_row, cb_row) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if cr_row.len() >= 8 {
+            return unsafe { apply_chroma_u8_neon(src_row, dst_row, cr_row, cb_row) };
+        }
+        let _ = (src_row, dst_row, cr_row, cb_row, use_avx2);
+        0
+    }
+}
+
+impl ChromaSample for u16 {
+    #[inline(always)]
+    fn to_u32(self) -> u32 { self as u32 }
+    #[inline(always)]
+    fn to_f32(self) -> f32 { self as f32 }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self { (v + 0.5) as u16 }
+}
+
+use crate::median9_f32;
+
+fn median_and_blur_plane(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let n = w * h;
+    let mut med = vec![0.0f32; n];
+    for y in 0..h {
+        let ym = clamp_idx(y as isize - 1, h);
+        let yp = clamp_idx(y as isize + 1, h);
+        let r_m = &src[ym * w..(ym + 1) * w];
+        let r_0 = &src[y * w..(y + 1) * w];
+        let r_p = &src[yp * w..(yp + 1) * w];
+        let out_m = &mut med[y * w..(y + 1) * w];
+        if w > 2 {
+            out_m[0] = median9_f32([
+                r_m[0], r_m[0], r_m[1],
+                r_0[0], r_0[0], r_0[1],
+                r_p[0], r_p[0], r_p[1],
+            ]);
+            for x in 1..w - 1 {
+                out_m[x] = median9_f32([
+                    r_m[x - 1], r_m[x], r_m[x + 1],
+                    r_0[x - 1], r_0[x], r_0[x + 1],
+                    r_p[x - 1], r_p[x], r_p[x + 1],
+                ]);
+            }
+            let lx = w - 1;
+            out_m[lx] = median9_f32([
+                r_m[lx - 1], r_m[lx], r_m[lx],
+                r_0[lx - 1], r_0[lx], r_0[lx],
+                r_p[lx - 1], r_p[lx], r_p[lx],
+            ]);
+        } else {
+            for x in 0..w {
+                let xm = clamp_idx(x as isize - 1, w);
+                let xp = clamp_idx(x as isize + 1, w);
+                out_m[x] = median9_f32([
+                    r_m[xm], r_m[x], r_m[xp],
+                    r_0[xm], r_0[x], r_0[xp],
+                    r_p[xm], r_p[x], r_p[xp],
+                ]);
+            }
+        }
+    }
+    // Separable Gaussian sigma=1.0 (radius 3)
+    const GK: [f32; 7] = [0.004433, 0.054006, 0.242036, 0.399050, 0.242036, 0.054006, 0.004433];
+    let mut tmp = vec![0.0f32; n];
+    for y in 0..h {
+        let m_row = &med[y * w..(y + 1) * w];
+        let t_row = &mut tmp[y * w..(y + 1) * w];
+        if w > 6 {
+            for x in 0..3 {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in GK.iter().enumerate() {
+                    acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+                }
+                t_row[x] = acc;
+            }
+            for x in 3..w - 3 {
+                t_row[x] = m_row[x - 3] * GK[0]
+                    + m_row[x - 2] * GK[1]
+                    + m_row[x - 1] * GK[2]
+                    + m_row[x] * GK[3]
+                    + m_row[x + 1] * GK[4]
+                    + m_row[x + 2] * GK[5]
+                    + m_row[x + 3] * GK[6];
+            }
+            for x in w - 3..w {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in GK.iter().enumerate() {
+                    acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+                }
+                t_row[x] = acc;
+            }
+        } else {
+            for x in 0..w {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in GK.iter().enumerate() {
+                    acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+                }
+                t_row[x] = acc;
+            }
+        }
+    }
+    let mut out = vec![0.0f32; n];
+    for y in 0..h {
+        let ym3 = clamp_idx(y as isize - 3, h);
+        let ym2 = clamp_idx(y as isize - 2, h);
+        let ym1 = clamp_idx(y as isize - 1, h);
+        let yp1 = clamp_idx(y as isize + 1, h);
+        let yp2 = clamp_idx(y as isize + 2, h);
+        let yp3 = clamp_idx(y as isize + 3, h);
+        let r_m3 = &tmp[ym3 * w..(ym3 + 1) * w];
+        let r_m2 = &tmp[ym2 * w..(ym2 + 1) * w];
+        let r_m1 = &tmp[ym1 * w..(ym1 + 1) * w];
+        let r_0 = &tmp[y * w..(y + 1) * w];
+        let r_p1 = &tmp[yp1 * w..(yp1 + 1) * w];
+        let r_p2 = &tmp[yp2 * w..(yp2 + 1) * w];
+        let r_p3 = &tmp[yp3 * w..(yp3 + 1) * w];
+        let o_row = &mut out[y * w..(y + 1) * w];
+        for x in 0..w {
+            o_row[x] = r_m3[x] * GK[0]
+                + r_m2[x] * GK[1]
+                + r_m1[x] * GK[2]
+                + r_0[x] * GK[3]
+                + r_p1[x] * GK[4]
+                + r_p2[x] * GK[5]
+                + r_p3[x] * GK[6];
+        }
+    }
+    out
+}
+
+fn denoise_chroma_impl<T: ChromaSample>(
+    src: &[T],
+    dst: &mut [T],
+    width: usize,
+    height: usize,
+    strength: usize,
+    k_scale: f32,
+    mid: f32,
+    top: f32,
+    gray_floor: bool,
+) {
+    let scale = strength.max(1);
+    let sw = (width / scale).max(1);
+    let sh = (height / scale).max(1);
+    let sn = sw * sh;
+    let mut sy_buf = vec![0.0f32; sn];
+    let mut scr_buf = vec![0.0f32; sn];
+    let mut scb_buf = vec![0.0f32; sn];
+
+    let step_y = height as f32 / sh as f32;
+    let step_x = width as f32 / sw as f32;
+    let mut x_bounds = Vec::with_capacity(sw);
+    for ox in 0..sw {
+        let x0 = ((ox as f32) * step_x) as usize;
+        let x1 = (((ox + 1) as f32) * step_x).ceil() as usize;
+        x_bounds.push((x0, x1.clamp(x0 + 1, width)));
+    }
+
+    let downsample_chunk = |oy_start: usize, sy_c: &mut [f32], scr_c: &mut [f32], scb_c: &mut [f32]| {
+        let rows_in_chunk = sy_c.len() / sw;
+        for dy in 0..rows_in_chunk {
+            let oy = oy_start + dy;
+            let y0 = ((oy as f32) * step_y) as usize;
+            let y1 = (((oy + 1) as f32) * step_y).ceil() as usize;
+            let y1 = y1.clamp(y0 + 1, height);
+            let y_cnt = (y1 - y0) as u32;
+            let base = dy * sw;
+            for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for y in y0..y1 {
+                    let row = &src[y * width * 3..(y + 1) * width * 3];
+                    for px in row[x0 * 3..x1 * 3].chunks_exact(3) {
+                        sr += px[0].to_u32();
+                        sg += px[1].to_u32();
+                        sb += px[2].to_u32();
+                    }
+                }
+                let inv_cnt = 1.0 / (y_cnt * (x1 - x0) as u32) as f32;
+                let r = sr as f32 * inv_cnt;
+                let g = sg as f32 * inv_cnt;
+                let b = sb as f32 * inv_cnt;
+                let y_val = 0.299 * r + 0.587 * g + 0.114 * b;
+                sy_c[base + ox] = y_val;
+                scr_c[base + ox] = (r - y_val) * 0.713 + mid;
+                scb_c[base + ox] = (b - y_val) * 0.564 + mid;
+            }
+        }
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+
+    if sh >= 64 && width * height >= 131_072 && threads > 1 {
+        let ds_threads = threads.min(sh);
+        let rows_per = sh.div_ceil(ds_threads);
+        std::thread::scope(|scope| {
+            for (t_idx, ((sy_c, scr_c), scb_c)) in sy_buf
+                .chunks_mut(rows_per * sw)
+                .zip(scr_buf.chunks_mut(rows_per * sw))
+                .zip(scb_buf.chunks_mut(rows_per * sw))
+                .enumerate()
+            {
+                let oy_start = t_idx * rows_per;
+                scope.spawn(move || downsample_chunk(oy_start, sy_c, scr_c, scb_c));
+            }
+        });
+    } else {
+        downsample_chunk(0, &mut sy_buf, &mut scr_buf, &mut scb_buf);
+    }
+
+    let (mut cr_clean, mut cb_clean) = if sn >= 16_384 && threads > 1 {
+        std::thread::scope(|scope| {
+            let h_cr = scope.spawn(|| median_and_blur_plane(&scr_buf, sw, sh));
+            let cb = median_and_blur_plane(&scb_buf, sw, sh);
+            (h_cr.join().unwrap(), cb)
+        })
+    } else {
+        (
+            median_and_blur_plane(&scr_buf, sw, sh),
+            median_and_blur_plane(&scb_buf, sw, sh),
+        )
+    };
+
+    if gray_floor {
+        let y_lo = 12.0 * k_scale;
+        let inv_y_span = 1.0 / (36.0 * k_scale);
+        for i in 0..sn {
+            let t = ((sy_buf[i] - y_lo) * inv_y_span).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            cr_clean[i] = mid + (cr_clean[i] - mid) * smooth;
+            cb_clean[i] = mid + (cb_clean[i] - mid) * smooth;
+        }
+    }
+
+    let scale_y = sh as f32 / height as f32;
+    let scale_x = sw as f32 / width as f32;
+    let mut x_sample = Vec::with_capacity(width);
+    for x in 0..width {
+        let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+        let x0 = fx as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        x_sample.push((x0, x1, fx - x0 as f32));
+    }
+
+    let row_samples = width * 3;
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+    let use_avx2 = false;
+
+    let process_rows = |y_start: usize, dst_chunk: &mut [T]| {
+        let cr_ref = &cr_clean;
+        let cb_ref = &cb_clean;
+        let x_map = &x_sample;
+        let mut cr_row = vec![0.0f32; width];
+        let mut cb_row = vec![0.0f32; width];
+        for (dy, dst_row) in dst_chunk.chunks_exact_mut(row_samples).enumerate() {
+            let y = y_start + dy;
+            let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = fy - y0 as f32;
+            let cr_r0 = &cr_ref[y0 * sw..(y0 + 1) * sw];
+            let cr_r1 = &cr_ref[y1 * sw..(y1 + 1) * sw];
+            let cb_r0 = &cb_ref[y0 * sw..(y0 + 1) * sw];
+            let cb_r1 = &cb_ref[y1 * sw..(y1 + 1) * sw];
+            let src_row = &src[y * row_samples..(y + 1) * row_samples];
+            for (x, &(x0, x1, wx)) in x_map.iter().enumerate() {
+                let cr_t = cr_r0[x0] + (cr_r0[x1] - cr_r0[x0]) * wx;
+                let cr_b = cr_r1[x0] + (cr_r1[x1] - cr_r1[x0]) * wx;
+                cr_row[x] = (cr_t + (cr_b - cr_t) * wy) - mid;
+                let cb_t = cb_r0[x0] + (cb_r0[x1] - cb_r0[x0]) * wx;
+                let cb_b = cb_r1[x0] + (cb_r1[x1] - cb_r1[x0]) * wx;
+                cb_row[x] = (cb_t + (cb_b - cb_t) * wy) - mid;
+            }
+            let done = T::apply_chroma_row_simd(src_row, dst_row, &cr_row, &cb_row, use_avx2);
+            for x in done..width {
+                let sp = &src_row[x * 3..x * 3 + 3];
+                let dp = &mut dst_row[x * 3..x * 3 + 3];
+                let r = sp[0].to_f32();
+                let g = sp[1].to_f32();
+                let b = sp[2].to_f32();
+                let y_val = 0.299 * r + 0.587 * g + 0.114 * b;
+                let cr = cr_row[x];
+                let cb = cb_row[x];
+                dp[0] = T::from_f32((y_val + 1.403 * cr).clamp(0.0, top));
+                dp[1] = T::from_f32((y_val - 0.714 * cr - 0.344 * cb).clamp(0.0, top));
+                dp[2] = T::from_f32((y_val + 1.773 * cb).clamp(0.0, top));
+            }
+        }
+    };
+
+    crate::parallel_rows_mut(dst, row_samples, height, width * height, 131_072, process_rows);
+}
+
+/// Denoise chroma (Cr/Cb at reduced resolution) with optional deep-shadow gray floor.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned and disjoint for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_denoise_chroma_v2(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    strength: usize,
+    gray_floor: i32,
+    sample_bytes: usize,
+) -> i32 {
+    if src.is_null() || dst.is_null() || width == 0 || height == 0 || strength == 0 {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    let gf = gray_floor != 0;
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let s = unsafe { slice::from_raw_parts(src, samples) };
+            let d = unsafe { slice::from_raw_parts_mut(dst, samples) };
+            denoise_chroma_impl(s, d, width, height, strength, 1.0, 128.0, 255.0, gf);
+            0
+        }
+        2 if samples <= isize::MAX as usize / size_of::<u16>()
+            && src.cast::<u16>().is_aligned()
+            && dst.cast::<u16>().is_aligned() =>
+        {
+            let s = unsafe { slice::from_raw_parts(src.cast::<u16>(), samples) };
+            let d = unsafe { slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
+            denoise_chroma_impl(s, d, width, height, strength, 257.0, 32768.0, 65535.0, gf);
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// Denoise chroma (Cr/Cb at reduced resolution) while preserving full luminance sharpness.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned and disjoint for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_denoise_chroma_v1(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    strength: usize,
+    sample_bytes: usize,
+) -> i32 {
+    unsafe { mars_isp_denoise_chroma_v2(src, dst, width, height, strength, 1, sample_bytes) }
+}
+

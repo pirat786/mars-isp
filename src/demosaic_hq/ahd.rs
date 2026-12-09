@@ -1,0 +1,650 @@
+use crate::bayer::{Sample, reflect_cfa};
+use super::{clamp_i32, demosaic_hq_abi};
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn ahd_ycrcb_avx2(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    y_out: &mut [f32],
+    cb_out: &mut [f32],
+    cr_out: &mut [f32],
+) {
+    use core::arch::x86_64::*;
+    let kr = _mm256_set1_ps(0.299);
+    let kg = _mm256_set1_ps(0.587);
+    let kb = _mm256_set1_ps(0.114);
+    let n = r.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let rv = _mm256_loadu_ps(r.as_ptr().add(i));
+            let gv = _mm256_loadu_ps(g.as_ptr().add(i));
+            let bv = _mm256_loadu_ps(b.as_ptr().add(i));
+            let yy = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(kr, rv), _mm256_mul_ps(kg, gv)),
+                _mm256_mul_ps(kb, bv),
+            );
+            _mm256_storeu_ps(y_out.as_mut_ptr().add(i), yy);
+            _mm256_storeu_ps(cr_out.as_mut_ptr().add(i), _mm256_sub_ps(rv, yy));
+            _mm256_storeu_ps(cb_out.as_mut_ptr().add(i), _mm256_sub_ps(bv, yy));
+        }
+        i += 8;
+    }
+    while i < n {
+        let yy = 0.299 * r[i] + 0.587 * g[i] + 0.114 * b[i];
+        y_out[i] = yy;
+        cr_out[i] = r[i] - yy;
+        cb_out[i] = b[i] - yy;
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn ahd_vote_row_avx2<T: Sample>(
+    yh: &[f32], crh: &[f32], cbh: &[f32],
+    yv: &[f32], crv: &[f32], cbv: &[f32],
+    rh: &[f32], gh: &[f32], bh_pl: &[f32],
+    rv: &[f32], gv: &[f32], bv_pl: &[f32],
+    ym1: usize, by: usize, yp1: usize,
+    width: usize,
+    max_val: i32,
+    out_row: &mut [T],
+) -> usize {
+    use core::arch::x86_64::*;
+    let abs_mask = _mm256_set1_ps(f32::from_bits(0x7FFF_FFFF));
+    let eps = _mm256_set1_ps(1e-3);
+    let half = _mm256_set1_ps(0.5);
+    let zero_f = _mm256_setzero_ps();
+    let vmax = _mm256_set1_ps(max_val as f32);
+    let mut x = 1usize;
+    let offsets = [
+        (ym1, -1isize), (ym1, 0), (ym1, 1),
+        (by, -1),                 (by, 1),
+        (yp1, -1),      (yp1, 0), (yp1, 1),
+    ];
+
+    while x + 8 <= width - 1 {
+        unsafe {
+            let c = by * width + x;
+            let yhc = _mm256_loadu_ps(yh.as_ptr().add(c));
+            let crhc = _mm256_loadu_ps(crh.as_ptr().add(c));
+            let cbhc = _mm256_loadu_ps(cbh.as_ptr().add(c));
+            let yvc = _mm256_loadu_ps(yv.as_ptr().add(c));
+            let crvc = _mm256_loadu_ps(crv.as_ptr().add(c));
+            let cbvc = _mm256_loadu_ps(cbv.as_ptr().add(c));
+
+            let mut max_lh = zero_f;
+            let mut max_ch = zero_f;
+            let mut max_lv = zero_f;
+            let mut max_cv = zero_f;
+            let mut dlh_arr = [zero_f; 8];
+            let mut dch_arr = [zero_f; 8];
+            let mut dlv_arr = [zero_f; 8];
+            let mut dcv_arr = [zero_f; 8];
+
+            for (k, &(ry, dx)) in offsets.iter().enumerate() {
+                let nb = (ry * width + x) as isize + dx;
+                let nb = nb as usize;
+                let dlh = _mm256_and_ps(_mm256_sub_ps(yhc, _mm256_loadu_ps(yh.as_ptr().add(nb))), abs_mask);
+                let dch = _mm256_add_ps(
+                    _mm256_and_ps(_mm256_sub_ps(crhc, _mm256_loadu_ps(crh.as_ptr().add(nb))), abs_mask),
+                    _mm256_and_ps(_mm256_sub_ps(cbhc, _mm256_loadu_ps(cbh.as_ptr().add(nb))), abs_mask),
+                );
+                let dlv = _mm256_and_ps(_mm256_sub_ps(yvc, _mm256_loadu_ps(yv.as_ptr().add(nb))), abs_mask);
+                let dcv = _mm256_add_ps(
+                    _mm256_and_ps(_mm256_sub_ps(crvc, _mm256_loadu_ps(crv.as_ptr().add(nb))), abs_mask),
+                    _mm256_and_ps(_mm256_sub_ps(cbvc, _mm256_loadu_ps(cbv.as_ptr().add(nb))), abs_mask),
+                );
+                dlh_arr[k] = dlh;
+                dch_arr[k] = dch;
+                dlv_arr[k] = dlv;
+                dcv_arr[k] = dcv;
+                max_lh = _mm256_max_ps(max_lh, dlh);
+                max_ch = _mm256_max_ps(max_ch, dch);
+                max_lv = _mm256_max_ps(max_lv, dlv);
+                max_cv = _mm256_max_ps(max_cv, dcv);
+            }
+
+            let eps_l = _mm256_add_ps(_mm256_min_ps(max_lh, max_lv), eps);
+            let eps_c = _mm256_add_ps(_mm256_min_ps(max_ch, max_cv), eps);
+
+            let mut score_h = _mm256_setzero_si256();
+            let mut score_v = _mm256_setzero_si256();
+            for k in 0..8 {
+                let mh = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(dlh_arr[k], eps_l),
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(dch_arr[k], eps_c),
+                );
+                let mv = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(dlv_arr[k], eps_l),
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(dcv_arr[k], eps_c),
+                );
+                score_h = _mm256_sub_epi32(score_h, _mm256_castps_si256(mh));
+                score_v = _mm256_sub_epi32(score_v, _mm256_castps_si256(mv));
+            }
+
+            let h_wins = _mm256_castsi256_ps(_mm256_cmpgt_epi32(score_h, score_v));
+            let v_wins = _mm256_castsi256_ps(_mm256_cmpgt_epi32(score_v, score_h));
+
+            let rhv = _mm256_loadu_ps(rh.as_ptr().add(c));
+            let ghv = _mm256_loadu_ps(gh.as_ptr().add(c));
+            let bhv = _mm256_loadu_ps(bh_pl.as_ptr().add(c));
+            let rvv = _mm256_loadu_ps(rv.as_ptr().add(c));
+            let gvv = _mm256_loadu_ps(gv.as_ptr().add(c));
+            let bvv = _mm256_loadu_ps(bv_pl.as_ptr().add(c));
+
+            let r_avg = _mm256_mul_ps(half, _mm256_add_ps(rhv, rvv));
+            let g_avg = _mm256_mul_ps(half, _mm256_add_ps(ghv, gvv));
+            let b_avg = _mm256_mul_ps(half, _mm256_add_ps(bhv, bvv));
+
+            let rf = _mm256_blendv_ps(_mm256_blendv_ps(r_avg, rvv, v_wins), rhv, h_wins);
+            let gf = _mm256_blendv_ps(_mm256_blendv_ps(g_avg, gvv, v_wins), ghv, h_wins);
+            let bf = _mm256_blendv_ps(_mm256_blendv_ps(b_avg, bvv, v_wins), bhv, h_wins);
+
+            let r_i = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(rf, zero_f), vmax));
+            let g_i = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(gf, zero_f), vmax));
+            let b_i = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(bf, zero_f), vmax));
+
+            let mut ra = [0i32; 8];
+            let mut ga = [0i32; 8];
+            let mut ba = [0i32; 8];
+            _mm256_storeu_si256(ra.as_mut_ptr().cast::<__m256i>(), r_i);
+            _mm256_storeu_si256(ga.as_mut_ptr().cast::<__m256i>(), g_i);
+            _mm256_storeu_si256(ba.as_mut_ptr().cast::<__m256i>(), b_i);
+            for i in 0..8 {
+                let o = (x + i) * 3;
+                out_row[o] = T::from_u32(ra[i] as u32);
+                out_row[o + 1] = T::from_u32(ga[i] as u32);
+                out_row[o + 2] = T::from_u32(ba[i] as u32);
+            }
+        }
+        x += 8;
+    }
+    x
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn ahd_ycrcb_neon(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    y_out: &mut [f32],
+    cb_out: &mut [f32],
+    cr_out: &mut [f32],
+) {
+    use core::arch::aarch64::*;
+    let kr = unsafe { vdupq_n_f32(0.299) };
+    let kg = unsafe { vdupq_n_f32(0.587) };
+    let kb = unsafe { vdupq_n_f32(0.114) };
+    let n = r.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        unsafe {
+            let rv = vld1q_f32(r.as_ptr().add(i));
+            let gv = vld1q_f32(g.as_ptr().add(i));
+            let bv = vld1q_f32(b.as_ptr().add(i));
+            let yy = vaddq_f32(vaddq_f32(vmulq_f32(kr, rv), vmulq_f32(kg, gv)), vmulq_f32(kb, bv));
+            vst1q_f32(y_out.as_mut_ptr().add(i), yy);
+            vst1q_f32(cr_out.as_mut_ptr().add(i), vsubq_f32(rv, yy));
+            vst1q_f32(cb_out.as_mut_ptr().add(i), vsubq_f32(bv, yy));
+        }
+        i += 4;
+    }
+    while i < n {
+        let yy = 0.299 * r[i] + 0.587 * g[i] + 0.114 * b[i];
+        y_out[i] = yy;
+        cr_out[i] = r[i] - yy;
+        cb_out[i] = b[i] - yy;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn ahd_vote_row_neon<T: Sample>(
+    yh: &[f32], crh: &[f32], cbh: &[f32],
+    yv: &[f32], crv: &[f32], cbv: &[f32],
+    rh: &[f32], gh: &[f32], bh_pl: &[f32],
+    rv: &[f32], gv: &[f32], bv_pl: &[f32],
+    ym1: usize, by: usize, yp1: usize,
+    width: usize,
+    max_val: i32,
+    out_row: &mut [T],
+) -> usize {
+    use core::arch::aarch64::*;
+    let eps = unsafe { vdupq_n_f32(1e-3) };
+    let half = unsafe { vdupq_n_f32(0.5) };
+    let zero_f = unsafe { vdupq_n_f32(0.0) };
+    let vmax = unsafe { vdupq_n_f32(max_val as f32) };
+    let mut x = 1usize;
+    let offsets = [
+        (ym1, -1isize), (ym1, 0), (ym1, 1),
+        (by, -1),                 (by, 1),
+        (yp1, -1),      (yp1, 0), (yp1, 1),
+    ];
+
+    while x + 4 <= width - 1 {
+        unsafe {
+            let c = by * width + x;
+            let yhc = vld1q_f32(yh.as_ptr().add(c));
+            let crhc = vld1q_f32(crh.as_ptr().add(c));
+            let cbhc = vld1q_f32(cbh.as_ptr().add(c));
+            let yvc = vld1q_f32(yv.as_ptr().add(c));
+            let crvc = vld1q_f32(crv.as_ptr().add(c));
+            let cbvc = vld1q_f32(cbv.as_ptr().add(c));
+
+            let mut max_lh = zero_f;
+            let mut max_ch = zero_f;
+            let mut max_lv = zero_f;
+            let mut max_cv = zero_f;
+            let mut dlh_arr = [zero_f; 8];
+            let mut dch_arr = [zero_f; 8];
+            let mut dlv_arr = [zero_f; 8];
+            let mut dcv_arr = [zero_f; 8];
+
+            for (k, &(ry, dx)) in offsets.iter().enumerate() {
+                let nb = ((ry * width + x) as isize + dx) as usize;
+                let dlh = vabdq_f32(yhc, vld1q_f32(yh.as_ptr().add(nb)));
+                let dch = vaddq_f32(
+                    vabdq_f32(crhc, vld1q_f32(crh.as_ptr().add(nb))),
+                    vabdq_f32(cbhc, vld1q_f32(cbh.as_ptr().add(nb))),
+                );
+                let dlv = vabdq_f32(yvc, vld1q_f32(yv.as_ptr().add(nb)));
+                let dcv = vaddq_f32(
+                    vabdq_f32(crvc, vld1q_f32(crv.as_ptr().add(nb))),
+                    vabdq_f32(cbvc, vld1q_f32(cbv.as_ptr().add(nb))),
+                );
+                dlh_arr[k] = dlh;
+                dch_arr[k] = dch;
+                dlv_arr[k] = dlv;
+                dcv_arr[k] = dcv;
+                max_lh = vmaxq_f32(max_lh, dlh);
+                max_ch = vmaxq_f32(max_ch, dch);
+                max_lv = vmaxq_f32(max_lv, dlv);
+                max_cv = vmaxq_f32(max_cv, dcv);
+            }
+
+            let eps_l = vaddq_f32(vminq_f32(max_lh, max_lv), eps);
+            let eps_c = vaddq_f32(vminq_f32(max_ch, max_cv), eps);
+
+            let mut score_h = vdupq_n_s32(0);
+            let mut score_v = vdupq_n_s32(0);
+            for k in 0..8 {
+                let mh = vandq_u32(vcleq_f32(dlh_arr[k], eps_l), vcleq_f32(dch_arr[k], eps_c));
+                let mv = vandq_u32(vcleq_f32(dlv_arr[k], eps_l), vcleq_f32(dcv_arr[k], eps_c));
+                score_h = vsubq_s32(score_h, vreinterpretq_s32_u32(mh));
+                score_v = vsubq_s32(score_v, vreinterpretq_s32_u32(mv));
+            }
+
+            let h_wins = vcgtq_s32(score_h, score_v);
+            let v_wins = vcgtq_s32(score_v, score_h);
+
+            let rhv = vld1q_f32(rh.as_ptr().add(c));
+            let ghv = vld1q_f32(gh.as_ptr().add(c));
+            let bhv = vld1q_f32(bh_pl.as_ptr().add(c));
+            let rvv = vld1q_f32(rv.as_ptr().add(c));
+            let gvv = vld1q_f32(gv.as_ptr().add(c));
+            let bvv = vld1q_f32(bv_pl.as_ptr().add(c));
+
+            let r_avg = vmulq_f32(half, vaddq_f32(rhv, rvv));
+            let g_avg = vmulq_f32(half, vaddq_f32(ghv, gvv));
+            let b_avg = vmulq_f32(half, vaddq_f32(bhv, bvv));
+
+            let rf = vbslq_f32(h_wins, rhv, vbslq_f32(v_wins, rvv, r_avg));
+            let gf = vbslq_f32(h_wins, ghv, vbslq_f32(v_wins, gvv, g_avg));
+            let bf = vbslq_f32(h_wins, bhv, vbslq_f32(v_wins, bvv, b_avg));
+
+            let r_i = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(rf, zero_f), vmax));
+            let g_i = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(gf, zero_f), vmax));
+            let b_i = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(bf, zero_f), vmax));
+
+            let mut ra = [0i32; 4];
+            let mut ga = [0i32; 4];
+            let mut ba = [0i32; 4];
+            vst1q_s32(ra.as_mut_ptr(), r_i);
+            vst1q_s32(ga.as_mut_ptr(), g_i);
+            vst1q_s32(ba.as_mut_ptr(), b_i);
+            for i in 0..4 {
+                let o = (x + i) * 3;
+                out_row[o] = T::from_u32(ra[i] as u32);
+                out_row[o + 1] = T::from_u32(ga[i] as u32);
+                out_row[o + 2] = T::from_u32(ba[i] as u32);
+            }
+        }
+        x += 4;
+    }
+    x
+}
+
+pub(super) fn ahd_band<T: Sample>(
+    src: &[T],
+    dst_band: &mut [T],
+    y0: usize,
+    y1: usize,
+    width: usize,
+    height: usize,
+    colors: [usize; 4],
+    max_val: i32,
+) {
+    let pad = 4usize;
+    let a = y0.saturating_sub(pad);
+    let b = (y1 + pad).min(height);
+    let bh = b - a;
+    let n = bh * width;
+
+    let mut raw = vec![0.0f32; n];
+    for by in 0..bh {
+        let y = a + by;
+        let s_row = &src[y * width..(y + 1) * width];
+        let r_row = &mut raw[by * width..(by + 1) * width];
+        for x in 0..width {
+            r_row[x] = s_row[x].to_u32() as f32;
+        }
+    }
+
+    // 1. Directional H and V green planes (Hamilton-Adams)
+    let mut gh = raw.clone();
+    let mut gv = raw.clone();
+    for by in 0..bh {
+        let y = a + by;
+        let row_colors = &colors[(y % 2) * 2..][..2];
+        let ym2 = reflect_cfa(by as isize - 2, bh);
+        let ym1 = reflect_cfa(by as isize - 1, bh);
+        let yp1 = reflect_cfa(by as isize + 1, bh);
+        let yp2 = reflect_cfa(by as isize + 2, bh);
+        let rm2 = &raw[ym2 * width..(ym2 + 1) * width];
+        let rm1 = &raw[ym1 * width..(ym1 + 1) * width];
+        let r0 = &raw[by * width..(by + 1) * width];
+        let rp1 = &raw[yp1 * width..(yp1 + 1) * width];
+        let rp2 = &raw[yp2 * width..(yp2 + 1) * width];
+        for x in 0..width {
+            if row_colors[x % 2] == 1 {
+                continue;
+            }
+            let xm2 = reflect_cfa(x as isize - 2, width);
+            let xm1 = reflect_cfa(x as isize - 1, width);
+            let xp1 = reflect_cfa(x as isize + 1, width);
+            let xp2 = reflect_cfa(x as isize + 2, width);
+            let c = r0[x];
+            gh[by * width + x] = (0.5 * (r0[xm1] + r0[xp1]) + 0.25 * (2.0 * c - r0[xm2] - r0[xp2])).clamp(0.0, max_val as f32);
+            gv[by * width + x] = (0.5 * (rm1[x] + rp1[x]) + 0.25 * (2.0 * c - rm2[x] - rp2[x])).clamp(0.0, max_val as f32);
+        }
+    }
+
+    // 2. Interpolate R and B for both H and V hypotheses
+    let interp_rb = |g_plane: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let mut r_pl = vec![0.0f32; n];
+        let mut b_pl = vec![0.0f32; n];
+        // R/B at opposite R/B sites (diagonal average of color difference)
+        for by in 0..bh {
+            let y = a + by;
+            let row_colors = &colors[(y % 2) * 2..][..2];
+            let ym1 = reflect_cfa(by as isize - 1, bh);
+            let yp1 = reflect_cfa(by as isize + 1, bh);
+            for x in 0..width {
+                let color = row_colors[x % 2];
+                let idx = by * width + x;
+                if color == 1 {
+                    continue;
+                }
+                let xm1 = reflect_cfa(x as isize - 1, width);
+                let xp1 = reflect_cfa(x as isize + 1, width);
+                let opp_d = 0.25
+                    * ((raw[ym1 * width + xm1] - g_plane[ym1 * width + xm1])
+                        + (raw[ym1 * width + xp1] - g_plane[ym1 * width + xp1])
+                        + (raw[yp1 * width + xm1] - g_plane[yp1 * width + xm1])
+                        + (raw[yp1 * width + xp1] - g_plane[yp1 * width + xp1]));
+                let opp = (g_plane[idx] + opp_d).clamp(0.0, max_val as f32);
+                if color == 0 {
+                    r_pl[idx] = raw[idx];
+                    b_pl[idx] = opp;
+                } else {
+                    b_pl[idx] = raw[idx];
+                    r_pl[idx] = opp;
+                }
+            }
+        }
+        // R/B at G sites
+        for by in 0..bh {
+            let y = a + by;
+            let row_colors = &colors[(y % 2) * 2..][..2];
+            let ym1 = reflect_cfa(by as isize - 1, bh);
+            let yp1 = reflect_cfa(by as isize + 1, bh);
+            let red_row = row_colors.contains(&0);
+            for x in 0..width {
+                if row_colors[x % 2] != 1 {
+                    continue;
+                }
+                let idx = by * width + x;
+                let xm1 = reflect_cfa(x as isize - 1, width);
+                let xp1 = reflect_cfa(x as isize + 1, width);
+                let g_c = g_plane[idx];
+                let h_r = 0.5 * ((r_pl[by * width + xm1] - g_plane[by * width + xm1]) + (r_pl[by * width + xp1] - g_plane[by * width + xp1]));
+                let v_r = 0.5 * ((r_pl[ym1 * width + x] - g_plane[ym1 * width + x]) + (r_pl[yp1 * width + x] - g_plane[yp1 * width + x]));
+                let h_b = 0.5 * ((b_pl[by * width + xm1] - g_plane[by * width + xm1]) + (b_pl[by * width + xp1] - g_plane[by * width + xp1]));
+                let v_b = 0.5 * ((b_pl[ym1 * width + x] - g_plane[ym1 * width + x]) + (b_pl[yp1 * width + x] - g_plane[yp1 * width + x]));
+                if red_row {
+                    r_pl[idx] = (g_c + h_r).clamp(0.0, max_val as f32);
+                    b_pl[idx] = (g_c + v_b).clamp(0.0, max_val as f32);
+                } else {
+                    r_pl[idx] = (g_c + v_r).clamp(0.0, max_val as f32);
+                    b_pl[idx] = (g_c + h_b).clamp(0.0, max_val as f32);
+                }
+            }
+        }
+        (r_pl, b_pl)
+    };
+
+    let (rh, bh_pl) = interp_rb(&gh);
+    let (rv, bv_pl) = interp_rb(&gv);
+
+    // 3. Perceptual Y, Cb, Cr for H and V homogeneity comparison
+    let mut yh = vec![0.0f32; n];
+    let mut cbh = vec![0.0f32; n];
+    let mut crh = vec![0.0f32; n];
+    let mut yv = vec![0.0f32; n];
+    let mut cbv = vec![0.0f32; n];
+    let mut crv = vec![0.0f32; n];
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+    let _use_avx2 = false;
+
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    if use_avx2 {
+        unsafe {
+            ahd_ycrcb_avx2(&rh, &gh, &bh_pl, &mut yh, &mut cbh, &mut crh);
+            ahd_ycrcb_avx2(&rv, &gv, &bv_pl, &mut yv, &mut cbv, &mut crv);
+        }
+    } else {
+        for i in 0..n {
+            let yy_h = 0.299 * rh[i] + 0.587 * gh[i] + 0.114 * bh_pl[i];
+            yh[i] = yy_h;
+            crh[i] = rh[i] - yy_h;
+            cbh[i] = bh_pl[i] - yy_h;
+
+            let yy_v = 0.299 * rv[i] + 0.587 * gv[i] + 0.114 * bv_pl[i];
+            yv[i] = yy_v;
+            crv[i] = rv[i] - yy_v;
+            cbv[i] = bv_pl[i] - yy_v;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        ahd_ycrcb_neon(&rh, &gh, &bh_pl, &mut yh, &mut cbh, &mut crh);
+        ahd_ycrcb_neon(&rv, &gv, &bv_pl, &mut yv, &mut cbv, &mut crv);
+    }
+    #[cfg(not(any(all(target_arch = "x86_64", not(target_os = "android")), target_arch = "aarch64")))]
+    for i in 0..n {
+        let yy_h = 0.299 * rh[i] + 0.587 * gh[i] + 0.114 * bh_pl[i];
+        yh[i] = yy_h;
+        crh[i] = rh[i] - yy_h;
+        cbh[i] = bh_pl[i] - yy_h;
+
+        let yy_v = 0.299 * rv[i] + 0.587 * gv[i] + 0.114 * bv_pl[i];
+        yv[i] = yy_v;
+        crv[i] = rv[i] - yy_v;
+        cbv[i] = bv_pl[i] - yy_v;
+    }
+
+    // 4. Local homogeneity voting in 3x3 window
+    let stride = width * 3;
+    for (local_y, y) in (y0..y1).enumerate() {
+        let by = y - a;
+        let ym1 = reflect_cfa(by as isize - 1, bh);
+        let yp1 = reflect_cfa(by as isize + 1, bh);
+        let out_row = &mut dst_band[local_y * stride..(local_y + 1) * stride];
+
+        #[allow(unused_mut)]
+        let mut x_tail = 0usize;
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        if use_avx2 && width >= 10 {
+            {
+                let x = 0usize;
+                let xm1 = reflect_cfa(x as isize - 1, width);
+                let xp1 = reflect_cfa(x as isize + 1, width);
+                let c = by * width + x;
+                let nbs = [
+                    ym1 * width + xm1, ym1 * width + x, ym1 * width + xp1,
+                    by * width + xm1,                    by * width + xp1,
+                    yp1 * width + xm1, yp1 * width + x, yp1 * width + xp1,
+                ];
+                let (mut max_lh, mut max_ch, mut max_lv, mut max_cv) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for &nb in &nbs {
+                    max_lh = max_lh.max((yh[c] - yh[nb]).abs());
+                    max_ch = max_ch.max((crh[c] - crh[nb]).abs() + (cbh[c] - cbh[nb]).abs());
+                    max_lv = max_lv.max((yv[c] - yv[nb]).abs());
+                    max_cv = max_cv.max((crv[c] - crv[nb]).abs() + (cbv[c] - cbv[nb]).abs());
+                }
+                let eps_l = max_lh.min(max_lv) + 1e-3;
+                let eps_c = max_ch.min(max_cv) + 1e-3;
+                let (mut score_h, mut score_v) = (0i32, 0i32);
+                for &nb in &nbs {
+                    if (yh[c] - yh[nb]).abs() <= eps_l && ((crh[c] - crh[nb]).abs() + (cbh[c] - cbh[nb]).abs()) <= eps_c { score_h += 1; }
+                    if (yv[c] - yv[nb]).abs() <= eps_l && ((crv[c] - crv[nb]).abs() + (cbv[c] - cbv[nb]).abs()) <= eps_c { score_v += 1; }
+                }
+                let (rf, gf, bf) = if score_h > score_v { (rh[c], gh[c], bh_pl[c]) }
+                    else if score_v > score_h { (rv[c], gv[c], bv_pl[c]) }
+                    else { (0.5 * (rh[c] + rv[c]), 0.5 * (gh[c] + gv[c]), 0.5 * (bh_pl[c] + bv_pl[c])) };
+                out_row[0] = T::from_u32(clamp_i32((rf + 0.5) as i32, max_val) as u32);
+                out_row[1] = T::from_u32(clamp_i32((gf + 0.5) as i32, max_val) as u32);
+                out_row[2] = T::from_u32(clamp_i32((bf + 0.5) as i32, max_val) as u32);
+            }
+            x_tail = unsafe {
+                ahd_vote_row_avx2(
+                    &yh, &crh, &cbh, &yv, &crv, &cbv,
+                    &rh, &gh, &bh_pl, &rv, &gv, &bv_pl,
+                    ym1, by, yp1, width, max_val, out_row,
+                )
+            };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if width >= 6 {
+            {
+                let x = 0usize;
+                let xm1 = reflect_cfa(x as isize - 1, width);
+                let xp1 = reflect_cfa(x as isize + 1, width);
+                let c = by * width + x;
+                let nbs = [
+                    ym1 * width + xm1, ym1 * width + x, ym1 * width + xp1,
+                    by * width + xm1,                    by * width + xp1,
+                    yp1 * width + xm1, yp1 * width + x, yp1 * width + xp1,
+                ];
+                let (mut max_lh, mut max_ch, mut max_lv, mut max_cv) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for &nb in &nbs {
+                    max_lh = max_lh.max((yh[c] - yh[nb]).abs());
+                    max_ch = max_ch.max((crh[c] - crh[nb]).abs() + (cbh[c] - cbh[nb]).abs());
+                    max_lv = max_lv.max((yv[c] - yv[nb]).abs());
+                    max_cv = max_cv.max((crv[c] - crv[nb]).abs() + (cbv[c] - cbv[nb]).abs());
+                }
+                let eps_l = max_lh.min(max_lv) + 1e-3;
+                let eps_c = max_ch.min(max_cv) + 1e-3;
+                let (mut score_h, mut score_v) = (0i32, 0i32);
+                for &nb in &nbs {
+                    if (yh[c] - yh[nb]).abs() <= eps_l && ((crh[c] - crh[nb]).abs() + (cbh[c] - cbh[nb]).abs()) <= eps_c { score_h += 1; }
+                    if (yv[c] - yv[nb]).abs() <= eps_l && ((crv[c] - crv[nb]).abs() + (cbv[c] - cbv[nb]).abs()) <= eps_c { score_v += 1; }
+                }
+                let (rf, gf, bf) = if score_h > score_v { (rh[c], gh[c], bh_pl[c]) }
+                    else if score_v > score_h { (rv[c], gv[c], bv_pl[c]) }
+                    else { (0.5 * (rh[c] + rv[c]), 0.5 * (gh[c] + gv[c]), 0.5 * (bh_pl[c] + bv_pl[c])) };
+                out_row[0] = T::from_u32(clamp_i32((rf + 0.5) as i32, max_val) as u32);
+                out_row[1] = T::from_u32(clamp_i32((gf + 0.5) as i32, max_val) as u32);
+                out_row[2] = T::from_u32(clamp_i32((bf + 0.5) as i32, max_val) as u32);
+            }
+            x_tail = unsafe {
+                ahd_vote_row_neon(
+                    &yh, &crh, &cbh, &yv, &crv, &cbv,
+                    &rh, &gh, &bh_pl, &rv, &gv, &bv_pl,
+                    ym1, by, yp1, width, max_val, out_row,
+                )
+            };
+        }
+
+        for x in x_tail..width {
+            let xm1 = reflect_cfa(x as isize - 1, width);
+            let xp1 = reflect_cfa(x as isize + 1, width);
+            let c = by * width + x;
+
+            let nbs = [
+                ym1 * width + xm1, ym1 * width + x, ym1 * width + xp1,
+                by * width + xm1,                    by * width + xp1,
+                yp1 * width + xm1, yp1 * width + x, yp1 * width + xp1,
+            ];
+
+            let mut max_lh = 0.0f32;
+            let mut max_ch = 0.0f32;
+            let mut max_lv = 0.0f32;
+            let mut max_cv = 0.0f32;
+            for &nb in &nbs {
+                max_lh = max_lh.max((yh[c] - yh[nb]).abs());
+                max_ch = max_ch.max((crh[c] - crh[nb]).abs() + (cbh[c] - cbh[nb]).abs());
+                max_lv = max_lv.max((yv[c] - yv[nb]).abs());
+                max_cv = max_cv.max((crv[c] - crv[nb]).abs() + (cbv[c] - cbv[nb]).abs());
+            }
+            let eps_l = max_lh.min(max_lv) + 1e-3;
+            let eps_c = max_ch.min(max_cv) + 1e-3;
+
+            let mut score_h = 0i32;
+            let mut score_v = 0i32;
+            for &nb in &nbs {
+                if (yh[c] - yh[nb]).abs() <= eps_l && ((crh[c] - crh[nb]).abs() + (cbh[c] - cbh[nb]).abs()) <= eps_c {
+                    score_h += 1;
+                }
+                if (yv[c] - yv[nb]).abs() <= eps_l && ((crv[c] - crv[nb]).abs() + (cbv[c] - cbv[nb]).abs()) <= eps_c {
+                    score_v += 1;
+                }
+            }
+
+            let (rf, gf, bf) = if score_h > score_v {
+                (rh[c], gh[c], bh_pl[c])
+            } else if score_v > score_h {
+                (rv[c], gv[c], bv_pl[c])
+            } else {
+                (0.5 * (rh[c] + rv[c]), 0.5 * (gh[c] + gv[c]), 0.5 * (bh_pl[c] + bv_pl[c]))
+            };
+
+            let o = x * 3;
+            out_row[o] = T::from_u32(clamp_i32((rf + 0.5) as i32, max_val) as u32);
+            out_row[o + 1] = T::from_u32(clamp_i32((gf + 0.5) as i32, max_val) as u32);
+            out_row[o + 2] = T::from_u32(clamp_i32((bf + 0.5) as i32, max_val) as u32);
+        }
+    }
+}
+
+/// Demosaic Bayer8 or Bayer16 with Adaptive Homogeneity-Directed (AHD) interpolation.
+///
+/// # Safety
+/// `src` must be valid for `width * height` samples and `dst` for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_demosaic_ahd_v1(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    pattern: usize,
+    sample_bytes: usize,
+) -> i32 {
+    demosaic_hq_abi(src, dst, width, height, pattern, sample_bytes, 1)
+}
