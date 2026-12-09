@@ -16,14 +16,27 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
   - **RCD** (`method="rcd"`) — Ratio-Corrected Demosaicing for fine detail (AVX2 + NEON + MT)
   - **AHD** (`method="ahd"`) — Adaptive Homogeneity-Directed demosaicing (AVX2 + NEON + MT)
 - **RAW & RGB ISP Filters**:
-  - **Hot-pixel removal on Bayer CFA** (`hotpix_cfa`) — 8-neighbor median + MAD outlier rejection directly on `uint8`/`uint16`
+  - **Hot-pixel & Defect Pixel Correction** (`hotpix_cfa`, `correct_defect_pixels`, `build_defect_map`) — 8-neighbor median + MAD outlier rejection and static defect maps with optional zero-alloc `out=` buffer reuse
   - **RAW Bayer denoising** (`denoise_bayer`) — variance-stabilized Anscombe transform + 5×5 range-weighted bilateral filter
-  - **2D Lens Shading Correction** (`lsc_mesh`) — per-channel bilinear gain mesh for Bayer (4ch) or RGB (3ch)
+  - **Black-level estimation & subtraction** (`estimate_cfa_black`, `black_level`) — configurable outer rim or full-frame (`rim_frac <= 0`) per-CFA estimation
+  - **2D Lens Shading Correction & Radial Shading** (`lsc_mesh`, `radial_shade`, `mask_ring`) — per-channel bilinear gain mesh for Bayer (4ch) or RGB (3ch)
   - **Luma despeckle & sharpen** (`sharpen_y`) — 3×3 spike median suppression + unsharp mask on luminance
-  - **Fused RGB finishing** (`finish_still_rgb`, `apply_preview`) — single-pass white balance, 3×3 CCM, radial shading, lift/gamma/sRGB LUT
-  - **Defringe & Chroma NR** (`defringe`, `denoise_chroma`)
-  - **Packed 10-bit Bayer unpacking** (`unpack_mono10`)
-- **Linux USB3 Vision / GenICam Capture** (`AravisBackend`, `AravisCamera`, `NativeBayerStream`) via `libaravis-0.8` + fast JPEG encoding (`encode_jpeg`) via `libturbojpeg.so.0`.
+  - **Fused RGB finishing** (`finish_still_rgb`, `apply_preview`, `bayer8_stream_color`, `srgb_lut`) — single-pass white balance, 3×3 CCM, radial shading, lift/gamma/shoulder/sRGB LUT
+  - **Configurable AWB, Defringe & Chroma NR** (`auto_wb_lift`, `neutralize_clipped`, `defringe`, `denoise_chroma`) — full C-ABI config structs (`DefringeConfig`, `ChromaDenoiseConfig`, `AutoWbConfig`)
+  - **Declarative Pipeline & Presets** (`IspPipeline.standard()`, `IspPipeline.fisheye()`, `IspWorkspace`, `apply_step`)
+  - **Packed 10-bit Bayer unpacking & 2×2 cell downsampling** (`unpack_mono10`, `bayer_cells`)
+- **Geometry, Optics & Spatial/Temporal Filters**:
+  - `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`
+  - **Fisheye & Borehole 360° map builders** (`build_fisheye_undistort_maps`, `build_borehole_unwrap_maps`, `build_borehole_wall_maps`)
+  - `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`, `temporal_denoise_bgra`
+- **RAW Stacking, DNG, Encoding & Streaming**:
+  - `RawStacker` (trimmed-mean), `write_dng` (scalar or 2×2 CFA `black_level`, `color_matrix`, `as_shot_neutral`, `camera_make`, `illuminant`, `orientation`)
+  - Cross-platform parallel Rust JPEG/PNG (`encode_jpeg`, `encode_png`, `encode_png16_gray`, `compress_strip_bgr`)
+  - `PlanePool` (reusable `uint8`/`uint16` 2D/3D buffers) and `LatestFramePipeline`
+- **USB3 Vision / GenICam Capture & Runtime Control**:
+  - Linux `libaravis-0.8` (`AravisBackend`, `AravisCamera`, `NativeBayerStream`) with 8/10/12-bit Bayer & `Mono8`/`Mono10`/`Mono12` formats + `reverse_x`/`reverse_y`
+  - Windows GenTL / Harvesters (`GentlAravis`, `discover_cti_files`, `register_cti_dirs`)
+  - Thread control (`set_num_threads`, `get_num_threads`, `MARS_ISP_THREADS`), runtime diagnostics (`info()`, `simd_caps()`, `__version__`), and PEP 561 typing (`py.typed`)
 
 ---
 
@@ -75,14 +88,27 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
   - **RCD** (`method="rcd"`) — Ratio-Corrected Demosaicing для мелких деталей (AVX2 + NEON + многопоточность)
   - **AHD** (`method="ahd"`) — Adaptive Homogeneity-Directed (AVX2 + NEON + многопоточность)
 - **Фильтры для RAW и RGB**:
-  - **Удаление горячих пикселей в RAW Bayer** (`hotpix_cfa`) — 8-соседняя медиана + MAD-порог прямо по `uint8`/`uint16`
+  - **Удаление горячих и битых пикселей** (`hotpix_cfa`, `correct_defect_pixels`, `build_defect_map`) — 8-соседняя медиана + MAD-порог и карты дефектов с переиспользованием буфера `out=`
   - **Шумоподавление в сыром Bayer** (`denoise_bayer`) — стабилизация дисперсии Анскомба + 5×5 билатеральный фильтр
-  - **2D-выравнивание виньетирования по сетке** (`lsc_mesh`) — билинейная коррекция по сетке для Bayer (4 канала) и RGB (3 канала)
-  - **Повышение резкости яркости + подавление одиночных выбросов** (`sharpen_y`)
-  - **Финишная цветокоррекция RGB в один проход** (`finish_still_rgb`, `apply_preview`) — баланс белого, CCM 3×3, радиальный шейдинг, lift/gamma/sRGB LUT
-  - **Подавление цветовой каймы и цветового шума** (`defringe`, `denoise_chroma`)
-  - **Распаковка 10-битного упакованного Bayer** (`unpack_mono10`)
-- **Захват с камер USB3 Vision / GenICam на Linux** (`AravisBackend`, `AravisCamera`, `NativeBayerStream`) через `libaravis-0.8` и быстрое кодирование JPEG (`encode_jpeg`) через `libturbojpeg.so.0`.
+  - **Оценка и вычитание уровня чёрного** (`estimate_cfa_black`, `black_level`) — по внешнему кольцу или всему кадру (`rim_frac <= 0`) поканально для CFA
+  - **2D-выравнивание виньетирования и радиальный шейдинг** (`lsc_mesh`, `radial_shade`, `mask_ring`)
+  - **Повышение резкости яркости + анти-спайк** (`sharpen_y`)
+  - **Финишная цветокоррекция RGB в один проход** (`finish_still_rgb`, `apply_preview`, `bayer8_stream_color`, `srgb_lut`) — баланс белого, CCM 3×3, радиальный шейдинг, lift/gamma/shoulder/sRGB LUT
+  - **Настраиваемые AWB, подавление каймы и цветового шума** (`auto_wb_lift`, `neutralize_clipped`, `defringe`, `denoise_chroma`) — все пороги настраиваются через C-ABI структуры и параметры Python
+  - **Декларативный конвейер и пресеты** (`IspPipeline.standard()`, `IspPipeline.fisheye()`, `IspWorkspace`, `apply_step`)
+  - **Распаковка 10-битного Bayer и 2×2 даунсэмплинг** (`unpack_mono10`, `bayer_cells`)
+- **Геометрия, оптика и пространственные/временные фильтры**:
+  - `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`
+  - **Построители карт fisheye и развёртки 360°** (`build_fisheye_undistort_maps`, `build_borehole_unwrap_maps`, `build_borehole_wall_maps`)
+  - `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`, `temporal_denoise_bgra`
+- **Стекинг RAW, DNG, кодирование и стриминг**:
+  - `RawStacker` (trimmed-mean), `write_dng` (скалярный или 2×2 CFA `black_level`, `color_matrix`, `as_shot_neutral`, `camera_make`, `illuminant`, `orientation`)
+  - Кроссплатформенное параллельное кодирование JPEG/PNG на Rust (`encode_jpeg`, `encode_png`, `encode_png16_gray`, `compress_strip_bgr`)
+  - `PlanePool` (переиспользование `uint8`/`uint16` 2D/3D буферов) и `LatestFramePipeline`
+- **Захват USB3 Vision / GenICam и управление рантаймом**:
+  - Linux `libaravis-0.8` (`AravisBackend`, `AravisCamera`, `NativeBayerStream`) с форматами 8/10/12-bit Bayer и `Mono8`/`Mono10`/`Mono12`, а также `reverse_x`/`reverse_y`
+  - Windows GenTL / Harvesters (`GentlAravis`, `discover_cti_files`, `register_cti_dirs`)
+  - Управление потоками (`set_num_threads`, `get_num_threads`, `MARS_ISP_THREADS`), диагностика (`info()`, `simd_caps()`, `__version__`) и PEP 561 типизация (`py.typed`)
 
 ---
 
@@ -123,15 +149,15 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 
 - **Windows (x86_64):**
   ```powershell
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.5.0/mars_isp-0.5.0-py3-none-win_amd64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.0/mars_isp-0.8.0-py3-none-win_amd64.whl
   ```
 - **Linux (x86_64):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.5.0/mars_isp-0.5.0-py3-none-manylinux_2_17_x86_64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.0/mars_isp-0.8.0-py3-none-manylinux_2_17_x86_64.whl
   ```
 - **Raspberry Pi / Linux (ARM64, `aarch64`):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.5.0/mars_isp-0.5.0-py3-none-manylinux_2_31_aarch64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.0/mars_isp-0.8.0-py3-none-manylinux_2_31_aarch64.whl
   ```
 
 Проверка после установки:
@@ -139,8 +165,10 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 ```python
 import mars_isp
 
+print(mars_isp.__version__)    # "0.8.0"
 print(mars_isp.available())    # True
-print(mars_isp.abi_version())  # версия C ABI (3)
+print(mars_isp.abi_version())  # версия C ABI (4)
+print(mars_isp.info())         # версия, ABI, путь к библиотеке, потоки, SIMD (AVX2/NEON)
 print(mars_isp.discover())     # [(id, protocol, serial), ...] либо None
 ```
 
@@ -161,8 +189,8 @@ cargo build --locked --release
 import mars_isp
 
 print(mars_isp.available())    # доступен ли нативный ISP
-print(mars_isp.abi_version())  # версия C ABI (3)
-print(mars_isp.discover())     # [(id, protocol, serial), ...] либо None
+print(mars_isp.abi_version())  # версия C ABI (4)
+print(mars_isp.info())         # диагностика рантайма (потоки, SIMD, путь к DLL/SO)
 ```
 
 ### Сборка на Raspberry Pi (64-битный Linux)
@@ -207,32 +235,39 @@ with backend.Camera.new(backend.get_device_id(0)) as camera:
             camera.stop_acquisition()
 ```
 
-- Для настройки Mars: `camera.pick_capture_format(prefer_10bit=True/False)`, `camera.apply_capture_controls(shutter=10000, gain=1.0)`, `camera.apply_normalized_roi((x0, y0, x1, y1))`.
-- Тест со встроенной камерой Aravis на Linux: `MARS_ISP_TEST_FAKE_ARAVIS=1 python -m unittest discover -s tests`.
+- Для настройки камеры: `camera.pick_capture_format(prefer_10bit=True/False, prefer_bits=12|10|8)`, `camera.apply_capture_controls(shutter=10000, gain=1.0, reverse_x=False, reverse_y=False)`, `camera.apply_normalized_roi((x0, y0, x1, y1))`.
+- Для Windows GenTL: `GentlAravis`, `discover_cti_files()`, `register_cti_dirs(*dirs)`.
+- Тест со встроенной камерой Aravis на Linux: `MARS_ISP_TEST_FAKE_ARAVIS=1 python -m pytest tests/test_aravis.py -q`.
 
-### Кодирование JPEG и PNG (Linux)
+### Кодирование JPEG, PNG и DNG
 
-- `encode_jpeg(frame, quality=70, bgr=False, full_chroma=False)` использует системную `libturbojpeg.so.0` (4:2:0 для превью, 4:4:4 при `full_chroma=True`).
-- `encode_png(frame, level=1)` выполняет параллельную фильтрацию строк (`Sub`) и многопоточное deflate-сжатие через системную `libz.so.1` для `RGB8` и `RGB16`.
+- `encode_jpeg(frame, quality=70, bgr=False, full_chroma=False)` — кроссплатформенный параллельный JPEG-кодировщик на Rust (DRI/RST по полосам; 4:2:0 для превью, 4:4:4 при `full_chroma=True`).
+- `encode_png(frame, level=1)` / `encode_png16_gray(raw, level=3)` — параллельная фильтрация строк (`Sub`) и многопоточное deflate-сжатие (`zlib-rs`) для `RGB8`, `RGB16` и `uint16` Bayer/Gray.
+- `write_dng(path, plane, kind="rggb", white_level=1023, black_level=0.0, camera_model=..., camera_make=..., color_matrix=..., as_shot_neutral=..., illuminant=21, orientation=1)` — запись 16-битного Bayer DNG (поддерживает скалярный и 4-канальный `black_level`).
 
-### Дополнительные функции и декларативный `IspPipeline`
+### Конвейер `IspPipeline`, потоки и zero-alloc
 
-Любой этап можно вызывать отдельно или собрать в единый настраиваемый конвейер через `IspPipeline`:
+Любой этап можно вызывать отдельно или собрать в единый настраиваемый конвейер через `IspPipeline` (включая готовые пресеты `IspPipeline.standard()` для обычной оптики и `IspPipeline.fisheye()` для кругового fisheye):
 
-- `auto_wb_lift(rgb, matrix, white_level, use_ccm=True, gains=None, ring=(0.32, 0.78), chroma_max=0.22, target_med=0.16)` — расчёт автобаланса белого (по кольцу fisheye или всему кадру при `ring=(0.0, 1.0)`) и усиления тёмных кадров.
-- `neutralize_clipped(rgb, white_level, gains)` — нейтрализация пересвеченных пикселей матрицы.
-- `flip_rgb(frame, hflip=False, vflip=False)` — многопоточное отражение `RGB8`/`RGB16`.
+- `set_num_threads(n)` / `get_num_threads()` (или переменная окружения `MARS_ISP_THREADS`) — управление числом рабочих потоков Rust (`0` сбрасывает на авто).
+- `auto_wb_lift(rgb, matrix, white_level, ...)` — расчёт автобаланса белого (по кольцу fisheye или всему кадру при `ring=(0.0, 1.0)`) и усиления тёмных кадров с настраиваемыми `wb_floor`, `wb_ceil`, `gain_min`, `gain_max`, `lift_max`, `lift_deadband`.
+- `neutralize_clipped(rgb, white_level, gains, green_frac=0.98)` — нейтрализация пересвеченных пикселей матрицы.
+- `flip_rgb(frame, hflip=False, vflip=False, out=None)`, `denoise_chroma(..., out=None)`, `correct_defect_pixels(..., out=None)` — поддерживают переиспользование выходного буфера без аллокаций.
 
 ```python
-from mars_isp import IspPipeline
+import mars_isp
+from mars_isp import IspPipeline, IspWorkspace
 
-pipe = IspPipeline(
+mars_isp.set_num_threads(8)
+ws = IspWorkspace()
+
+pipe = IspPipeline.standard(
     raw_steps=("hotpix", "dpc"),        # любой порядок или () для пропуска
     demosaic="rcd",                      # ea | malvar5x5 | rcd | ahd
-    ring=(0.0, 1.0),                     # (0.0, 1.0) = весь кадр; (0.32, 0.78) = fisheye-кольцо
     post_steps=("chroma_nr", "defringe"),
+    defringe_params={"bright_lo": 0.30}, # тонкая настройка фильтров
     linear_hook=lambda rgb: rgb,         # свой фильтр до sRGB LUT
     post_hook=lambda img: img,           # свой фильтр после sRGB
 )
-rgb = pipe.run(raw_bayer, pattern="RGGB", white_level=1023.0)
+rgb = pipe.run(raw_bayer, pattern="RGGB", white_level=1023.0, workspace=ws)
 ```
