@@ -1139,3 +1139,78 @@ def noise_sigma(src: np.ndarray) -> float | None:
     if fn(src_c.ctypes.data, w, h, ch, 1, ctypes.byref(out)) != 0:
         return None
     return float(out.value)
+
+
+def estimate_cfa_black(
+    raw: np.ndarray,
+    pattern: str = "RGGB",
+    white_level: float = 1023.0,
+    *,
+    max_dn8: float = 20.0,
+    skip_dn8: float = 1.0,
+) -> tuple[float, float, float, float] | None:
+    """Estimate 4 CFA channel black levels ``(R, Gr, Gb, B)`` from the dark outer rim."""
+    import numpy as np
+
+    fn = _isp_function(
+        "mars_isp_estimate_cfa_black_v1",
+        (_C_PTR, _C_SIZE, _C_SIZE, ctypes.c_uint32, ctypes.c_uint32, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR),
+    )
+    if fn is None or raw is None or getattr(raw, "ndim", 0) != 2:
+        return None
+    pat_code = _BAYER_PATTERNS.get(str(pattern).upper())
+    if pat_code is None:
+        return None
+    arr = np.asarray(raw)
+    dtype_map = {np.dtype("uint8"): 0, np.dtype("uint16"): 1, np.dtype("float32"): 2}
+    dtype_code = dtype_map.get(arr.dtype)
+    if dtype_code is None:
+        arr = arr.astype(np.float32, copy=False)
+        dtype_code = 2
+    src_c = np.require(arr, requirements=["C", "A"])
+    h, w = src_c.shape
+    out = (ctypes.c_float * 4)()
+    if fn(
+        src_c.ctypes.data, w, h, dtype_code, pat_code,
+        float(white_level), float(max_dn8), float(skip_dn8), out,
+    ) != 0:
+        return None
+    return (float(out[0]), float(out[1]), float(out[2]), float(out[3]))
+
+
+def temporal_denoise_bgra(
+    cur: np.ndarray,
+    prev: np.ndarray,
+    out: np.ndarray | None = None,
+    *,
+    alpha: float = 0.3,
+    motion_threshold: int = 10,
+) -> np.ndarray | None:
+    """Temporal EMA denoiser for ``(H, W, 4)`` BGRA/RGB32 uint8 frames with 4x4 motion mask."""
+    import numpy as np
+
+    fn = _isp_function(
+        "mars_isp_temporal_denoise_bgra_v1",
+        (_C_PTR, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, ctypes.c_uint8),
+    )
+    if fn is None or cur is None or prev is None:
+        return None
+    if cur.ndim != 3 or cur.shape[2] != 4 or prev.shape != cur.shape:
+        return None
+    if cur.dtype != np.dtype("uint8") or prev.dtype != np.dtype("uint8"):
+        return None
+    h, w, _ = cur.shape
+    cur_c = np.require(cur, requirements=["C", "A"])
+    prev_c = np.require(prev, requirements=["C", "A"])
+    if (
+        out is None
+        or out.shape != cur.shape
+        or out.dtype != np.dtype("uint8")
+        or not out.flags.c_contiguous
+        or not out.flags.writeable
+    ):
+        out = np.empty_like(cur_c)
+    thr = max(0, min(255, int(motion_threshold)))
+    if fn(cur_c.ctypes.data, prev_c.ctypes.data, out.ctypes.data, w, h, float(alpha), thr) != 0:
+        return None
+    return out

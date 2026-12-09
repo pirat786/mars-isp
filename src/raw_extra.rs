@@ -1308,6 +1308,124 @@ pub unsafe extern "C" fn mars_isp_black_level_v1(
     }
 }
 
+/// Estimate 4 CFA channel black levels `(R, Gr, Gb, B)` from the dark outer rim (`>= 0.90 * rmax`).
+///
+/// `dtype_code`: `0 = u8`, `1 = u16`, `2 = f32`.
+/// `pattern`: `0 = RGGB`, `1 = BGGR`, `2 = GRBG`, `3 = GBRG`.
+///
+/// # Safety
+/// `raw` must be valid for `w * h` elements and `out_levels` for 4 `f32` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
+    raw: *const u8,
+    w: usize,
+    h: usize,
+    dtype_code: u32,
+    pattern: u32,
+    white_level: f32,
+    max_dn8: f32,
+    skip_dn8: f32,
+    out_levels: *mut f32,
+) -> i32 {
+    if raw.is_null() || out_levels.is_null() || w < 2 || h < 2 || !white_level.is_finite() || white_level <= 0.0 {
+        return -1;
+    }
+    let Some(pixels) = w.checked_mul(h) else {
+        return -1;
+    };
+    let even_h = h & !1;
+    let even_w = w & !1;
+    let cy = (even_h as f32 - 1.0) * 0.5;
+    let cx = (even_w as f32 - 1.0) * 0.5;
+    let rmax = cy.min(cx).max(1.0);
+    let rim_r2 = (0.90 * rmax) * (0.90 * rmax);
+    let hi_rim = white_level * 0.15;
+    let hi_fallback = white_level * 0.08;
+    let cap = (max_dn8 * white_level / 255.0).max(0.0);
+    let skip = (skip_dn8 * white_level / 255.0).max(0.0);
+
+    let offsets: [(usize, usize); 4] = match pattern {
+        1 => [(1, 1), (0, 1), (1, 0), (0, 0)], // BGGR
+        2 => [(0, 1), (0, 0), (1, 1), (1, 0)], // GRBG
+        3 => [(1, 0), (0, 0), (1, 1), (0, 1)], // GBRG
+        _ => [(0, 0), (0, 1), (1, 0), (1, 1)], // RGGB
+    };
+
+    let read_val: fn(*const u8, usize) -> f32 = match dtype_code {
+        0 => |p, i| unsafe { *p.add(i) as f32 },
+        1 if raw.cast::<u16>().is_aligned() && pixels <= isize::MAX as usize / size_of::<u16>() => {
+            |p, i| unsafe { *p.cast::<u16>().add(i) as f32 }
+        }
+        2 if raw.cast::<f32>().is_aligned() && pixels <= isize::MAX as usize / size_of::<f32>() => {
+            |p, i| unsafe { *p.cast::<f32>().add(i) }
+        }
+        _ => return -1,
+    };
+
+    let mut rim_samples: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut fb_samples: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+
+    for (ch_idx, &(r0, c0)) in offsets.iter().enumerate() {
+        let mut y = r0;
+        while y < even_h {
+            let dy = y as f32 - cy;
+            let dy2 = dy * dy;
+            let row_off = y * w;
+            let mut x = c0;
+            while x < even_w {
+                let v = read_val(raw, row_off + x);
+                if v > 0.0 && v < hi_rim {
+                    let dx = x as f32 - cx;
+                    if dy2 + dx * dx >= rim_r2 {
+                        rim_samples[ch_idx].push(v);
+                    }
+                    if v < hi_fallback {
+                        fb_samples[ch_idx].push(v);
+                    }
+                }
+                x += 2;
+            }
+            y += 2;
+        }
+    }
+
+    let mut levels = [0.0f32; 4];
+    for ch_idx in 0..4 {
+        let buf = if rim_samples[ch_idx].len() >= 32 {
+            &mut rim_samples[ch_idx]
+        } else {
+            &mut fb_samples[ch_idx]
+        };
+        if buf.len() < 16 {
+            levels[ch_idx] = 0.0;
+            continue;
+        }
+        let n = buf.len();
+        let pos = 0.05 * (n - 1) as f32;
+        let lo = pos.floor() as usize;
+        let hi = (lo + 1).min(n - 1);
+        let frac = pos - lo as f32;
+        buf.select_nth_unstable_by(lo, |a, b| a.total_cmp(b));
+        let v_lo = buf[lo];
+        let v_hi = if hi > lo {
+            buf[lo + 1..].iter().copied().fold(f32::INFINITY, f32::min)
+        } else {
+            v_lo
+        };
+        let est = v_lo + frac * (v_hi - v_lo);
+        levels[ch_idx] = est.clamp(0.0, cap);
+    }
+
+    let max_l = levels.iter().copied().fold(0.0f32, f32::max);
+    if max_l < skip {
+        levels = [0.0; 4];
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(levels.as_ptr(), out_levels, 4);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,5 +1487,28 @@ mod tests {
         assert_eq!(bl[0], 0);
         assert_eq!(bl[1], 1023);
         assert_eq!(bl[2], 0);
+
+        let (bw, bh) = (64, 64);
+        let plane = vec![40u16; bw * bh];
+        let mut levels = [0.0f32; 4];
+        unsafe {
+            assert_eq!(
+                mars_isp_estimate_cfa_black_v1(
+                    plane.as_ptr().cast::<u8>(),
+                    bw,
+                    bh,
+                    1,
+                    0,
+                    1023.0,
+                    20.0,
+                    1.0,
+                    levels.as_mut_ptr(),
+                ),
+                0
+            );
+        }
+        for v in levels {
+            assert!((v - 40.0).abs() < 1e-3, "level={v}");
+        }
     }
 }

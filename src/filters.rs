@@ -804,6 +804,117 @@ pub extern "C" fn mars_isp_noise_sigma_v1(
     0
 }
 
+/// Temporal EMA denoiser for `(H, W, 4)` BGRA/RGB32 `u8` frames with 4x4 block motion mask.
+///
+/// Static blocks are blended as `(1 - alpha) * prev + alpha * cur`; moving blocks (and their
+/// 3x3 block neighborhood) are copied directly from `cur` to prevent ghosting.
+///
+/// # Safety
+/// `cur`, `prev`, and `out` must be valid for `w * h * 4` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_temporal_denoise_bgra_v1(
+    cur: *const u8,
+    prev: *const u8,
+    out: *mut u8,
+    w: usize,
+    h: usize,
+    alpha: f32,
+    motion_threshold: u8,
+) -> i32 {
+    if cur.is_null() || prev.is_null() || out.is_null() || w == 0 || h == 0 || !alpha.is_finite() {
+        return -1;
+    }
+    let Some(bytes) = w.checked_mul(h).and_then(|p| p.checked_mul(4)) else {
+        return -1;
+    };
+    if bytes > isize::MAX as usize {
+        return -1;
+    }
+    let a = alpha.clamp(0.01, 0.99);
+    let one_m_a = 1.0 - a;
+    let thr = motion_threshold as u32;
+    let cur_s = unsafe { std::slice::from_raw_parts(cur, bytes) };
+    let prev_s = unsafe { std::slice::from_raw_parts(prev, bytes) };
+    let out_s = unsafe { std::slice::from_raw_parts_mut(out, bytes) };
+
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
+    let mut raw_motion = vec![0u8; bw * bh];
+    let row_bytes = w * 4;
+
+    for (by, m_row) in raw_motion.chunks_exact_mut(bw).enumerate() {
+        let y0 = by * 4;
+        let y1 = (y0 + 4).min(h);
+        for (bx, slot) in m_row.iter_mut().enumerate() {
+            let x0 = bx * 4;
+            let x1 = (x0 + 4).min(w);
+            let mut sum_diff = 0u32;
+            let mut cnt = 0u32;
+            for y in y0..y1 {
+                let r_off = y * row_bytes;
+                for x in x0..x1 {
+                    let p = r_off + x * 4;
+                    let lc = (cur_s[p] as u32 * 29 + cur_s[p + 1] as u32 * 150 + cur_s[p + 2] as u32 * 77) >> 8;
+                    let lp = (prev_s[p] as u32 * 29 + prev_s[p + 1] as u32 * 150 + prev_s[p + 2] as u32 * 77) >> 8;
+                    sum_diff += lc.abs_diff(lp);
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 && (sum_diff / cnt) > thr {
+                *slot = 1;
+            }
+        }
+    }
+
+    let mut dilated = vec![0u8; bw * bh];
+    for by in 0..bh {
+        let y_lo = by.saturating_sub(1);
+        let y_hi = (by + 1).min(bh - 1);
+        for bx in 0..bw {
+            let x_lo = bx.saturating_sub(1);
+            let x_hi = (bx + 1).min(bw - 1);
+            let mut hit = 0u8;
+            'outer: for yy in y_lo..=y_hi {
+                for xx in x_lo..=x_hi {
+                    if raw_motion[yy * bw + xx] != 0 {
+                        hit = 1;
+                        break 'outer;
+                    }
+                }
+            }
+            dilated[by * bw + bx] = hit;
+        }
+    }
+
+    parallel_rows_mut(out_s, row_bytes, h, w * h, 32_768, |y0, chunk| {
+        for (dy, out_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let y = y0 + dy;
+            let by = y / 4;
+            let m_row = &dilated[by * bw..(by + 1) * bw];
+            let r_off = y * row_bytes;
+            let c_row = &cur_s[r_off..r_off + row_bytes];
+            let p_row = &prev_s[r_off..r_off + row_bytes];
+            for bx in 0..bw {
+                let x0 = bx * 4;
+                let x1 = (x0 + 4).min(w);
+                let b0 = x0 * 4;
+                let b1 = x1 * 4;
+                if m_row[bx] != 0 {
+                    out_row[b0..b1].copy_from_slice(&c_row[b0..b1]);
+                } else {
+                    for px in (b0..b1).step_by(4) {
+                        out_row[px] = (one_m_a * p_row[px] as f32 + a * c_row[px] as f32 + 0.5) as u8;
+                        out_row[px + 1] = (one_m_a * p_row[px + 1] as f32 + a * c_row[px + 1] as f32 + 0.5) as u8;
+                        out_row[px + 2] = (one_m_a * p_row[px + 2] as f32 + a * c_row[px + 2] as f32 + 0.5) as u8;
+                        out_row[px + 3] = c_row[px + 3];
+                    }
+                }
+            }
+        }
+    });
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +1024,39 @@ mod tests {
         );
         assert_eq!(rc, 0);
         assert!(deconv[10 * w + 10] > blurred[10 * w + 10] * 1.5);
+    }
+
+    #[test]
+    fn test_temporal_denoise_bgra_static_and_motion() {
+        let (w, h) = (16usize, 16usize);
+        let prev = vec![100u8; w * h * 4];
+        let mut cur = vec![104u8; w * h * 4];
+        // High-contrast moving block at top-left (0..4, 0..4)
+        for y in 0..4 {
+            for x in 0..4 {
+                let p = (y * w + x) * 4;
+                cur[p] = 200;
+                cur[p + 1] = 200;
+                cur[p + 2] = 200;
+            }
+        }
+        let mut out = vec![0u8; w * h * 4];
+        let rc = unsafe {
+            mars_isp_temporal_denoise_bgra_v1(
+                cur.as_ptr(),
+                prev.as_ptr(),
+                out.as_mut_ptr(),
+                w,
+                h,
+                0.25,
+                10,
+            )
+        };
+        assert_eq!(rc, 0);
+        // Moving block copied directly
+        assert_eq!(out[0], 200);
+        // Far static block blended: 0.75 * 100 + 0.25 * 104 = 101
+        let far = (12 * w + 12) * 4;
+        assert_eq!(out[far], 101);
     }
 }

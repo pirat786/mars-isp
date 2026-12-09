@@ -39,12 +39,12 @@ mod filters;
 #[cfg(not(target_os = "android"))]
 pub use filters::{
     mars_isp_gaussian_blur_v1, mars_isp_morph_v1, mars_isp_noise_sigma_v1,
-    mars_isp_richardson_lucy_v1, mars_isp_sobel_v1,
+    mars_isp_richardson_lucy_v1, mars_isp_sobel_v1, mars_isp_temporal_denoise_bgra_v1,
 };
 #[cfg(not(target_os = "android"))]
 pub use raw_extra::{
-    mars_isp_black_level_v1, mars_isp_denoise_bayer_v1, mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1,
-    mars_isp_sharpen_y_v1,
+    mars_isp_black_level_v1, mars_isp_denoise_bayer_v1, mars_isp_estimate_cfa_black_v1,
+    mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1,
 };
 
 /// Return the native library ABI version (currently 3).
@@ -147,31 +147,15 @@ pub(crate) fn parallel_zip_rows<S: Sync, D: Send, F: Fn(usize, &[S], &mut [D]) +
     }
 }
 
-/// Apply three channel-major WB tables, a row-major Q10 matrix and a tone table.
-///
-/// # Safety
-/// `src` and `dst` must be valid for `pixels * 3` bytes and either identical
-/// or disjoint. `matrix`, `wb` and `tone` must point to immutable arrays of
-/// 9, 768 and 256 elements, disjoint from the destination.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn call_camera_isp_apply_v1(
+#[inline(always)]
+unsafe fn apply_isp_chunk(
     src: *const u8,
     dst: *mut u8,
     pixels: usize,
-    matrix: *const [i16; 9],
-    wb: *const [[u8; 256]; 3],
-    tone: *const [u8; 256],
+    matrix: &[i16; 9],
+    wb: &[[u8; 256]; 3],
+    tone: &[u8; 256],
 ) {
-    if pixels == 0
-        || src.is_null()
-        || dst.is_null()
-        || matrix.is_null()
-        || wb.is_null()
-        || tone.is_null()
-    {
-        return;
-    }
-    let (matrix, wb, tone) = unsafe { (&*matrix, &*wb, &*tone) };
     #[cfg(target_arch = "aarch64")]
     let processed = unsafe { neon::apply(src, dst, pixels, matrix, wb, tone) };
     #[cfg(not(target_arch = "aarch64"))]
@@ -197,6 +181,58 @@ pub unsafe extern "C" fn call_camera_isp_apply_v1(
             *output.add(2) = tone[c2];
         }
     }
+}
+
+/// Apply three channel-major WB tables, a row-major Q10 matrix and a tone table.
+///
+/// # Safety
+/// `src` and `dst` must be valid for `pixels * 3` bytes and either identical
+/// or disjoint. `matrix`, `wb` and `tone` must point to immutable arrays of
+/// 9, 768 and 256 elements, disjoint from the destination.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn call_camera_isp_apply_v1(
+    src: *const u8,
+    dst: *mut u8,
+    pixels: usize,
+    matrix: *const [i16; 9],
+    wb: *const [[u8; 256]; 3],
+    tone: *const [u8; 256],
+) {
+    if pixels == 0
+        || src.is_null()
+        || dst.is_null()
+        || matrix.is_null()
+        || wb.is_null()
+        || tone.is_null()
+    {
+        return;
+    }
+    let (matrix, wb, tone) = unsafe { (&*matrix, &*wb, &*tone) };
+    #[cfg(not(target_os = "android"))]
+    {
+        let n_threads = parallel_threads(pixels, pixels, 262_144);
+        if n_threads > 1 {
+            let src_base = src as usize;
+            let dst_base = dst as usize;
+            let chunk = pixels.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for t in 0..n_threads {
+                    let start = t * chunk;
+                    if start >= pixels {
+                        break;
+                    }
+                    let count = (pixels - start).min(chunk);
+                    let s_ptr = src_base + start * 3;
+                    let d_ptr = dst_base + start * 3;
+                    s.spawn(move || unsafe {
+                        apply_isp_chunk(s_ptr as *const u8, d_ptr as *mut u8, count, matrix, wb, tone);
+                    });
+                }
+            });
+            return;
+        }
+    }
+    unsafe { apply_isp_chunk(src, dst, pixels, matrix, wb, tone) };
 }
 
 #[inline(always)]
