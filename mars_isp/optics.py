@@ -72,64 +72,53 @@ def build_fisheye_undistort_maps(
             _C_PTR, _C_PTR, _C_PTR, _C_PTR,
         ),
     )
-    if fn is not None and x1 > x0 and y1 > y0:
-        proj_id = {"linear": 0, "equidistant": 0, "equisolid": 1, "stereographic": 2, "orthographic": 3}.get(
-            str(projection).lower(), 0
-        )
-        rw, rh = x1 - x0, y1 - y0
-        map_x = np.empty((rh, rw), dtype=np.float32)
-        map_y = np.empty((rh, rw), dtype=np.float32)
-        dx = np.empty((rh, rw), dtype=np.float32) if with_delta else None
-        dy = np.empty((rh, rw), dtype=np.float32) if with_delta else None
-        rc = fn(
-            out_w, out_h, x0, x1, y0, y1,
-            float(cx), float(cy), float(radius), proj_id, float(fov), float(theta_min_deg),
-            map_x.ctypes.data, map_y.ctypes.data,
-            dx.ctypes.data if dx is not None else 0,
-            dy.ctypes.data if dy is not None else 0,
-        )
-        if rc == 0:
-            return map_x, map_y, cx, cy, dx, dy
+    if fn is None:
+        raise RuntimeError("mars_isp_fisheye_maps_v1 unavailable")
+    rw, rh = max(0, x1 - x0), max(0, y1 - y0)
+    if rw == 0 or rh == 0:
+        empty = np.empty((rh, rw), dtype=np.float32)
+        return empty, empty.copy(), cx, cy, (empty.copy() if with_delta else None), (empty.copy() if with_delta else None)
 
-    u, v = np.meshgrid(
-        np.arange(x0, x1, dtype=np.float32),
-        np.arange(y0, y1, dtype=np.float32),
+    proj_id = {"linear": 0, "equidistant": 0, "equisolid": 1, "stereographic": 2, "orthographic": 3}.get(
+        str(projection).lower(), 0
     )
+    map_x = np.empty((rh, rw), dtype=np.float32)
+    map_y = np.empty((rh, rw), dtype=np.float32)
+    dx = np.empty((rh, rw), dtype=np.float32) if with_delta else None
+    dy = np.empty((rh, rw), dtype=np.float32) if with_delta else None
+    rc = fn(
+        out_w, out_h, x0, x1, y0, y1,
+        float(cx), float(cy), float(radius), proj_id, float(fov), float(theta_min_deg),
+        map_x.ctypes.data, map_y.ctypes.data,
+        dx.ctypes.data if dx is not None else 0,
+        dy.ctypes.data if dy is not None else 0,
+    )
+    if rc != 0:
+        raise RuntimeError(f"mars_isp_fisheye_maps_v1 failed ({rc})")
+    return map_x, map_y, cx, cy, dx, dy
 
-    lon = (u / out_w) * (2.0 * np.pi) - np.pi
-    theta = (v / out_h) * theta_max
 
-    if projection == "equisolid":
-        s = np.sin(theta_max / 2.0)
-        r = radius * np.sin(theta / 2.0) / s if abs(s) > 1e-6 else radius * theta / theta_max
-    elif projection == "stereographic":
-        t = np.tan(theta_max / 2.0)
-        if 1e-6 < abs(t) < 1e6:
-            r = radius * np.tan(np.minimum(theta, np.pi - 1e-6) / 2.0) / t
-        else:
-            r = radius * theta / theta_max
-    elif projection == "orthographic":
-        s = np.sin(theta_max)
-        r = radius * np.sin(theta) / s if abs(s) > 1e-6 else radius * theta / theta_max
-    else:  # linear / equidistant
-        r = radius * (theta / theta_max) if theta_max > 1e-6 else np.zeros_like(theta)
+def _native_polar_maps(cx: float, cy: float, rhos, n_cols: int):
+    import numpy as np
+    from mars_isp._ffi import _C_FLOAT, _C_PTR, _C_SIZE, _isp_function
 
-    r = np.nan_to_num(r, nan=0.0, posinf=radius, neginf=0.0)
-
-    dx = r * np.cos(lon)
-    dy = r * np.sin(lon)
-
-    map_x = (cx + dx).astype(np.float32)
-    map_y = (cy + dy).astype(np.float32)
-
-    if theta_min > 1e-6:
-        mask = theta < theta_min
-        map_x[mask] = -1.0
-        map_y[mask] = -1.0
-
-    if not with_delta:
-        return map_x, map_y, cx, cy, None, None
-    return map_x, map_y, cx, cy, dx.astype(np.float32), dy.astype(np.float32)
+    fn = _isp_function(
+        "mars_isp_polar_maps_v1",
+        (_C_FLOAT, _C_FLOAT, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR),
+    )
+    if fn is None:
+        raise RuntimeError("mars_isp_polar_maps_v1 unavailable")
+    rhos_c = np.ascontiguousarray(rhos, dtype=np.float32)
+    n_rows = int(rhos_c.shape[0])
+    if n_rows == 0 or n_cols <= 0:
+        empty = np.empty((n_rows, max(0, n_cols)), dtype=np.float32)
+        return empty, empty.copy()
+    map_x = np.empty((n_rows, n_cols), dtype=np.float32)
+    map_y = np.empty((n_rows, n_cols), dtype=np.float32)
+    rc = fn(float(cx), float(cy), rhos_c.ctypes.data, n_rows, n_cols, map_x.ctypes.data, map_y.ctypes.data)
+    if rc != 0:
+        raise RuntimeError(f"mars_isp_polar_maps_v1 failed ({rc})")
+    return map_x, map_y
 
 
 def build_borehole_unwrap_maps(
@@ -160,24 +149,7 @@ def build_borehole_unwrap_maps(
     else:
         rho_values = np.arange(int(round(rho_inner)), int(round(rho_outer)) + 1, dtype=np.float32)
 
-    n_rows = int(rho_values.shape[0])
-    from mars_isp._ffi import _C_FLOAT, _C_PTR, _C_SIZE, _isp_function
-
-    fn = _isp_function(
-        "mars_isp_polar_maps_v1",
-        (_C_FLOAT, _C_FLOAT, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR),
-    )
-    if fn is not None and n_rows > 0 and n_cols > 0:
-        rhos_c = np.ascontiguousarray(rho_values, dtype=np.float32)
-        map_x = np.empty((n_rows, n_cols), dtype=np.float32)
-        map_y = np.empty((n_rows, n_cols), dtype=np.float32)
-        if fn(float(cx), float(cy), rhos_c.ctypes.data, n_rows, n_cols, map_x.ctypes.data, map_y.ctypes.data) == 0:
-            return map_x, map_y, rho_values
-
-    angles = np.linspace(0.0, 2.0 * math.pi, n_cols, endpoint=False, dtype=np.float32)
-    rho_grid, angle_grid = np.meshgrid(rho_values, angles, indexing="ij")
-    map_x = (cx + rho_grid * np.cos(angle_grid)).astype(np.float32)
-    map_y = (cy + rho_grid * np.sin(angle_grid)).astype(np.float32)
+    map_x, map_y = _native_polar_maps(cx, cy, rho_values, n_cols)
     return map_x, map_y, rho_values
 
 
@@ -205,19 +177,5 @@ def build_borehole_wall_maps(
     z_far = radius / math.tan(theta_in)
     z_near = radius / math.tan(min(theta_out, math.radians(89.0)))
     z = np.arange(z_near, z_far, 1.0, dtype=np.float32)[::-1]
-    rho = np.ascontiguousarray(focal * rho_per_focal(proj, np.arctan2(radius, z)), dtype=np.float32)
-    n_rows = int(rho.shape[0])
-    from mars_isp._ffi import _C_FLOAT, _C_PTR, _C_SIZE, _isp_function
-
-    fn = _isp_function(
-        "mars_isp_polar_maps_v1",
-        (_C_FLOAT, _C_FLOAT, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR),
-    )
-    if fn is not None and n_rows > 0 and n_cols > 0:
-        map_x = np.empty((n_rows, n_cols), dtype=np.float32)
-        map_y = np.empty((n_rows, n_cols), dtype=np.float32)
-        if fn(float(cx), float(cy), rho.ctypes.data, n_rows, n_cols, map_x.ctypes.data, map_y.ctypes.data) == 0:
-            return map_x, map_y
-    angles = np.linspace(0.0, 2.0 * math.pi, n_cols, endpoint=False, dtype=np.float32)
-    rr, aa = np.meshgrid(rho.astype(np.float32), angles, indexing="ij")
-    return ((cx + rr * np.cos(aa)).astype(np.float32), (cy + rr * np.sin(aa)).astype(np.float32))
+    rho = focal * rho_per_focal(proj, np.arctan2(radius, z))
+    return _native_polar_maps(cx, cy, rho, n_cols)

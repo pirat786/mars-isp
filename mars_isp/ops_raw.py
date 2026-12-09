@@ -144,12 +144,6 @@ def correct_defect_pixels(
         fn_name,
         (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
     )
-    if native is None and use_u16:
-        use_u16 = False
-        native = _isp_function(
-            "mars_isp_dpc_v1",
-            (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
-        )
     if native is None:
         return None
     src = np.require(plane, dtype=np.uint16 if use_u16 else np.float32, requirements=["C", "A"])
