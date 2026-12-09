@@ -365,9 +365,11 @@ pub(super) fn sample_nearest<T: GeoSample>(
 }
 
 
+mod optics_maps;
 mod warp;
 mod resize_stitch;
 
+pub use optics_maps::{mars_isp_fisheye_maps_v1, mars_isp_polar_maps_v1};
 pub use warp::{mars_isp_polar_unwrap_v1, mars_isp_remap_v1, mars_isp_rotate_v1};
 pub use resize_stitch::{mars_isp_align_sad_v1, mars_isp_blend_feather_v1, mars_isp_resize_v1};
 

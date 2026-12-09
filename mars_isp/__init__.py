@@ -23,6 +23,7 @@ from mars_isp.ops import (
     apply_preview,
     auto_wb_lift,
     available,
+    bayer8_stream_color,
     bayer_cells,
     black_level,
     blend_feather,
@@ -103,7 +104,7 @@ from mars_isp.stream import (
 )
 
 __all__ = [
-    "available", "abi_version", "discover", "NativeBayerStream", "try_apply",
+    "available", "abi_version", "discover", "NativeBayerStream", "try_apply", "bayer8_stream_color",
     "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
     "hotpix_cfa", "denoise_bayer", "sharpen_y", "lsc_mesh", "frame_stats",
     "remap", "polar_unwrap", "resize", "rotate", "align_sad", "blend_feather",

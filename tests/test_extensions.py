@@ -80,3 +80,36 @@ def test_raw_stacker_defect_map_and_dng(tmp_path):
     mars_isp.write_dng(str(dng_path), np.zeros((8, 8), dtype=np.uint16), kind="rggb")
     data = dng_path.read_bytes()
     assert data[:4] == b"II*\x00" and len(data) > 8 * 8 * 2
+
+
+def test_encode_jpeg_roundtrip_and_bayer8_stream_and_dpc_u16():
+    import io
+    from PIL import Image
+
+    h, w = 64, 96
+    rng = np.random.default_rng(7)
+    yy, xx = np.meshgrid(np.linspace(0, 255, h), np.linspace(0, 255, w), indexing="ij")
+    smooth = np.stack([xx, yy, 255.0 - 0.5 * (xx + yy)], axis=-1).astype(np.uint8)
+    for full_chroma in (False, True):
+        jpg = mars_isp.encode_jpeg(smooth, quality=92, full_chroma=full_chroma)
+        assert jpg is not None
+        im = Image.open(io.BytesIO(jpg))
+        assert im.size == (w, h)
+        dec = np.asarray(im)
+        assert float(np.mean(np.abs(dec.astype(np.float32) - smooth.astype(np.float32)))) < 5.0
+
+    bayer8 = rng.integers(0, 256, (h, w), dtype=np.uint8)
+    mat = np.eye(3, dtype=np.float32)
+    wb = np.broadcast_to(np.arange(256, dtype=np.uint8)[:, None], (256, 3)).copy()
+    tone = np.arange(256, dtype=np.uint8)
+    ref_rgb = mars_isp.demosaic(bayer8, "rggb", method="ea")
+    ref_out = np.empty_like(ref_rgb)
+    assert mars_isp.try_apply(None, ref_rgb, ref_out, mat, wb, tone, hflip=True, vflip=False)
+    fused_out = np.empty_like(ref_rgb)
+    assert mars_isp.bayer8_stream_color(bayer8, "rggb", fused_out, mat, wb, tone, hflip=True, vflip=False)
+    assert np.array_equal(fused_out, ref_out)
+
+    bayer10 = np.full((h, w), 300, dtype=np.uint16)
+    bayer10[10, 10] = 1020
+    fixed, count = mars_isp.correct_defect_pixels(bayer10, 1023.0)
+    assert count >= 1 and abs(float(fixed[10, 10]) - 300.0) < 1e-3

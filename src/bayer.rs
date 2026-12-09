@@ -171,8 +171,9 @@ mod raw_pack;
 
 #[allow(unused_imports)]
 pub use ea_demosaic::mars_isp_demosaic_v1;
+pub(crate) use ea_demosaic::demosaic_u8_single_row;
 #[allow(unused_imports)]
 pub use malvar_demosaic::mars_isp_demosaic_malvar_v1;
 pub(crate) use malvar_demosaic::reflect_cfa;
 #[allow(unused_imports)]
-pub use raw_pack::{mars_isp_bayer_cells_v1, mars_isp_dpc_v1, mars_isp_unpack_mono10_v1};
+pub use raw_pack::{mars_isp_bayer_cells_v1, mars_isp_dpc_u16_to_f32_v1, mars_isp_dpc_v1, mars_isp_unpack_mono10_v1};

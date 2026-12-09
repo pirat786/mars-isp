@@ -136,13 +136,23 @@ def correct_defect_pixels(
     """Correct hot/cold and static defect pixels on a 2D Bayer plane, returning (float32, n_fixed) or None."""
     import numpy as np
 
+    if plane is None or getattr(plane, "ndim", 0) != 2:
+        return None
+    use_u16 = plane.dtype == np.uint16
+    fn_name = "mars_isp_dpc_u16_to_f32_v1" if use_u16 else "mars_isp_dpc_v1"
     native = _isp_function(
-        "mars_isp_dpc_v1",
+        fn_name,
         (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
     )
-    if native is None or plane is None or getattr(plane, "ndim", 0) != 2:
+    if native is None and use_u16:
+        use_u16 = False
+        native = _isp_function(
+            "mars_isp_dpc_v1",
+            (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
+        )
+    if native is None:
         return None
-    src = np.require(plane, dtype=np.float32, requirements=["C", "A"])
+    src = np.require(plane, dtype=np.uint16 if use_u16 else np.float32, requirements=["C", "A"])
     h, w = src.shape
     if h == 0 or w == 0:
         return src.copy(), 0

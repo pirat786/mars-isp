@@ -553,3 +553,71 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, 
     return _run_stream_isp(apply, src, dst, coeff, tables, tone, hflip=hflip, vflip=vflip)
 
 
+_BAYER_PATTERN_IDS = {"rggb": 0, "bggr": 1, "grbg": 2, "gbrg": 3}
+
+
+def bayer8_stream_color(
+    bayer: np.ndarray,
+    pattern: str | int,
+    dst: np.ndarray,
+    matrix: np.ndarray,
+    wb: np.ndarray,
+    tone: np.ndarray,
+    *,
+    hflip: bool = False,
+    vflip: bool = False,
+) -> bool:
+    """Fused Bayer8 edge-aware demosaic + WB + Q10 matrix + tone LUT + optional flip into dst."""
+    global _cached_matrix_key, _cached_coeff, _cached_wb_key, _cached_tables
+    fn = _isp_function(
+        "mars_isp_bayer8_stream_v1",
+        (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_INT, _C_PTR, _C_PTR, _C_PTR),
+    )
+    if fn is None or bayer is None or dst is None:
+        return False
+    pat_id = _BAYER_PATTERN_IDS.get(str(pattern).lower()) if not isinstance(pattern, int) else int(pattern)
+    if pat_id is None or pat_id < 0 or pat_id > 3:
+        return False
+    if (
+        bayer.ndim != 2 or bayer.dtype.name != "uint8" or not bayer.flags.c_contiguous
+        or dst.ndim != 3 or dst.shape != (*bayer.shape, 3)
+        or dst.dtype.name != "uint8" or not dst.flags.c_contiguous or not dst.flags.writeable
+    ):
+        return False
+    if (
+        matrix.shape != (3, 3) or matrix.dtype.name != "float32"
+        or wb.shape not in ((256, 1, 3), (256, 3)) or wb.dtype.name != "uint8"
+        or tone.shape != (256,) or tone.dtype.name != "uint8" or not tone.flags.c_contiguous
+    ):
+        return False
+
+    import numpy as np
+
+    matrix_bytes = matrix.tobytes()
+    wb_bytes = wb.tobytes()
+    with _STREAM_ISP_LOCK:
+        if _cached_matrix_key == matrix_bytes and _cached_coeff is not None:
+            coeff = _cached_coeff
+        else:
+            if not np.all(np.abs(matrix) < 16):
+                return False
+            coeff = np.ascontiguousarray(np.rint(matrix * 1024).astype(np.int16))
+            _cached_matrix_key = matrix_bytes
+            _cached_coeff = coeff
+        if _cached_wb_key == wb_bytes and _cached_tables is not None:
+            tables = _cached_tables
+        else:
+            tables = np.ascontiguousarray(wb.reshape(256, 3).T)
+            _cached_wb_key = wb_bytes
+            _cached_tables = tables
+
+    if np.shares_memory(dst, tone):
+        tone = tone.copy()
+    h, w = bayer.shape
+    return fn(
+        bayer.ctypes.data, dst.ctypes.data, w, h, pat_id,
+        1 if hflip else 0, 1 if vflip else 0,
+        coeff.ctypes.data, tables.ctypes.data, tone.ctypes.data,
+    ) == 0
+
+

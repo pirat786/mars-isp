@@ -353,6 +353,157 @@ fn write_chroma_pixel<T: Sample>(
     pixel[2 - color] = T::from_u32(opposite);
 }
 
+#[inline(always)]
+fn demosaic_single_row<T: Sample>(
+    src: &[T],
+    width: usize,
+    y: usize,
+    colors: [usize; 4],
+    output: &mut [T],
+    use_simd: bool,
+) {
+    let stride = width * 3;
+    let top = &src[(y - 1) * width..y * width];
+    let row = &src[y * width..(y + 1) * width];
+    let bottom = &src[(y + 1) * width..(y + 2) * width];
+    let row_colors = &colors[(y % 2) * 2..][..2];
+    let red_row = row_colors.contains(&0);
+    let first_is_green = row_colors[1] == 1;
+    let chroma_color = if first_is_green {
+        row_colors[0]
+    } else {
+        row_colors[1]
+    };
+
+    let inner = &mut output[3..stride - 3];
+    let inner_px = width - 2;
+    let simd_done = T::demosaic_row_simd(
+        top,
+        row,
+        bottom,
+        inner,
+        inner_px,
+        red_row,
+        first_is_green,
+        use_simd,
+    );
+    let rem = inner_px - simd_done;
+    let pairs = rem / 2;
+
+    if first_is_green {
+        for p in 0..pairs {
+            let x = 1 + simd_done + p * 2;
+            let out_p = &mut inner[(simd_done + p * 2) * 3..(simd_done + p * 2 + 2) * 3];
+            write_green_pixel(
+                &mut out_p[..3],
+                row[x],
+                row[x - 1].to_u32(),
+                row[x + 1].to_u32(),
+                top[x].to_u32(),
+                bottom[x].to_u32(),
+                red_row,
+            );
+            let x2 = x + 1;
+            write_chroma_pixel(
+                &mut out_p[3..6],
+                row[x2],
+                chroma_color,
+                row[x2 - 1].to_u32(),
+                row[x2 + 1].to_u32(),
+                top[x2].to_u32(),
+                bottom[x2].to_u32(),
+                top[x2 - 1].to_u32(),
+                top[x2 + 1].to_u32(),
+                bottom[x2 - 1].to_u32(),
+                bottom[x2 + 1].to_u32(),
+            );
+        }
+        if rem % 2 == 1 {
+            let x = width - 2;
+            let out_p = &mut inner[(inner_px - 1) * 3..inner_px * 3];
+            write_green_pixel(
+                out_p,
+                row[x],
+                row[x - 1].to_u32(),
+                row[x + 1].to_u32(),
+                top[x].to_u32(),
+                bottom[x].to_u32(),
+                red_row,
+            );
+        }
+    } else {
+        for p in 0..pairs {
+            let x = 1 + simd_done + p * 2;
+            let out_p = &mut inner[(simd_done + p * 2) * 3..(simd_done + p * 2 + 2) * 3];
+            write_chroma_pixel(
+                &mut out_p[..3],
+                row[x],
+                chroma_color,
+                row[x - 1].to_u32(),
+                row[x + 1].to_u32(),
+                top[x].to_u32(),
+                bottom[x].to_u32(),
+                top[x - 1].to_u32(),
+                top[x + 1].to_u32(),
+                bottom[x - 1].to_u32(),
+                bottom[x + 1].to_u32(),
+            );
+            let x2 = x + 1;
+            write_green_pixel(
+                &mut out_p[3..6],
+                row[x2],
+                row[x2 - 1].to_u32(),
+                row[x2 + 1].to_u32(),
+                top[x2].to_u32(),
+                bottom[x2].to_u32(),
+                red_row,
+            );
+        }
+        if rem % 2 == 1 {
+            let x = width - 2;
+            let out_p = &mut inner[(inner_px - 1) * 3..inner_px * 3];
+            write_chroma_pixel(
+                out_p,
+                row[x],
+                chroma_color,
+                row[x - 1].to_u32(),
+                row[x + 1].to_u32(),
+                top[x].to_u32(),
+                bottom[x].to_u32(),
+                top[x - 1].to_u32(),
+                top[x + 1].to_u32(),
+                bottom[x - 1].to_u32(),
+                bottom[x + 1].to_u32(),
+            );
+        }
+    }
+
+    output.copy_within(3..6, 0);
+    output.copy_within(stride - 6..stride - 3, stride - 3);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn demosaic_u8_single_row(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    y: usize,
+    pattern: usize,
+    output: &mut [u8],
+    use_simd: bool,
+) -> bool {
+    let Some(&colors) = PATTERNS.get(pattern) else {
+        return false;
+    };
+    if width < 3 || height < 3 {
+        output.fill(0);
+        return true;
+    }
+    let cy = y.clamp(1, height - 2);
+    demosaic_single_row(src, width, cy, colors, output, use_simd);
+    true
+}
+
 pub(super) fn demosaic_rows<T: Sample>(
     src: &[T],
     dst_rows: &mut [T],
@@ -364,125 +515,8 @@ pub(super) fn demosaic_rows<T: Sample>(
     let stride = width * 3;
     let row_count = dst_rows.len() / stride;
     for dy in 0..row_count {
-        let y = y_start + dy;
-        let top = &src[(y - 1) * width..y * width];
-        let row = &src[y * width..(y + 1) * width];
-        let bottom = &src[(y + 1) * width..(y + 2) * width];
         let output = &mut dst_rows[dy * stride..(dy + 1) * stride];
-        let row_colors = &colors[(y % 2) * 2..][..2];
-        let red_row = row_colors.contains(&0);
-        let first_is_green = row_colors[1] == 1;
-        let chroma_color = if first_is_green {
-            row_colors[0]
-        } else {
-            row_colors[1]
-        };
-
-        let inner = &mut output[3..stride - 3];
-        let inner_px = width - 2;
-        let simd_done = T::demosaic_row_simd(
-            top,
-            row,
-            bottom,
-            inner,
-            inner_px,
-            red_row,
-            first_is_green,
-            use_simd,
-        );
-        let rem = inner_px - simd_done;
-        let pairs = rem / 2;
-
-        if first_is_green {
-            for p in 0..pairs {
-                let x = 1 + simd_done + p * 2;
-                let out_p = &mut inner[(simd_done + p * 2) * 3..(simd_done + p * 2 + 2) * 3];
-                write_green_pixel(
-                    &mut out_p[..3],
-                    row[x],
-                    row[x - 1].to_u32(),
-                    row[x + 1].to_u32(),
-                    top[x].to_u32(),
-                    bottom[x].to_u32(),
-                    red_row,
-                );
-                let x2 = x + 1;
-                write_chroma_pixel(
-                    &mut out_p[3..6],
-                    row[x2],
-                    chroma_color,
-                    row[x2 - 1].to_u32(),
-                    row[x2 + 1].to_u32(),
-                    top[x2].to_u32(),
-                    bottom[x2].to_u32(),
-                    top[x2 - 1].to_u32(),
-                    top[x2 + 1].to_u32(),
-                    bottom[x2 - 1].to_u32(),
-                    bottom[x2 + 1].to_u32(),
-                );
-            }
-            if rem % 2 == 1 {
-                let x = width - 2;
-                let out_p = &mut inner[(inner_px - 1) * 3..inner_px * 3];
-                write_green_pixel(
-                    out_p,
-                    row[x],
-                    row[x - 1].to_u32(),
-                    row[x + 1].to_u32(),
-                    top[x].to_u32(),
-                    bottom[x].to_u32(),
-                    red_row,
-                );
-            }
-        } else {
-            for p in 0..pairs {
-                let x = 1 + simd_done + p * 2;
-                let out_p = &mut inner[(simd_done + p * 2) * 3..(simd_done + p * 2 + 2) * 3];
-                write_chroma_pixel(
-                    &mut out_p[..3],
-                    row[x],
-                    chroma_color,
-                    row[x - 1].to_u32(),
-                    row[x + 1].to_u32(),
-                    top[x].to_u32(),
-                    bottom[x].to_u32(),
-                    top[x - 1].to_u32(),
-                    top[x + 1].to_u32(),
-                    bottom[x - 1].to_u32(),
-                    bottom[x + 1].to_u32(),
-                );
-                let x2 = x + 1;
-                write_green_pixel(
-                    &mut out_p[3..6],
-                    row[x2],
-                    row[x2 - 1].to_u32(),
-                    row[x2 + 1].to_u32(),
-                    top[x2].to_u32(),
-                    bottom[x2].to_u32(),
-                    red_row,
-                );
-            }
-            if rem % 2 == 1 {
-                let x = width - 2;
-                let out_p = &mut inner[(inner_px - 1) * 3..inner_px * 3];
-                write_chroma_pixel(
-                    out_p,
-                    row[x],
-                    chroma_color,
-                    row[x - 1].to_u32(),
-                    row[x + 1].to_u32(),
-                    top[x].to_u32(),
-                    bottom[x].to_u32(),
-                    top[x - 1].to_u32(),
-                    top[x + 1].to_u32(),
-                    bottom[x - 1].to_u32(),
-                    bottom[x + 1].to_u32(),
-                );
-            }
-        }
-
-        output.copy_within(3..6, 0);
-        output.copy_within(stride - 6..stride - 3, stride - 3);
+        demosaic_single_row(src, width, y_start + dy, colors, output, use_simd);
     }
 }
 

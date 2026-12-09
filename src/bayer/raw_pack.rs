@@ -223,6 +223,173 @@ fn cfa_median_at(src: &[f32], width: usize, height: usize, y: usize, x: usize) -
     median9(vals)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dpc_row_f32_avx2(
+    r_top: &[f32],
+    r_mid: &[f32],
+    r_bot: &[f32],
+    out_row: &mut [f32],
+    width: usize,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> (usize, usize) {
+    use core::arch::x86_64::*;
+
+    let mut fixed = 0usize;
+    let mut x = 2usize;
+    let abs_v = _mm256_set1_ps(abs_thr);
+    let rel_v = _mm256_set1_ps(rel_thr);
+    let limit = width.saturating_sub(2);
+
+    while x + 8 <= limit {
+        unsafe {
+            let n0 = _mm256_loadu_ps(r_top.as_ptr().add(x - 2));
+            let n1 = _mm256_loadu_ps(r_top.as_ptr().add(x));
+            let n2 = _mm256_loadu_ps(r_top.as_ptr().add(x + 2));
+            let n3 = _mm256_loadu_ps(r_mid.as_ptr().add(x - 2));
+            let center = _mm256_loadu_ps(r_mid.as_ptr().add(x));
+            let n5 = _mm256_loadu_ps(r_mid.as_ptr().add(x + 2));
+            let n6 = _mm256_loadu_ps(r_bot.as_ptr().add(x - 2));
+            let n7 = _mm256_loadu_ps(r_bot.as_ptr().add(x));
+            let n8 = _mm256_loadu_ps(r_bot.as_ptr().add(x + 2));
+
+            let mn01 = _mm256_min_ps(n0, n1);
+            let mn23 = _mm256_min_ps(n2, n3);
+            let mn56 = _mm256_min_ps(n5, n6);
+            let mn78 = _mm256_min_ps(n7, n8);
+            let mn = _mm256_min_ps(_mm256_min_ps(mn01, mn23), _mm256_min_ps(mn56, mn78));
+
+            let mx01 = _mm256_max_ps(n0, n1);
+            let mx23 = _mm256_max_ps(n2, n3);
+            let mx56 = _mm256_max_ps(n5, n6);
+            let mx78 = _mm256_max_ps(n7, n8);
+            let mx = _mm256_max_ps(_mm256_max_ps(mx01, mx23), _mm256_max_ps(mx56, mx78));
+
+            let thr_hi = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mx));
+            let thr_lo = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mn));
+            let hi_mask = _mm256_cmp_ps(center, _mm256_add_ps(mx, thr_hi), _CMP_GT_OQ);
+            let lo_mask = _mm256_cmp_ps(center, _mm256_sub_ps(mn, thr_lo), _CMP_LT_OQ);
+            let bad = _mm256_movemask_ps(_mm256_or_ps(hi_mask, lo_mask));
+
+            if bad == 0 {
+                _mm256_storeu_ps(out_row.as_mut_ptr().add(x), center);
+            } else {
+                for k in 0..8 {
+                    let xi = x + k;
+                    let c = r_mid[xi];
+                    if (bad & (1 << k)) != 0 {
+                        out_row[xi] = median9([
+                            r_top[xi - 2], r_top[xi], r_top[xi + 2],
+                            r_mid[xi - 2], c,         r_mid[xi + 2],
+                            r_bot[xi - 2], r_bot[xi], r_bot[xi + 2],
+                        ]);
+                        fixed += 1;
+                    } else {
+                        out_row[xi] = c;
+                    }
+                }
+            }
+        }
+        x += 8;
+    }
+    (x, fixed)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dpc_row_u16_avx2(
+    r_top: &[u16],
+    r_mid: &[u16],
+    r_bot: &[u16],
+    out_row: &mut [f32],
+    width: usize,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> (usize, usize) {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn load8_u16_as_f32(ptr: *const u16) -> __m256 {
+        unsafe { _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.cast()))) }
+    }
+
+    let mut fixed = 0usize;
+    let mut x = 2usize;
+    let abs_v = _mm256_set1_ps(abs_thr);
+    let rel_v = _mm256_set1_ps(rel_thr);
+    let limit = width.saturating_sub(2);
+
+    while x + 8 <= limit {
+        unsafe {
+            let n0 = load8_u16_as_f32(r_top.as_ptr().add(x - 2));
+            let n1 = load8_u16_as_f32(r_top.as_ptr().add(x));
+            let n2 = load8_u16_as_f32(r_top.as_ptr().add(x + 2));
+            let n3 = load8_u16_as_f32(r_mid.as_ptr().add(x - 2));
+            let center = load8_u16_as_f32(r_mid.as_ptr().add(x));
+            let n5 = load8_u16_as_f32(r_mid.as_ptr().add(x + 2));
+            let n6 = load8_u16_as_f32(r_bot.as_ptr().add(x - 2));
+            let n7 = load8_u16_as_f32(r_bot.as_ptr().add(x));
+            let n8 = load8_u16_as_f32(r_bot.as_ptr().add(x + 2));
+
+            let mn = _mm256_min_ps(
+                _mm256_min_ps(_mm256_min_ps(n0, n1), _mm256_min_ps(n2, n3)),
+                _mm256_min_ps(_mm256_min_ps(n5, n6), _mm256_min_ps(n7, n8)),
+            );
+            let mx = _mm256_max_ps(
+                _mm256_max_ps(_mm256_max_ps(n0, n1), _mm256_max_ps(n2, n3)),
+                _mm256_max_ps(_mm256_max_ps(n5, n6), _mm256_max_ps(n7, n8)),
+            );
+
+            let thr_hi = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mx));
+            let thr_lo = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mn));
+            let hi_mask = _mm256_cmp_ps(center, _mm256_add_ps(mx, thr_hi), _CMP_GT_OQ);
+            let lo_mask = _mm256_cmp_ps(center, _mm256_sub_ps(mn, thr_lo), _CMP_LT_OQ);
+            let bad = _mm256_movemask_ps(_mm256_or_ps(hi_mask, lo_mask));
+
+            if bad == 0 {
+                _mm256_storeu_ps(out_row.as_mut_ptr().add(x), center);
+            } else {
+                for k in 0..8 {
+                    let xi = x + k;
+                    let c = f32::from(r_mid[xi]);
+                    if (bad & (1 << k)) != 0 {
+                        out_row[xi] = median9([
+                            f32::from(r_top[xi - 2]), f32::from(r_top[xi]), f32::from(r_top[xi + 2]),
+                            f32::from(r_mid[xi - 2]), c,                    f32::from(r_mid[xi + 2]),
+                            f32::from(r_bot[xi - 2]), f32::from(r_bot[xi]), f32::from(r_bot[xi + 2]),
+                        ]);
+                        fixed += 1;
+                    } else {
+                        out_row[xi] = c;
+                    }
+                }
+            }
+        }
+        x += 8;
+    }
+    (x, fixed)
+}
+
+#[inline(always)]
+fn dpc_pixel(
+    n0: f32, n1: f32, n2: f32,
+    n3: f32, center: f32, n5: f32,
+    n6: f32, n7: f32, n8: f32,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> (f32, bool) {
+    let mn = n0.min(n1).min(n2).min(n3).min(n5).min(n6).min(n7).min(n8);
+    let mx = n0.max(n1).max(n2).max(n3).max(n5).max(n6).max(n7).max(n8);
+    let thr_hi = abs_thr.max(rel_thr * mx);
+    let thr_lo = abs_thr.max(rel_thr * mn);
+    if center > mx + thr_hi || center < mn - thr_lo {
+        (median9([n0, n1, n2, n3, center, n5, n6, n7, n8]), true)
+    } else {
+        (center, false)
+    }
+}
+
 fn dpc_rows(
     src: &[f32],
     dst_rows: &mut [f32],
@@ -232,6 +399,11 @@ fn dpc_rows(
     abs_thr: f32,
     rel_thr: f32,
 ) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
     let mut fixed = 0usize;
     let row_count = dst_rows.len() / width;
     for dy_local in 0..row_count {
@@ -246,34 +418,151 @@ fn dpc_rows(
         let r_bot = &src[ry_p1 * width..(ry_p1 + 1) * width];
         let out_row = &mut dst_rows[dy_local * width..(dy_local + 1) * width];
 
-        for x in 0..width {
+        let left_end = width.min(2);
+        for x in 0..left_end {
             let px = x % 2;
             let cx = x / 2;
             let ch_w = (width - px).div_ceil(2);
             let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
             let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
+            let (val, hit) = dpc_pixel(
+                r_top[rx_m1], r_top[x], r_top[rx_p1],
+                r_mid[rx_m1], r_mid[x], r_mid[rx_p1],
+                r_bot[rx_m1], r_bot[x], r_bot[rx_p1],
+                abs_thr, rel_thr,
+            );
+            out_row[x] = val;
+            fixed += usize::from(hit);
+        }
 
-            let n0 = r_top[rx_m1];
-            let n1 = r_top[x];
-            let n2 = r_top[rx_p1];
-            let n3 = r_mid[rx_m1];
-            let center = r_mid[x];
-            let n5 = r_mid[rx_p1];
-            let n6 = r_bot[rx_m1];
-            let n7 = r_bot[x];
-            let n8 = r_bot[rx_p1];
+        let inner_end = width.saturating_sub(2);
+        let mut x = 2usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && inner_end > 2 {
+            let (next_x, avx_fixed) = unsafe {
+                dpc_row_f32_avx2(r_top, r_mid, r_bot, out_row, width, abs_thr, rel_thr)
+            };
+            x = next_x;
+            fixed += avx_fixed;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = use_avx2;
 
-            let mn = n0.min(n1).min(n2).min(n3).min(n5).min(n6).min(n7).min(n8);
-            let mx = n0.max(n1).max(n2).max(n3).max(n5).max(n6).max(n7).max(n8);
+        while x < inner_end {
+            let (val, hit) = dpc_pixel(
+                r_top[x - 2], r_top[x], r_top[x + 2],
+                r_mid[x - 2], r_mid[x], r_mid[x + 2],
+                r_bot[x - 2], r_bot[x], r_bot[x + 2],
+                abs_thr, rel_thr,
+            );
+            out_row[x] = val;
+            fixed += usize::from(hit);
+            x += 1;
+        }
 
-            let thr_hi = abs_thr.max(rel_thr * mx);
-            let thr_lo = abs_thr.max(rel_thr * mn);
-            if center > mx + thr_hi || center < mn - thr_lo {
-                out_row[x] = median9([n0, n1, n2, n3, center, n5, n6, n7, n8]);
-                fixed += 1;
-            } else {
-                out_row[x] = center;
-            }
+        for x in inner_end.max(left_end)..width {
+            let px = x % 2;
+            let cx = x / 2;
+            let ch_w = (width - px).div_ceil(2);
+            let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
+            let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
+            let (val, hit) = dpc_pixel(
+                r_top[rx_m1], r_top[x], r_top[rx_p1],
+                r_mid[rx_m1], r_mid[x], r_mid[rx_p1],
+                r_bot[rx_m1], r_bot[x], r_bot[rx_p1],
+                abs_thr, rel_thr,
+            );
+            out_row[x] = val;
+            fixed += usize::from(hit);
+        }
+    }
+    fixed
+}
+
+fn dpc_rows_u16(
+    src: &[u16],
+    dst_rows: &mut [f32],
+    y_start: usize,
+    width: usize,
+    height: usize,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    let mut fixed = 0usize;
+    let row_count = dst_rows.len() / width;
+    for dy_local in 0..row_count {
+        let y = y_start + dy_local;
+        let py = y % 2;
+        let cy = y / 2;
+        let ch_h = (height - py).div_ceil(2);
+        let ry_m1 = reflect_idx(cy as isize - 1, ch_h) * 2 + py;
+        let ry_p1 = reflect_idx(cy as isize + 1, ch_h) * 2 + py;
+        let r_top = &src[ry_m1 * width..(ry_m1 + 1) * width];
+        let r_mid = &src[y * width..(y + 1) * width];
+        let r_bot = &src[ry_p1 * width..(ry_p1 + 1) * width];
+        let out_row = &mut dst_rows[dy_local * width..(dy_local + 1) * width];
+
+        let left_end = width.min(2);
+        for x in 0..left_end {
+            let px = x % 2;
+            let cx = x / 2;
+            let ch_w = (width - px).div_ceil(2);
+            let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
+            let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
+            let (val, hit) = dpc_pixel(
+                f32::from(r_top[rx_m1]), f32::from(r_top[x]), f32::from(r_top[rx_p1]),
+                f32::from(r_mid[rx_m1]), f32::from(r_mid[x]), f32::from(r_mid[rx_p1]),
+                f32::from(r_bot[rx_m1]), f32::from(r_bot[x]), f32::from(r_bot[rx_p1]),
+                abs_thr, rel_thr,
+            );
+            out_row[x] = val;
+            fixed += usize::from(hit);
+        }
+
+        let inner_end = width.saturating_sub(2);
+        let mut x = 2usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && inner_end > 2 {
+            let (next_x, avx_fixed) = unsafe {
+                dpc_row_u16_avx2(r_top, r_mid, r_bot, out_row, width, abs_thr, rel_thr)
+            };
+            x = next_x;
+            fixed += avx_fixed;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = use_avx2;
+
+        while x < inner_end {
+            let (val, hit) = dpc_pixel(
+                f32::from(r_top[x - 2]), f32::from(r_top[x]), f32::from(r_top[x + 2]),
+                f32::from(r_mid[x - 2]), f32::from(r_mid[x]), f32::from(r_mid[x + 2]),
+                f32::from(r_bot[x - 2]), f32::from(r_bot[x]), f32::from(r_bot[x + 2]),
+                abs_thr, rel_thr,
+            );
+            out_row[x] = val;
+            fixed += usize::from(hit);
+            x += 1;
+        }
+
+        for x in inner_end.max(left_end)..width {
+            let px = x % 2;
+            let cx = x / 2;
+            let ch_w = (width - px).div_ceil(2);
+            let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
+            let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
+            let (val, hit) = dpc_pixel(
+                f32::from(r_top[rx_m1]), f32::from(r_top[x]), f32::from(r_top[rx_p1]),
+                f32::from(r_mid[rx_m1]), f32::from(r_mid[x]), f32::from(r_mid[rx_p1]),
+                f32::from(r_bot[rx_m1]), f32::from(r_bot[x]), f32::from(r_bot[rx_p1]),
+                abs_thr, rel_thr,
+            );
+            out_row[x] = val;
+            fixed += usize::from(hit);
         }
     }
     fixed
@@ -344,6 +633,101 @@ pub unsafe extern "C" fn mars_isp_dpc_v1(
                     let idx = y * width + x;
                     let med = cfa_median_at(src_slice, width, height, y, x);
                     if dst_slice[idx] == src_slice[idx] && dst_slice[idx] != med {
+                        fixed += 1;
+                    }
+                    dst_slice[idx] = med;
+                }
+            }
+        }
+    }
+
+    if !out_fixed.is_null() {
+        unsafe { *out_fixed = fixed };
+    }
+    0
+}
+
+/// Defect pixel correction reading a 2D Bayer plane in uint16 directly into float32.
+///
+/// # Safety
+/// `src` (`u16`) and `dst` (`f32`) must be valid, aligned and disjoint for `width * height` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_dpc_u16_to_f32_v1(
+    src: *const u16,
+    dst: *mut f32,
+    width: usize,
+    height: usize,
+    white_level: f32,
+    abs_thr_10bit: f32,
+    rel_thr: f32,
+    defect_ys: *const i32,
+    defect_xs: *const i32,
+    defect_count: usize,
+    out_fixed: *mut usize,
+) -> i32 {
+    if src.is_null()
+        || dst.is_null()
+        || !src.is_aligned()
+        || !dst.is_aligned()
+        || !white_level.is_finite()
+        || white_level <= 0.0
+    {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    if pixels == 0 || pixels > isize::MAX as usize / size_of::<f32>() {
+        return -1;
+    }
+    let src_slice = unsafe { slice::from_raw_parts(src, pixels) };
+    let dst_slice = unsafe { slice::from_raw_parts_mut(dst, pixels) };
+    let abs_thr = abs_thr_10bit * white_level / 1023.0;
+
+    let threads = crate::parallel_threads(height, pixels, 262_144);
+    let mut fixed = if threads > 1 {
+        let rows_per = height.div_ceil(threads);
+        let counts: std::vec::Vec<usize> = std::thread::scope(|scope| {
+            let mut handles = std::vec::Vec::with_capacity(threads);
+            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * width).enumerate() {
+                let y_start = t_idx * rows_per;
+                handles.push(scope.spawn(move || {
+                    dpc_rows_u16(src_slice, chunk, y_start, width, height, abs_thr, rel_thr)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
+        });
+        counts.into_iter().sum()
+    } else {
+        dpc_rows_u16(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr)
+    };
+
+    if defect_count > 0 && !defect_ys.is_null() && !defect_xs.is_null() {
+        let ys = unsafe { slice::from_raw_parts(defect_ys, defect_count) };
+        let xs = unsafe { slice::from_raw_parts(defect_xs, defect_count) };
+        for (&y_i, &x_i) in ys.iter().zip(xs.iter()) {
+            if y_i >= 0 && x_i >= 0 {
+                let (y, x) = (y_i as usize, x_i as usize);
+                if y < height && x < width {
+                    let idx = y * width + x;
+                    let py = y % 2;
+                    let px = x % 2;
+                    let cy = y / 2;
+                    let cx = x / 2;
+                    let ch_h = (height - py).div_ceil(2);
+                    let ch_w = (width - px).div_ceil(2);
+                    let mut vals = [0.0f32; 9];
+                    let mut k = 0usize;
+                    for dy in -1isize..=1 {
+                        let ry = reflect_idx(cy as isize + dy, ch_h) * 2 + py;
+                        for dx in -1isize..=1 {
+                            let rx = reflect_idx(cx as isize + dx, ch_w) * 2 + px;
+                            vals[k] = f32::from(src_slice[ry * width + rx]);
+                            k += 1;
+                        }
+                    }
+                    let med = median9(vals);
+                    if dst_slice[idx] == f32::from(src_slice[idx]) && dst_slice[idx] != med {
                         fixed += 1;
                     }
                     dst_slice[idx] = med;

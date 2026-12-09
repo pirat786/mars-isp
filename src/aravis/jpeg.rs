@@ -117,6 +117,23 @@ pub unsafe extern "C" fn mars_isp_encode_jpeg_v1(
         return INVALID_ARGUMENT;
     }
     let Some(api) = load_turbojpeg() else {
+        #[cfg(not(target_os = "android"))]
+        {
+            let w = width as usize;
+            let h = height as usize;
+            let Some(bytes) = w.checked_mul(h).and_then(|p| p.checked_mul(3)) else {
+                return INVALID_ARGUMENT;
+            };
+            let slice = unsafe { core::slice::from_raw_parts(src, bytes) };
+            let Some(jpeg) = crate::jpeg_enc::encode_jpeg_parallel(
+                slice, w, h, quality, bgr != 0, full_chroma != 0,
+            ) else {
+                return ACQUISITION_FAILED;
+            };
+            unsafe { visit(jpeg.as_ptr(), jpeg.len(), context) };
+            return 0;
+        }
+        #[cfg(target_os = "android")]
         return UNAVAILABLE;
     };
 

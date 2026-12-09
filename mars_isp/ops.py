@@ -25,6 +25,7 @@ from mars_isp.ops_color import (
     _verify_stream_isp,
     apply_preview,
     auto_wb_lift,
+    bayer8_stream_color,
     compress_strip_bgr,
     defringe,
     denoise_chroma,
@@ -64,6 +65,7 @@ __all__ = [
     "finish_still_rgb", "sharpen_y", "defringe", "denoise_chroma", "radial_shade", "mask_ring",
     "srgb_lut", "preview_tables", "apply_preview", "encode_jpeg", "encode_png", "encode_png16_gray",
     "compress_strip_bgr", "flip_rgb", "auto_wb_lift", "neutralize_clipped", "try_apply",
+    "bayer8_stream_color",
     "remap", "polar_unwrap", "resize", "rotate", "align_sad", "blend_feather", "gaussian_blur",
     "sobel", "erode", "dilate", "richardson_lucy", "noise_sigma", "temporal_denoise_bgra",
 ]

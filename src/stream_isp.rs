@@ -251,3 +251,129 @@ pub unsafe extern "C" fn mars_isp_apply_flipped_v1(
     });
     0
 }
+
+/// Fused Bayer8 edge-aware demosaic + WB + Q10 matrix + tone LUT + flip in one pass.
+///
+/// # Safety
+/// `bayer` must be valid for `width * height` bytes, `dst` must be valid and disjoint
+/// for `width * height * 3` bytes, and `matrix`, `wb`, `tone` must be valid and non-null.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_bayer8_stream_v1(
+    bayer: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    pattern: usize,
+    hflip: i32,
+    vflip: i32,
+    matrix: *const [i16; 9],
+    wb: *const [[u8; 256]; 3],
+    tone: *const [u8; 256],
+) -> i32 {
+    if bayer.is_null() || dst.is_null() || matrix.is_null() || wb.is_null() || tone.is_null() {
+        return -1;
+    }
+    if pattern > 3 {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    if pixels == 0 {
+        return 0;
+    }
+    let Some(bytes) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    if bytes > isize::MAX as usize {
+        return -1;
+    }
+
+    let bayer_slice = unsafe { core::slice::from_raw_parts(bayer, pixels) };
+    let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, bytes) };
+    let (matrix, wb, tone) = unsafe { (&*matrix, &*wb, &*tone) };
+    let m = matrix.map(i32::from);
+    let hf = hflip != 0;
+    let vf = vflip != 0;
+    let row_bytes = width * 3;
+
+    #[cfg(target_arch = "x86_64")]
+    let use_simd = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(target_arch = "aarch64")]
+    let use_simd = true;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let use_simd = false;
+
+    let process_chunk = |y0: usize, chunk: &mut [u8]| {
+        let mut tmp_row = vec![0u8; row_bytes];
+        for (dy, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let y = y0 + dy;
+            let sy = if vf { height - 1 - y } else { y };
+            crate::bayer::demosaic_u8_single_row(
+                bayer_slice,
+                width,
+                height,
+                sy,
+                pattern,
+                &mut tmp_row,
+                use_simd,
+            );
+            if hf {
+                for x in 0..width {
+                    let sx = width - 1 - x;
+                    let px = [tmp_row[sx * 3], tmp_row[sx * 3 + 1], tmp_row[sx * 3 + 2]];
+                    let out_px = apply_isp_pixel(px, &m, wb, tone);
+                    dst_row[x * 3..x * 3 + 3].copy_from_slice(&out_px);
+                }
+            } else {
+                unsafe { apply_isp_chunk(tmp_row.as_ptr(), dst_row.as_mut_ptr(), width, matrix, wb, tone) };
+            }
+        }
+    };
+
+    let threads = parallel_threads(height, pixels, 262_144).min(4);
+    if threads > 1 && row_bytes > 0 {
+        let rows_per = height.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * row_bytes).enumerate() {
+                let y0 = t_idx * rows_per;
+                scope.spawn(move || process_chunk(y0, chunk));
+            }
+        });
+    } else {
+        process_chunk(0, dst_slice);
+    }
+    0
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bayer8_stream_matches_demosaic_plus_apply() {
+        let (w, h) = (40, 24);
+        let bayer: Vec<u8> = (0..w * h).map(|i| ((i * 37 + 13) & 255) as u8).collect();
+        let matrix: [i16; 9] = [1314, 90, -380, -410, 1949, -515, -80, -451, 1554];
+        let mut wb = [[0u8; 256]; 3];
+        let mut tone = [0u8; 256];
+        for i in 0..256 {
+            wb[0][i] = ((i * 3 / 2).min(255)) as u8;
+            wb[1][i] = i as u8;
+            wb[2][i] = ((i * 7 / 4).min(255)) as u8;
+            tone[i] = ((i as f32 / 255.0).powf(0.45) * 255.0).round() as u8;
+        }
+        for (hf, vf) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let mut rgb = vec![0u8; w * h * 3];
+            let mut ref_out = vec![0u8; w * h * 3];
+            let mut fused_out = vec![0u8; w * h * 3];
+            unsafe {
+                assert_eq!(crate::bayer::mars_isp_demosaic_v1(bayer.as_ptr(), rgb.as_mut_ptr(), w, h, 0, 1), 0);
+                assert_eq!(mars_isp_apply_flipped_v1(rgb.as_ptr(), ref_out.as_mut_ptr(), w, h, hf, vf, &matrix, &wb, &tone), 0);
+                assert_eq!(mars_isp_bayer8_stream_v1(bayer.as_ptr(), fused_out.as_mut_ptr(), w, h, 0, hf, vf, &matrix, &wb, &tone), 0);
+            }
+            assert_eq!(fused_out, ref_out, "mismatch for hflip={hf} vflip={vf}");
+        }
+    }
+}

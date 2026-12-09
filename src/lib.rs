@@ -13,6 +13,8 @@ mod aravis;
 
 mod bayer;
 #[cfg(not(target_os = "android"))]
+mod jpeg_enc;
+#[cfg(not(target_os = "android"))]
 mod png;
 
 #[cfg(not(target_os = "android"))]
@@ -27,8 +29,9 @@ mod post;
 mod geometry;
 #[cfg(not(target_os = "android"))]
 pub use geometry::{
-    mars_isp_align_sad_v1, mars_isp_blend_feather_v1, mars_isp_polar_unwrap_v1,
-    mars_isp_remap_v1, mars_isp_resize_v1, mars_isp_rotate_v1,
+    mars_isp_align_sad_v1, mars_isp_blend_feather_v1, mars_isp_fisheye_maps_v1,
+    mars_isp_polar_maps_v1, mars_isp_polar_unwrap_v1, mars_isp_remap_v1, mars_isp_resize_v1,
+    mars_isp_rotate_v1,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -46,6 +49,8 @@ pub use raw_extra::{
     mars_isp_black_level_v1, mars_isp_denoise_bayer_v1, mars_isp_estimate_cfa_black_v1,
     mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1,
 };
+#[allow(unused_imports)]
+pub use bayer::mars_isp_dpc_u16_to_f32_v1;
 
 /// Return the native library ABI version (currently 3).
 #[unsafe(no_mangle)]
