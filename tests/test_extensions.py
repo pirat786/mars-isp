@@ -1,9 +1,8 @@
 """Tests for extended mars_isp modules and new native kernels."""
 from __future__ import annotations
 
-import io
 import numpy as np
-from PIL import Image
+import pytest
 
 import mars_isp
 
@@ -34,9 +33,10 @@ def test_stream_roi_jpeg_tag_and_pipeline():
     assert cropped.shape[0] % 2 == 0 and cropped.shape[1] % 2 == 0
     assert 0.0 <= norm[0] < norm[2] <= 1.0
 
-    buf = io.BytesIO()
-    Image.new("RGB", (16, 16), (1, 2, 3)).save(buf, format="JPEG")
-    tagged = mars_isp.embed_jpeg_roi_tag(buf.getvalue(), (0.2, 0.3, 0.8, 0.9))
+    jpeg_bytes = mars_isp.encode_jpeg(np.zeros((16, 16, 3), dtype=np.uint8), quality=80)
+    if jpeg_bytes is None:
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x04\x00\x00\xff\xd9"
+    tagged = mars_isp.embed_jpeg_roi_tag(jpeg_bytes, (0.2, 0.3, 0.8, 0.9))
     assert mars_isp.extract_jpeg_roi_tag(tagged) == (True, (0.2, 0.3, 0.8, 0.9))
 
     pool = mars_isp.PlanePool(max_planes=2)
@@ -84,7 +84,6 @@ def test_raw_stacker_defect_map_and_dng(tmp_path):
 
 def test_encode_jpeg_roundtrip_and_bayer8_stream_and_dpc_u16():
     import io
-    from PIL import Image
 
     h, w = 64, 96
     rng = np.random.default_rng(7)
@@ -92,7 +91,8 @@ def test_encode_jpeg_roundtrip_and_bayer8_stream_and_dpc_u16():
     smooth = np.stack([xx, yy, 255.0 - 0.5 * (xx + yy)], axis=-1).astype(np.uint8)
     for full_chroma in (False, True):
         jpg = mars_isp.encode_jpeg(smooth, quality=92, full_chroma=full_chroma)
-        assert jpg is not None
+        assert jpg is not None and jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
+        Image = pytest.importorskip("PIL.Image")
         im = Image.open(io.BytesIO(jpg))
         assert im.size == (w, h)
         dec = np.asarray(im)
