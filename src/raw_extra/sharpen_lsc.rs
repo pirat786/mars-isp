@@ -545,58 +545,225 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v2(
         _ => return -1,
     };
 
-    let mut rim_samples: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut fb_samples: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut levels = [0.0f32; 4];
 
-    for (ch_idx, &(r0, c0)) in offsets.iter().enumerate() {
-        let mut y = r0;
-        while y < even_h {
-            let dy = y as f32 - cy;
-            let dy2 = dy * dy;
-            let row_off = y * w;
-            let mut x = c0;
-            while x < even_w {
-                let v = read_val(raw, row_off + x);
-                if v > 0.0 && v < hi_rim {
-                    let dx = x as f32 - cx;
-                    if dy2 + dx * dx >= rim_r2 {
-                        rim_samples[ch_idx].push(v);
-                    }
-                    if v < hi_fallback {
-                        fb_samples[ch_idx].push(v);
+    if dtype_code == 0 || dtype_code == 1 {
+        let hist_len = (hi_rim.ceil().max(1.0) as usize + 1).min(65_536);
+        let max_rim_v = (hist_len - 1) as f32;
+        let pair_rows = even_h / 2;
+        let threads = crate::parallel_threads(pair_rows, pixels, 65_536);
+
+        let raw_u8 = if dtype_code == 0 {
+            Some(unsafe { slice::from_raw_parts(raw, pixels) })
+        } else {
+            None
+        };
+        let raw_u16 = if dtype_code == 1 {
+            Some(unsafe { slice::from_raw_parts(raw.cast::<u16>(), pixels) })
+        } else {
+            None
+        };
+
+        let scan_pairs = |py0: usize, py1: usize| -> ([Vec<u32>; 4], [Vec<u32>; 4]) {
+            let mut r_hist = [
+                vec![0u32; hist_len],
+                vec![0u32; hist_len],
+                vec![0u32; hist_len],
+                vec![0u32; hist_len],
+            ];
+            let mut f_hist = [
+                vec![0u32; hist_len],
+                vec![0u32; hist_len],
+                vec![0u32; hist_len],
+                vec![0u32; hist_len],
+            ];
+            if let Some(s) = raw_u8 {
+                for py in py0..py1 {
+                    let y0 = py * 2;
+                    let row0 = &s[y0 * w..(y0 + 1) * w];
+                    let row1 = &s[(y0 + 1) * w..(y0 + 2) * w];
+                    let dy0 = y0 as f32 - cy;
+                    let dy1 = (y0 + 1) as f32 - cy;
+                    let dy2_0 = dy0 * dy0;
+                    let dy2_1 = dy1 * dy1;
+                    for (ch_idx, &(r0, c0)) in offsets.iter().enumerate() {
+                        let (row, dy2) = if r0 == 0 { (row0, dy2_0) } else { (row1, dy2_1) };
+                        let rh = &mut r_hist[ch_idx];
+                        let fh = &mut f_hist[ch_idx];
+                        let mut x = c0;
+                        while x < even_w {
+                            let vi = row[x] as usize;
+                            let vf = vi as f32;
+                            if vi > 0 && vf < hi_rim && vf <= max_rim_v {
+                                let dx = x as f32 - cx;
+                                if dy2 + dx * dx >= rim_r2 {
+                                    rh[vi] += 1;
+                                }
+                                if vf < hi_fallback {
+                                    fh[vi] += 1;
+                                }
+                            }
+                            x += 2;
+                        }
                     }
                 }
-                x += 2;
+            } else if let Some(s) = raw_u16 {
+                for py in py0..py1 {
+                    let y0 = py * 2;
+                    let row0 = &s[y0 * w..(y0 + 1) * w];
+                    let row1 = &s[(y0 + 1) * w..(y0 + 2) * w];
+                    let dy0 = y0 as f32 - cy;
+                    let dy1 = (y0 + 1) as f32 - cy;
+                    let dy2_0 = dy0 * dy0;
+                    let dy2_1 = dy1 * dy1;
+                    for (ch_idx, &(r0, c0)) in offsets.iter().enumerate() {
+                        let (row, dy2) = if r0 == 0 { (row0, dy2_0) } else { (row1, dy2_1) };
+                        let rh = &mut r_hist[ch_idx];
+                        let fh = &mut f_hist[ch_idx];
+                        let mut x = c0;
+                        while x < even_w {
+                            let vi = row[x] as usize;
+                            let vf = vi as f32;
+                            if vi > 0 && vf < hi_rim && vf <= max_rim_v {
+                                let dx = x as f32 - cx;
+                                if dy2 + dx * dx >= rim_r2 {
+                                    rh[vi] += 1;
+                                }
+                                if vf < hi_fallback {
+                                    fh[vi] += 1;
+                                }
+                            }
+                            x += 2;
+                        }
+                    }
+                }
             }
-            y += 2;
-        }
-    }
+            (r_hist, f_hist)
+        };
 
-    let mut levels = [0.0f32; 4];
-    for ch_idx in 0..4 {
-        let buf = if rim_samples[ch_idx].len() >= 32 {
-            &mut rim_samples[ch_idx]
+        let (mut rim_hist, mut fb_hist) = if threads > 1 && pair_rows >= 64 {
+            let chunk = pair_rows.div_ceil(threads);
+            let parts: Vec<_> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for t in 0..threads {
+                    let py0 = t * chunk;
+                    if py0 >= pair_rows {
+                        break;
+                    }
+                    let py1 = (py0 + chunk).min(pair_rows);
+                    handles.push(scope.spawn(move || scan_pairs(py0, py1)));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut it = parts.into_iter();
+            let (mut r_acc, mut f_acc) = it.next().unwrap();
+            for (r_p, f_p) in it {
+                for ch in 0..4 {
+                    for (a, &b) in r_acc[ch].iter_mut().zip(r_p[ch].iter()) {
+                        *a += b;
+                    }
+                    for (a, &b) in f_acc[ch].iter_mut().zip(f_p[ch].iter()) {
+                        *a += b;
+                    }
+                }
+            }
+            (r_acc, f_acc)
         } else {
-            &mut fb_samples[ch_idx]
+            scan_pairs(0, pair_rows)
         };
-        if buf.len() < 16 {
-            levels[ch_idx] = 0.0;
-            continue;
+
+        let hist_percentile = |hist: &[u32]| -> f32 {
+            let total: usize = hist.iter().map(|&c| c as usize).sum();
+            if total < 16 {
+                return 0.0;
+            }
+            let pos = pct * (total - 1) as f32;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(total - 1);
+            let frac = pos - lo as f32;
+            let mut acc = 0usize;
+            let mut v_lo = 0usize;
+            let mut v_hi = 0usize;
+            let mut got_lo = false;
+            for (val, &cnt) in hist.iter().enumerate() {
+                if cnt == 0 {
+                    continue;
+                }
+                acc += cnt as usize;
+                if !got_lo && acc > lo {
+                    v_lo = val;
+                    got_lo = true;
+                }
+                if acc > hi {
+                    v_hi = val;
+                    break;
+                }
+            }
+            (v_lo as f32 + frac * (v_hi - v_lo) as f32).clamp(0.0, cap)
+        };
+
+        for ch_idx in 0..4 {
+            let r_cnt: usize = rim_hist[ch_idx].iter().map(|&c| c as usize).sum();
+            let buf = if r_cnt >= 32 {
+                &mut rim_hist[ch_idx]
+            } else {
+                &mut fb_hist[ch_idx]
+            };
+            levels[ch_idx] = hist_percentile(buf);
         }
-        let n = buf.len();
-        let pos = pct * (n - 1) as f32;
-        let lo = pos.floor() as usize;
-        let hi = (lo + 1).min(n - 1);
-        let frac = pos - lo as f32;
-        buf.select_nth_unstable_by(lo, |a, b| a.total_cmp(b));
-        let v_lo = buf[lo];
-        let v_hi = if hi > lo {
-            buf[lo + 1..].iter().copied().fold(f32::INFINITY, f32::min)
-        } else {
-            v_lo
-        };
-        let est = v_lo + frac * (v_hi - v_lo);
-        levels[ch_idx] = est.clamp(0.0, cap);
+    } else {
+        let mut rim_samples: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut fb_samples: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+
+        for (ch_idx, &(r0, c0)) in offsets.iter().enumerate() {
+            let mut y = r0;
+            while y < even_h {
+                let dy = y as f32 - cy;
+                let dy2 = dy * dy;
+                let row_off = y * w;
+                let mut x = c0;
+                while x < even_w {
+                    let v = read_val(raw, row_off + x);
+                    if v > 0.0 && v < hi_rim {
+                        let dx = x as f32 - cx;
+                        if dy2 + dx * dx >= rim_r2 {
+                            rim_samples[ch_idx].push(v);
+                        }
+                        if v < hi_fallback {
+                            fb_samples[ch_idx].push(v);
+                        }
+                    }
+                    x += 2;
+                }
+                y += 2;
+            }
+        }
+
+        for ch_idx in 0..4 {
+            let buf = if rim_samples[ch_idx].len() >= 32 {
+                &mut rim_samples[ch_idx]
+            } else {
+                &mut fb_samples[ch_idx]
+            };
+            if buf.len() < 16 {
+                levels[ch_idx] = 0.0;
+                continue;
+            }
+            let n = buf.len();
+            let pos = pct * (n - 1) as f32;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(n - 1);
+            let frac = pos - lo as f32;
+            buf.select_nth_unstable_by(lo, |a, b| a.total_cmp(b));
+            let v_lo = buf[lo];
+            let v_hi = if hi > lo {
+                buf[lo + 1..].iter().copied().fold(f32::INFINITY, f32::min)
+            } else {
+                v_lo
+            };
+            let est = v_lo + frac * (v_hi - v_lo);
+            levels[ch_idx] = est.clamp(0.0, cap);
+        }
     }
 
     let max_l = levels.iter().copied().fold(0.0f32, f32::max);
@@ -605,6 +772,232 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v2(
     }
     unsafe {
         std::ptr::copy_nonoverlapping(levels.as_ptr(), out_levels, 4);
+    }
+    0
+}
+
+/// Single-pass multi-threaded trimmed-mean stack accumulator for `u16` planes.
+/// Updates `sum[i] += plane[i] as f32`, `mn[i] = mn[i].min(plane[i])`, `mx[i] = mx[i].max(plane[i])`.
+///
+/// # Safety
+/// All pointers must be valid, aligned and disjoint for `len` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_stack_accum_u16_v1(
+    plane: *const u16,
+    sum: *mut f32,
+    mn: *mut u16,
+    mx: *mut u16,
+    len: usize,
+) -> i32 {
+    if plane.is_null() || sum.is_null() || mn.is_null() || mx.is_null()
+        || !plane.is_aligned() || !sum.is_aligned() || !mn.is_aligned() || !mx.is_aligned()
+    {
+        return -1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    if len > isize::MAX as usize / size_of::<f32>() {
+        return -1;
+    }
+    let p_s = unsafe { slice::from_raw_parts(plane, len) };
+    let sum_s = unsafe { slice::from_raw_parts_mut(sum, len) };
+    let mn_s = unsafe { slice::from_raw_parts_mut(mn, len) };
+    let mx_s = unsafe { slice::from_raw_parts_mut(mx, len) };
+
+    let threads = crate::parallel_threads(len.div_ceil(4096).max(128), len, 131_072);
+    let update_chunk = |p_c: &[u16], s_c: &mut [f32], n_c: &mut [u16], x_c: &mut [u16]| {
+        for (((&pv, sv), nv), xv) in p_c.iter().zip(s_c.iter_mut()).zip(n_c.iter_mut()).zip(x_c.iter_mut()) {
+            *sv += f32::from(pv);
+            if pv < *nv { *nv = pv; }
+            if pv > *xv { *xv = pv; }
+        }
+    };
+
+    if threads > 1 {
+        let chunk = len.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (((p_c, s_c), n_c), x_c) in p_s
+                .chunks(chunk)
+                .zip(sum_s.chunks_mut(chunk))
+                .zip(mn_s.chunks_mut(chunk))
+                .zip(mx_s.chunks_mut(chunk))
+            {
+                scope.spawn(move || update_chunk(p_c, s_c, n_c, x_c));
+            }
+        });
+    } else {
+        update_chunk(p_s, sum_s, mn_s, mx_s);
+    }
+    0
+}
+
+/// Multi-threaded histogram median+MAD defect map builder for `u16` Bayer/grayscale planes.
+/// Writes `(y, x)` pairs into `out_ys`/`out_xs` up to `max_out` and total count into `out_count`.
+///
+/// # Safety
+/// `plane` must be valid for `w * h` `u16` elements; `out_ys`/`out_xs` for `max_out` `i32` elements.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mars_isp_defect_map_u16_v1(
+    plane: *const u16,
+    w: usize,
+    h: usize,
+    white_level: f32,
+    ref_white_level: f32,
+    sigma: f32,
+    min_dn_10bit: f32,
+    out_ys: *mut i32,
+    out_xs: *mut i32,
+    max_out: usize,
+    out_count: *mut usize,
+) -> i32 {
+    if plane.is_null() || out_count.is_null() || !plane.is_aligned() || w == 0 || h == 0 {
+        return -1;
+    }
+    let Some(pixels) = w.checked_mul(h) else {
+        return -1;
+    };
+    if pixels > isize::MAX as usize / size_of::<u16>() {
+        return -1;
+    }
+    let s = unsafe { slice::from_raw_parts(plane, pixels) };
+    let threads = crate::parallel_threads(h, pixels, 131_072);
+
+    let mut hist = if threads > 1 {
+        let chunk = pixels.div_ceil(threads);
+        let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for sub in s.chunks(chunk) {
+                handles.push(scope.spawn(move || {
+                    let mut h_loc = vec![0u32; 65_536];
+                    for &v in sub {
+                        h_loc[usize::from(v)] += 1;
+                    }
+                    h_loc
+                }));
+            }
+            handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+        });
+        let mut it = parts.into_iter();
+        let mut acc = it.next().unwrap();
+        for p in it {
+            for (a, &b) in acc.iter_mut().zip(p.iter()) {
+                *a += b;
+            }
+        }
+        acc
+    } else {
+        let mut h_loc = vec![0u32; 65_536];
+        for &v in s {
+            h_loc[usize::from(v)] += 1;
+        }
+        h_loc
+    };
+
+    let mid_lo = (pixels - 1) / 2;
+    let mid_hi = pixels / 2;
+    let mut acc = 0usize;
+    let mut v_lo = 0usize;
+    let mut v_hi = 0usize;
+    let mut got_lo = false;
+    for (val, &cnt) in hist.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        acc += cnt as usize;
+        if !got_lo && acc > mid_lo {
+            v_lo = val;
+            got_lo = true;
+        }
+        if acc > mid_hi {
+            v_hi = val;
+            break;
+        }
+    }
+    let med = 0.5 * (v_lo as f64 + v_hi as f64);
+
+    let mut dists: Vec<(f64, u32)> = hist
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(v, &c)| ((v as f64 - med).abs(), c))
+        .collect();
+    dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut d_acc = 0usize;
+    let mut m_lo = 0.0f64;
+    let mut m_hi = 0.0f64;
+    let mut got_mlo = false;
+    for &(d, cnt) in &dists {
+        d_acc += cnt as usize;
+        if !got_mlo && d_acc > mid_lo {
+            m_lo = d;
+            got_mlo = true;
+        }
+        if d_acc > mid_hi {
+            m_hi = d;
+            break;
+        }
+    }
+    let mad = 0.5 * (m_lo + m_hi);
+    drop(hist.drain(..0));
+
+    let scale = f64::from(white_level) / f64::from(ref_white_level).max(1.0);
+    let thr_f = (med + f64::from(sigma) * mad.max(scale)).max(f64::from(min_dn_10bit) * scale);
+    let thr_u32 = thr_f.ceil().clamp(0.0, 65536.0) as u32;
+
+    let coords: Vec<(i32, i32)> = if thr_u32 >= 65536 {
+        Vec::new()
+    } else if threads > 1 {
+        let rows_per = h.div_ceil(threads);
+        let parts: Vec<Vec<(i32, i32)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for (t_idx, chunk) in s.chunks(rows_per * w).enumerate() {
+                let y_base = t_idx * rows_per;
+                handles.push(scope.spawn(move || {
+                    let mut pts = Vec::new();
+                    for (dy, row) in chunk.chunks_exact(w).enumerate() {
+                        let yi = (y_base + dy) as i32;
+                        for (x, &v) in row.iter().enumerate() {
+                            if u32::from(v) >= thr_u32 {
+                                pts.push((yi, x as i32));
+                            }
+                        }
+                    }
+                    pts
+                }));
+            }
+            handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut all = Vec::with_capacity(total);
+        for mut p in parts {
+            all.append(&mut p);
+        }
+        all
+    } else {
+        let mut pts = Vec::new();
+        for (y, row) in s.chunks_exact(w).enumerate() {
+            let yi = y as i32;
+            for (x, &v) in row.iter().enumerate() {
+                if u32::from(v) >= thr_u32 {
+                    pts.push((yi, x as i32));
+                }
+            }
+        }
+        pts
+    };
+
+    let total = coords.len();
+    unsafe { *out_count = total };
+    if total > 0 && max_out > 0 && !out_ys.is_null() && !out_xs.is_null() {
+        let n_copy = total.min(max_out);
+        let ys_out = unsafe { slice::from_raw_parts_mut(out_ys, n_copy) };
+        let xs_out = unsafe { slice::from_raw_parts_mut(out_xs, n_copy) };
+        for i in 0..n_copy {
+            ys_out[i] = coords[i].0;
+            xs_out[i] = coords[i].1;
+        }
     }
     0
 }

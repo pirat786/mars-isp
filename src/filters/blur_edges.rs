@@ -21,183 +21,264 @@ fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
     k
 }
 
-pub(super) fn gaussian_blur_f32_plane(src: &[f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
-    let kernel = gaussian_kernel_1d(sigma);
-    let r = kernel.len() / 2;
-    let mut tmp = vec![0.0_f32; w * h];
-
-    // Horizontal pass: src -> tmp
-    parallel_rows_mut(&mut tmp, w, h, w * h, 16_384, |y0, chunk| {
-        for (dy, out_row) in chunk.chunks_exact_mut(w).enumerate() {
-            let y = y0 + dy;
-            let row = &src[y * w..(y + 1) * w];
-            if w > 2 * r {
-                for x in 0..r {
-                    let mut acc = 0.0_f32;
-                    for (ki, &k) in kernel.iter().enumerate() {
-                        acc += row[reflect_idx(x as isize + ki as isize - r as isize, w)] * k;
-                    }
-                    out_row[x] = acc;
-                }
-                let mut x = r;
-                while x + 4 <= w - r {
-                    let mut a0 = 0.0_f32;
-                    let mut a1 = 0.0_f32;
-                    let mut a2 = 0.0_f32;
-                    let mut a3 = 0.0_f32;
-                    let base = x - r;
-                    for (ki, &k) in kernel.iter().enumerate() {
-                        let p = base + ki;
-                        a0 += row[p] * k;
-                        a1 += row[p + 1] * k;
-                        a2 += row[p + 2] * k;
-                        a3 += row[p + 3] * k;
-                    }
-                    out_row[x] = a0;
-                    out_row[x + 1] = a1;
-                    out_row[x + 2] = a2;
-                    out_row[x + 3] = a3;
-                    x += 4;
-                }
-                while x < w - r {
-                    let mut acc = 0.0_f32;
-                    for (&p, &k) in row[x - r..=x + r].iter().zip(kernel.iter()) {
-                        acc += p * k;
-                    }
-                    out_row[x] = acc;
-                    x += 1;
-                }
-                for x in (w - r)..w {
-                    let mut acc = 0.0_f32;
-                    for (ki, &k) in kernel.iter().enumerate() {
-                        acc += row[reflect_idx(x as isize + ki as isize - r as isize, w)] * k;
-                    }
-                    out_row[x] = acc;
-                }
-            } else {
-                for x in 0..w {
-                    let mut acc = 0.0_f32;
-                    for (ki, &k) in kernel.iter().enumerate() {
-                        acc += row[reflect_idx(x as isize + ki as isize - r as isize, w)] * k;
-                    }
-                    out_row[x] = acc;
-                }
-            }
-        }
-    });
-
-    // Vertical pass: tmp -> dst (single write pass with 8-wide register accumulation)
-    parallel_rows_mut(dst, w, h, w * h, 16_384, |y0, chunk| {
-        let mut rows: Vec<&[f32]> = Vec::with_capacity(kernel.len());
-        for (dy, out_row) in chunk.chunks_exact_mut(w).enumerate() {
-            let y = y0 + dy;
-            rows.clear();
-            for ki in 0..kernel.len() {
-                let sy = reflect_idx(y as isize + ki as isize - r as isize, h);
-                rows.push(&tmp[sy * w..(sy + 1) * w]);
-            }
-            let mut x = 0;
-            while x + 8 <= w {
-                let mut acc = [0.0_f32; 8];
-                for (&in_row, &k) in rows.iter().zip(kernel.iter()) {
-                    let s = &in_row[x..x + 8];
-                    for i in 0..8 {
-                        acc[i] += s[i] * k;
-                    }
-                }
-                out_row[x..x + 8].copy_from_slice(&acc);
-                x += 8;
-            }
-            while x < w {
-                let mut acc = 0.0_f32;
-                for (&in_row, &k) in rows.iter().zip(kernel.iter()) {
-                    acc += in_row[x] * k;
-                }
-                out_row[x] = acc;
-                x += 1;
-            }
-        }
-    });
+trait BlurSample: Copy + Send + Sync {
+    fn to_f32(self) -> f32;
+    fn from_f32(v: f32) -> Self;
 }
 
-fn gaussian_blur_f32_3ch(src: &[f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
+impl BlurSample for u8 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 { self as f32 }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self { (v + 0.5).clamp(0.0, 255.0) as u8 }
+}
+
+impl BlurSample for u16 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 { self as f32 }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self { (v + 0.5).clamp(0.0, 65535.0) as u16 }
+}
+
+impl BlurSample for f32 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 { self }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self { v }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn vert_accum_row_avx2(rows: &[&[f32]], kernel: &[f32], out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let len = out.len();
+    let mut x = 0usize;
+    while x + 8 <= len {
+        unsafe {
+            let mut acc = _mm256_setzero_ps();
+            for (&r, &k) in rows.iter().zip(kernel.iter()) {
+                let kv = _mm256_set1_ps(k);
+                let rv = _mm256_loadu_ps(r.as_ptr().add(x));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(rv, kv));
+            }
+            _mm256_storeu_ps(out.as_mut_ptr().add(x), acc);
+        }
+        x += 8;
+    }
+    while x < len {
+        let mut acc = 0.0_f32;
+        for (&r, &k) in rows.iter().zip(kernel.iter()) {
+            acc += r[x] * k;
+        }
+        out[x] = acc;
+        x += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn vert_accum_row_neon(rows: &[&[f32]], kernel: &[f32], out: &mut [f32]) {
+    use core::arch::aarch64::*;
+    let len = out.len();
+    let mut x = 0usize;
+    while x + 4 <= len {
+        unsafe {
+            let mut acc = vdupq_n_f32(0.0);
+            for (&r, &k) in rows.iter().zip(kernel.iter()) {
+                let kv = vdupq_n_f32(k);
+                let rv = vld1q_f32(r.as_ptr().add(x));
+                acc = vfmaq_f32(acc, rv, kv);
+            }
+            vst1q_f32(out.as_mut_ptr().add(x), acc);
+        }
+        x += 4;
+    }
+    while x < len {
+        let mut acc = 0.0_f32;
+        for (&r, &k) in rows.iter().zip(kernel.iter()) {
+            acc += r[x] * k;
+        }
+        out[x] = acc;
+        x += 1;
+    }
+}
+
+#[inline(always)]
+fn vert_accum_row(rows: &[&[f32]], kernel: &[f32], out: &mut [f32], use_avx2: bool) {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    if use_avx2 && out.len() >= 8 {
+        unsafe { vert_accum_row_avx2(rows, kernel, out) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if out.len() >= 4 {
+        let _ = use_avx2;
+        unsafe { vert_accum_row_neon(rows, kernel, out) };
+        return;
+    }
+    let _ = use_avx2;
+    let len = out.len();
+    let mut x = 0usize;
+    while x + 8 <= len {
+        let mut acc = [0.0_f32; 8];
+        for (&r, &k) in rows.iter().zip(kernel.iter()) {
+            let s = &r[x..x + 8];
+            for i in 0..8 {
+                acc[i] += s[i] * k;
+            }
+        }
+        out[x..x + 8].copy_from_slice(&acc);
+        x += 8;
+    }
+    while x < len {
+        let mut acc = 0.0_f32;
+        for (&r, &k) in rows.iter().zip(kernel.iter()) {
+            acc += r[x] * k;
+        }
+        out[x] = acc;
+        x += 1;
+    }
+}
+
+fn gaussian_blur_typed<T: BlurSample>(
+    src: &[T],
+    dst: &mut [T],
+    w: usize,
+    h: usize,
+    ch: usize,
+    sigma: f32,
+) {
     let kernel = gaussian_kernel_1d(sigma);
     let r = kernel.len() / 2;
-    let row_elems = w * 3;
+    let kc = kernel[r];
+    let row_elems = w * ch;
     let mut tmp = vec![0.0_f32; row_elems * h];
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+    let use_avx2 = false;
 
+    // Horizontal pass: T -> f32 tmp (using kernel symmetry)
     parallel_rows_mut(&mut tmp, row_elems, h, w * h, 16_384, |y0, chunk| {
         for (dy, out_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
             let y = y0 + dy;
             let row = &src[y * row_elems..(y + 1) * row_elems];
-            for x in 0..w {
-                let mut a0 = 0.0_f32;
-                let mut a1 = 0.0_f32;
-                let mut a2 = 0.0_f32;
-                if x >= r && x + r < w {
-                    for (ki, &k) in kernel.iter().enumerate() {
-                        let p = (x + ki - r) * 3;
-                        a0 += row[p] * k;
-                        a1 += row[p + 1] * k;
-                        a2 += row[p + 2] * k;
+            if ch == 1 {
+                if w > 2 * r {
+                    for x in 0..r {
+                        let mut acc = row[x].to_f32() * kc;
+                        for d in 1..=r {
+                            let l = row[reflect_idx(x as isize - d as isize, w)].to_f32();
+                            let ri = row[reflect_idx(x as isize + d as isize, w)].to_f32();
+                            acc += (l + ri) * kernel[r - d];
+                        }
+                        out_row[x] = acc;
+                    }
+                    for x in r..(w - r) {
+                        let mut acc = row[x].to_f32() * kc;
+                        for d in 1..=r {
+                            acc += (row[x - d].to_f32() + row[x + d].to_f32()) * kernel[r - d];
+                        }
+                        out_row[x] = acc;
+                    }
+                    for x in (w - r)..w {
+                        let mut acc = row[x].to_f32() * kc;
+                        for d in 1..=r {
+                            let l = row[reflect_idx(x as isize - d as isize, w)].to_f32();
+                            let ri = row[reflect_idx(x as isize + d as isize, w)].to_f32();
+                            acc += (l + ri) * kernel[r - d];
+                        }
+                        out_row[x] = acc;
                     }
                 } else {
-                    for (ki, &k) in kernel.iter().enumerate() {
-                        let sx = reflect_idx(x as isize + ki as isize - r as isize, w) * 3;
-                        a0 += row[sx] * k;
-                        a1 += row[sx + 1] * k;
-                        a2 += row[sx + 2] * k;
+                    for x in 0..w {
+                        let mut acc = row[x].to_f32() * kc;
+                        for d in 1..=r {
+                            let l = row[reflect_idx(x as isize - d as isize, w)].to_f32();
+                            let ri = row[reflect_idx(x as isize + d as isize, w)].to_f32();
+                            acc += (l + ri) * kernel[r - d];
+                        }
+                        out_row[x] = acc;
                     }
                 }
-                let d = x * 3;
-                out_row[d] = a0;
-                out_row[d + 1] = a1;
-                out_row[d + 2] = a2;
-            }
-        }
-    });
-
-    parallel_rows_mut(dst, row_elems, h, w * h, 16_384, |y0, chunk| {
-        for (dy, out_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
-            let y = y0 + dy;
-            out_row.fill(0.0);
-            for (ki, &k) in kernel.iter().enumerate() {
-                let sy = reflect_idx(y as isize + ki as isize - r as isize, h);
-                let in_row = &tmp[sy * row_elems..(sy + 1) * row_elems];
-                for i in 0..row_elems {
-                    out_row[i] += in_row[i] * k;
+            } else if w > 2 * r {
+                for x in 0..r {
+                    let c = x * 3;
+                    let (mut a0, mut a1, mut a2) = (row[c].to_f32() * kc, row[c + 1].to_f32() * kc, row[c + 2].to_f32() * kc);
+                    for d in 1..=r {
+                        let l = reflect_idx(x as isize - d as isize, w) * 3;
+                        let ri = reflect_idx(x as isize + d as isize, w) * 3;
+                        let kw = kernel[r - d];
+                        a0 += (row[l].to_f32() + row[ri].to_f32()) * kw;
+                        a1 += (row[l + 1].to_f32() + row[ri + 1].to_f32()) * kw;
+                        a2 += (row[l + 2].to_f32() + row[ri + 2].to_f32()) * kw;
+                    }
+                    out_row[c] = a0; out_row[c + 1] = a1; out_row[c + 2] = a2;
+                }
+                for x in r..(w - r) {
+                    let c = x * 3;
+                    let (mut a0, mut a1, mut a2) = (row[c].to_f32() * kc, row[c + 1].to_f32() * kc, row[c + 2].to_f32() * kc);
+                    for d in 1..=r {
+                        let l = (x - d) * 3;
+                        let ri = (x + d) * 3;
+                        let kw = kernel[r - d];
+                        a0 += (row[l].to_f32() + row[ri].to_f32()) * kw;
+                        a1 += (row[l + 1].to_f32() + row[ri + 1].to_f32()) * kw;
+                        a2 += (row[l + 2].to_f32() + row[ri + 2].to_f32()) * kw;
+                    }
+                    out_row[c] = a0; out_row[c + 1] = a1; out_row[c + 2] = a2;
+                }
+                for x in (w - r)..w {
+                    let c = x * 3;
+                    let (mut a0, mut a1, mut a2) = (row[c].to_f32() * kc, row[c + 1].to_f32() * kc, row[c + 2].to_f32() * kc);
+                    for d in 1..=r {
+                        let l = reflect_idx(x as isize - d as isize, w) * 3;
+                        let ri = reflect_idx(x as isize + d as isize, w) * 3;
+                        let kw = kernel[r - d];
+                        a0 += (row[l].to_f32() + row[ri].to_f32()) * kw;
+                        a1 += (row[l + 1].to_f32() + row[ri + 1].to_f32()) * kw;
+                        a2 += (row[l + 2].to_f32() + row[ri + 2].to_f32()) * kw;
+                    }
+                    out_row[c] = a0; out_row[c + 1] = a1; out_row[c + 2] = a2;
+                }
+            } else {
+                for x in 0..w {
+                    let c = x * 3;
+                    let (mut a0, mut a1, mut a2) = (row[c].to_f32() * kc, row[c + 1].to_f32() * kc, row[c + 2].to_f32() * kc);
+                    for d in 1..=r {
+                        let l = reflect_idx(x as isize - d as isize, w) * 3;
+                        let ri = reflect_idx(x as isize + d as isize, w) * 3;
+                        let kw = kernel[r - d];
+                        a0 += (row[l].to_f32() + row[ri].to_f32()) * kw;
+                        a1 += (row[l + 1].to_f32() + row[ri + 1].to_f32()) * kw;
+                        a2 += (row[l + 2].to_f32() + row[ri + 2].to_f32()) * kw;
+                    }
+                    out_row[c] = a0; out_row[c + 1] = a1; out_row[c + 2] = a2;
                 }
             }
         }
     });
+
+    // Vertical pass: f32 tmp -> T dst (SIMD row accumulation)
+    parallel_rows_mut(dst, row_elems, h, w * h, 16_384, |y0, chunk| {
+        let mut rows: Vec<&[f32]> = Vec::with_capacity(kernel.len());
+        let mut scratch = vec![0.0_f32; row_elems];
+        for (dy, out_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
+            let y = y0 + dy;
+            rows.clear();
+            for ki in 0..kernel.len() {
+                let sy = reflect_idx(y as isize + ki as isize - r as isize, h);
+                rows.push(&tmp[sy * row_elems..(sy + 1) * row_elems]);
+            }
+            vert_accum_row(&rows, &kernel, &mut scratch, use_avx2);
+            for (o, &v) in out_row.iter_mut().zip(scratch.iter()) {
+                *o = T::from_f32(v);
+            }
+        }
+    });
 }
 
-fn gaussian_blur_u8(src: &[u8], dst: &mut [u8], w: usize, h: usize, ch: usize, sigma: f32) {
-    let n = w * h * ch;
-    let src_f: Vec<f32> = src[..n].iter().map(|&v| v as f32).collect();
-    let mut dst_f = vec![0.0_f32; n];
-    if ch == 1 {
-        gaussian_blur_f32_plane(&src_f, &mut dst_f, w, h, sigma);
-    } else {
-        gaussian_blur_f32_3ch(&src_f, &mut dst_f, w, h, sigma);
-    }
-    for (o, &v) in dst[..n].iter_mut().zip(dst_f.iter()) {
-        *o = v.round().clamp(0.0, 255.0) as u8;
-    }
-}
-
-fn gaussian_blur_u16(src: &[u16], dst: &mut [u16], w: usize, h: usize, ch: usize, sigma: f32) {
-    let n = w * h * ch;
-    let src_f: Vec<f32> = src[..n].iter().map(|&v| v as f32).collect();
-    let mut dst_f = vec![0.0_f32; n];
-    if ch == 1 {
-        gaussian_blur_f32_plane(&src_f, &mut dst_f, w, h, sigma);
-    } else {
-        gaussian_blur_f32_3ch(&src_f, &mut dst_f, w, h, sigma);
-    }
-    for (o, &v) in dst[..n].iter_mut().zip(dst_f.iter()) {
-        *o = v.round().clamp(0.0, 65535.0) as u16;
-    }
+pub(super) fn gaussian_blur_f32_plane(src: &[f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
+    gaussian_blur_typed(src, dst, w, h, 1, sigma);
 }
 
 /// Separable 1D+1D Gaussian blur (`BORDER_REFLECT`).
@@ -227,23 +308,19 @@ pub extern "C" fn mars_isp_gaussian_blur_v1(
         1 => {
             let src = unsafe { std::slice::from_raw_parts(src_ptr, elems) };
             let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, elems) };
-            gaussian_blur_u8(src, dst, w, h, ch, sigma);
+            gaussian_blur_typed(src, dst, w, h, ch, sigma);
             0
         }
         2 => {
             let src = unsafe { std::slice::from_raw_parts(src_ptr as *const u16, elems) };
             let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u16, elems) };
-            gaussian_blur_u16(src, dst, w, h, ch, sigma);
+            gaussian_blur_typed(src, dst, w, h, ch, sigma);
             0
         }
         4 => {
             let src = unsafe { std::slice::from_raw_parts(src_ptr as *const f32, elems) };
             let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, elems) };
-            if ch == 1 {
-                gaussian_blur_f32_plane(src, dst, w, h, sigma);
-            } else {
-                gaussian_blur_f32_3ch(src, dst, w, h, sigma);
-            }
+            gaussian_blur_typed(src, dst, w, h, ch, sigma);
             0
         }
         _ => -3,

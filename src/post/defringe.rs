@@ -515,18 +515,19 @@ fn process_defringe_band(
     true
 }
 
-fn defringe_band_u8(band_out: &mut [u8], full_src: &[u8], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32, cfg: DefringeConfig) {
+fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
     let sub_rows = (y1_band - y0_band).max(1);
     let pad = 8usize;
+    let total_rows = local_src.len() / (width * 3);
     let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
     let stride = width * 3;
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
-        let a = y0.saturating_sub(pad);
-        let b = (y1 + pad).min(height);
+        let a = y0.saturating_sub(pad).max(a_base);
+        let b = (y1 + pad).min(a_base + total_rows);
         let bh = b - a;
-        let src_band = &full_src[a * stride..b * stride];
+        let src_band = &local_src[(a - a_base) * stride..(b - a_base) * stride];
         #[cfg(target_arch = "aarch64")]
         let i_start = unsafe {
             let n = bh * width;
@@ -560,18 +561,19 @@ fn defringe_band_u8(band_out: &mut [u8], full_src: &[u8], y0_band: usize, y1_ban
     }
 }
 
-fn defringe_band_u16(band_out: &mut [u16], full_src: &[u16], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32, cfg: DefringeConfig) {
+fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
     let sub_rows = (y1_band - y0_band).max(1);
     let pad = 8usize;
+    let total_rows = local_src.len() / (width * 3);
     let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
     let stride = width * 3;
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
-        let a = y0.saturating_sub(pad);
-        let b = (y1 + pad).min(height);
+        let a = y0.saturating_sub(pad).max(a_base);
+        let b = (y1 + pad).min(a_base + total_rows);
         let bh = b - a;
-        for (i, px) in full_src[a * stride..b * stride].chunks_exact(3).enumerate() {
+        for (i, px) in local_src[(a - a_base) * stride..(b - a_base) * stride].chunks_exact(3).enumerate() {
             let r = px[0] as f32;
             let g = px[1] as f32;
             let bl = px[2] as f32;
@@ -646,24 +648,41 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
         cfg: DefringeConfig,
         band_fn: fn(&mut [T], &[T], usize, usize, usize, usize, f32, DefringeConfig),
     ) {
-        let src_copy = buf.to_vec();
+        let pad = 8usize;
         let stride = width * 3;
         let band_bytes = band_rows * stride;
         let num_bands = height.div_ceil(band_rows);
         if num_bands > 1 && pixels >= 131_072 {
+            // Pre-copy only the small boundary halos (2 * pad rows per band) instead of the entire 60 MB frame
+            let mut halos: Vec<(usize, Vec<T>, Vec<T>)> = Vec::with_capacity(num_bands);
+            for b_idx in 0..num_bands {
+                let y0 = b_idx * band_rows;
+                let y1 = (y0 + band_rows).min(height);
+                let a = y0.saturating_sub(pad);
+                let b = (y1 + pad).min(height);
+                let top = buf[a * stride..y0 * stride].to_vec();
+                let bot = buf[y1 * stride..b * stride].to_vec();
+                halos.push((a, top, bot));
+            }
             std::thread::scope(|scope| {
-                for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
+                for ((b_idx, chunk), (a_base, top_halo, bot_halo)) in buf.chunks_mut(band_bytes).enumerate().zip(halos.iter()) {
                     let y0 = b_idx * band_rows;
                     let y1 = (y0 + band_rows).min(height);
-                    let src_ref = &src_copy;
-                    scope.spawn(move || band_fn(chunk, src_ref, y0, y1, width, height, strength, cfg));
+                    scope.spawn(move || {
+                        let mut local_src = Vec::with_capacity(top_halo.len() + chunk.len() + bot_halo.len());
+                        local_src.extend_from_slice(top_halo);
+                        local_src.extend_from_slice(chunk);
+                        local_src.extend_from_slice(bot_halo);
+                        band_fn(chunk, &local_src, y0, y1, *a_base, width, strength, cfg);
+                    });
                 }
             });
         } else {
+            let src_copy = buf.to_vec();
             for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
                 let y0 = b_idx * band_rows;
                 let y1 = (y0 + band_rows).min(height);
-                band_fn(chunk, &src_copy, y0, y1, width, height, strength, cfg);
+                band_fn(chunk, &src_copy, y0, y1, 0, width, strength, cfg);
             }
         }
     }

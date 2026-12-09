@@ -571,6 +571,252 @@ pub unsafe extern "C" fn mars_isp_still_finish_v3(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn finish_still_u16_row_avx2<L: Copy>(
+    sr: &[u16],
+    dr: &mut [L],
+    lut: &[L],
+    width: usize,
+    sh: Option<[f32; 7]>,
+    dy: f32,
+    gains: [f32; 3],
+    m: &[f32; 9],
+    ccm_on: bool,
+    lift: f32,
+    white: f32,
+    hi_thr: f32,
+    max_idx: f32,
+) -> usize {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let half = _mm256_set1_ps(0.5);
+    let (shade_on, cx, dy2_v, start_v, inv_slope_v, edge_v, ref_on, ref_scale_v, max_gain_v) =
+        if let Some([cx, _cy, edge, start, slope, ref_r, boost]) = sh {
+            let ref_scale = if ref_r > start && boost > 1.0 { 1.0 + (ref_r - start) / slope } else { 1.0 };
+            let max_gain = if ref_r > start && boost > 1.0 { boost } else { 1.0 };
+            (
+                true, cx, _mm256_set1_ps(dy * dy), _mm256_set1_ps(start),
+                _mm256_set1_ps(1.0 / slope), _mm256_set1_ps(edge),
+                ref_scale > 1.0, _mm256_set1_ps(ref_scale), _mm256_set1_ps(max_gain),
+            )
+        } else {
+            (false, 0.0, zero, zero, zero, zero, false, one, one)
+        };
+    let g0_v = _mm256_set1_ps(gains[0]);
+    let g1_v = _mm256_set1_ps(gains[1]);
+    let g2_v = _mm256_set1_ps(gains[2]);
+    let white_v = _mm256_set1_ps(white);
+    let hi_w_v = _mm256_set1_ps(hi_thr * white);
+    let max_idx_v = _mm256_set1_ps(max_idx);
+    let lift_on = (lift - 1.0).abs() > 1e-6;
+    let lift_v = _mm256_set1_ps(lift);
+    let dx_step = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+
+    let m00 = _mm256_set1_ps(m[0]); let m01 = _mm256_set1_ps(m[1]); let m02 = _mm256_set1_ps(m[2]);
+    let m10 = _mm256_set1_ps(m[3]); let m11 = _mm256_set1_ps(m[4]); let m12 = _mm256_set1_ps(m[5]);
+    let m20 = _mm256_set1_ps(m[6]); let m21 = _mm256_set1_ps(m[7]); let m22 = _mm256_set1_ps(m[8]);
+
+    let mut x = 0usize;
+    while x + 8 <= width {
+        unsafe {
+            let mut r_in_a = [0i32; 8];
+            let mut g_in_a = [0i32; 8];
+            let mut b_in_a = [0i32; 8];
+            let sp = sr.as_ptr().add(x * 3);
+            for i in 0..8 {
+                r_in_a[i] = i32::from(*sp.add(i * 3));
+                g_in_a[i] = i32::from(*sp.add(i * 3 + 1));
+                b_in_a[i] = i32::from(*sp.add(i * 3 + 2));
+            }
+            let mut r_in = _mm256_cvtepi32_ps(_mm256_loadu_si256(r_in_a.as_ptr().cast::<__m256i>()));
+            let mut g_in = _mm256_cvtepi32_ps(_mm256_loadu_si256(g_in_a.as_ptr().cast::<__m256i>()));
+            let mut b_in = _mm256_cvtepi32_ps(_mm256_loadu_si256(b_in_a.as_ptr().cast::<__m256i>()));
+
+            if shade_on {
+                let dx = _mm256_add_ps(_mm256_set1_ps(x as f32 - cx), dx_step);
+                let d = _mm256_sqrt_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), dy2_v));
+                let over = _mm256_max_ps(_mm256_sub_ps(d, start_v), zero);
+                let mut sg = _mm256_div_ps(one, _mm256_add_ps(one, _mm256_mul_ps(over, inv_slope_v)));
+                if ref_on {
+                    sg = _mm256_min_ps(_mm256_mul_ps(sg, ref_scale_v), max_gain_v);
+                }
+                sg = _mm256_max_ps(sg, edge_v);
+                r_in = _mm256_mul_ps(r_in, sg);
+                g_in = _mm256_mul_ps(g_in, sg);
+                b_in = _mm256_mul_ps(b_in, sg);
+            }
+
+            let r = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(r_in, g0_v), zero), white_v);
+            let g = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(g_in, g1_v), zero), white_v);
+            let b = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(b_in, g2_v), zero), white_v);
+
+            let (mut o0, mut o1, mut o2) = if ccm_on {
+                let mut c0 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(m00, r), _mm256_mul_ps(m01, g)), _mm256_mul_ps(m02, b));
+                let c1 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(m10, r), _mm256_mul_ps(m11, g)), _mm256_mul_ps(m12, b));
+                let mut c2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(m20, r), _mm256_mul_ps(m21, g)), _mm256_mul_ps(m22, b));
+                let hi = _mm256_cmp_ps::<_CMP_GT_OQ>(g, hi_w_v);
+                c0 = _mm256_blendv_ps(c0, _mm256_max_ps(c0, r), hi);
+                c2 = _mm256_blendv_ps(c2, _mm256_max_ps(c2, b), hi);
+                (
+                    _mm256_min_ps(_mm256_max_ps(c0, zero), white_v),
+                    _mm256_min_ps(_mm256_max_ps(c1, zero), white_v),
+                    _mm256_min_ps(_mm256_max_ps(c2, zero), white_v),
+                )
+            } else {
+                (r, g, b)
+            };
+
+            if lift_on {
+                o0 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(o0, lift_v), zero), white_v);
+                o1 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(o1, lift_v), zero), white_v);
+                o2 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(o2, lift_v), zero), white_v);
+            }
+
+            let i0_v = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_add_ps(o0, half), zero), max_idx_v));
+            let i1_v = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_add_ps(o1, half), zero), max_idx_v));
+            let i2_v = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_add_ps(o2, half), zero), max_idx_v));
+
+            let mut i0_a = [0i32; 8];
+            let mut i1_a = [0i32; 8];
+            let mut i2_a = [0i32; 8];
+            _mm256_storeu_si256(i0_a.as_mut_ptr().cast::<__m256i>(), i0_v);
+            _mm256_storeu_si256(i1_a.as_mut_ptr().cast::<__m256i>(), i1_v);
+            _mm256_storeu_si256(i2_a.as_mut_ptr().cast::<__m256i>(), i2_v);
+            let dp = dr.as_mut_ptr().add(x * 3);
+            for i in 0..8 {
+                *dp.add(i * 3) = *lut.get_unchecked(i0_a[i] as usize);
+                *dp.add(i * 3 + 1) = *lut.get_unchecked(i1_a[i] as usize);
+                *dp.add(i * 3 + 2) = *lut.get_unchecked(i2_a[i] as usize);
+            }
+        }
+        x += 8;
+    }
+    x
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn finish_still_u16_row_neon<L: Copy>(
+    sr: &[u16],
+    dr: &mut [L],
+    lut: &[L],
+    width: usize,
+    sh: Option<[f32; 7]>,
+    dy: f32,
+    gains: [f32; 3],
+    m: &[f32; 9],
+    ccm_on: bool,
+    lift: f32,
+    white: f32,
+    hi_thr: f32,
+    max_idx: f32,
+) -> usize {
+    use core::arch::aarch64::*;
+    let zero = unsafe { vdupq_n_f32(0.0) };
+    let one = unsafe { vdupq_n_f32(1.0) };
+    let half = unsafe { vdupq_n_f32(0.5) };
+    let (shade_on, cx, dy2_v, start_v, inv_slope_v, edge_v, ref_on, ref_scale_v, max_gain_v) =
+        if let Some([cx, _cy, edge, start, slope, ref_r, boost]) = sh {
+            let ref_scale = if ref_r > start && boost > 1.0 { 1.0 + (ref_r - start) / slope } else { 1.0 };
+            let max_gain = if ref_r > start && boost > 1.0 { boost } else { 1.0 };
+            unsafe {
+                (
+                    true, cx, vdupq_n_f32(dy * dy), vdupq_n_f32(start),
+                    vdupq_n_f32(1.0 / slope), vdupq_n_f32(edge),
+                    ref_scale > 1.0, vdupq_n_f32(ref_scale), vdupq_n_f32(max_gain),
+                )
+            }
+        } else {
+            (false, 0.0, zero, zero, zero, zero, false, one, one)
+        };
+    let g0_v = unsafe { vdupq_n_f32(gains[0]) };
+    let g1_v = unsafe { vdupq_n_f32(gains[1]) };
+    let g2_v = unsafe { vdupq_n_f32(gains[2]) };
+    let white_v = unsafe { vdupq_n_f32(white) };
+    let hi_w_v = unsafe { vdupq_n_f32(hi_thr * white) };
+    let max_idx_v = unsafe { vdupq_n_f32(max_idx) };
+    let lift_on = (lift - 1.0).abs() > 1e-6;
+    let lift_v = unsafe { vdupq_n_f32(lift) };
+    let step_arr = [0.0f32, 1.0, 2.0, 3.0];
+    let dx_step = unsafe { vld1q_f32(step_arr.as_ptr()) };
+
+    let m00 = unsafe { vdupq_n_f32(m[0]) }; let m01 = unsafe { vdupq_n_f32(m[1]) }; let m02 = unsafe { vdupq_n_f32(m[2]) };
+    let m10 = unsafe { vdupq_n_f32(m[3]) }; let m11 = unsafe { vdupq_n_f32(m[4]) }; let m12 = unsafe { vdupq_n_f32(m[5]) };
+    let m20 = unsafe { vdupq_n_f32(m[6]) }; let m21 = unsafe { vdupq_n_f32(m[7]) }; let m22 = unsafe { vdupq_n_f32(m[8]) };
+
+    let mut x = 0usize;
+    while x + 4 <= width {
+        unsafe {
+            let px = vld3_u16(sr.as_ptr().add(x * 3));
+            let mut r_in = vcvtq_f32_u32(vmovl_u16(px.0));
+            let mut g_in = vcvtq_f32_u32(vmovl_u16(px.1));
+            let mut b_in = vcvtq_f32_u32(vmovl_u16(px.2));
+
+            if shade_on {
+                let dx = vaddq_f32(vdupq_n_f32(x as f32 - cx), dx_step);
+                let d = vsqrtq_f32(vaddq_f32(vmulq_f32(dx, dx), dy2_v));
+                let over = vmaxq_f32(vsubq_f32(d, start_v), zero);
+                let mut sg = vdivq_f32(one, vaddq_f32(one, vmulq_f32(over, inv_slope_v)));
+                if ref_on {
+                    sg = vminq_f32(vmulq_f32(sg, ref_scale_v), max_gain_v);
+                }
+                sg = vmaxq_f32(sg, edge_v);
+                r_in = vmulq_f32(r_in, sg);
+                g_in = vmulq_f32(g_in, sg);
+                b_in = vmulq_f32(b_in, sg);
+            }
+
+            let r = vminq_f32(vmaxq_f32(vmulq_f32(r_in, g0_v), zero), white_v);
+            let g = vminq_f32(vmaxq_f32(vmulq_f32(g_in, g1_v), zero), white_v);
+            let b = vminq_f32(vmaxq_f32(vmulq_f32(b_in, g2_v), zero), white_v);
+
+            let (mut o0, mut o1, mut o2) = if ccm_on {
+                let mut c0 = vaddq_f32(vaddq_f32(vmulq_f32(m00, r), vmulq_f32(m01, g)), vmulq_f32(m02, b));
+                let c1 = vaddq_f32(vaddq_f32(vmulq_f32(m10, r), vmulq_f32(m11, g)), vmulq_f32(m12, b));
+                let mut c2 = vaddq_f32(vaddq_f32(vmulq_f32(m20, r), vmulq_f32(m21, g)), vmulq_f32(m22, b));
+                let hi = vcgtq_f32(g, hi_w_v);
+                c0 = vbslq_f32(hi, vmaxq_f32(c0, r), c0);
+                c2 = vbslq_f32(hi, vmaxq_f32(c2, b), c2);
+                (
+                    vminq_f32(vmaxq_f32(c0, zero), white_v),
+                    vminq_f32(vmaxq_f32(c1, zero), white_v),
+                    vminq_f32(vmaxq_f32(c2, zero), white_v),
+                )
+            } else {
+                (r, g, b)
+            };
+
+            if lift_on {
+                o0 = vminq_f32(vmaxq_f32(vmulq_f32(o0, lift_v), zero), white_v);
+                o1 = vminq_f32(vmaxq_f32(vmulq_f32(o1, lift_v), zero), white_v);
+                o2 = vminq_f32(vmaxq_f32(vmulq_f32(o2, lift_v), zero), white_v);
+            }
+
+            let i0_v = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vaddq_f32(o0, half), zero), max_idx_v));
+            let i1_v = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vaddq_f32(o1, half), zero), max_idx_v));
+            let i2_v = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vaddq_f32(o2, half), zero), max_idx_v));
+
+            let mut i0_a = [0u32; 4];
+            let mut i1_a = [0u32; 4];
+            let mut i2_a = [0u32; 4];
+            vst1q_u32(i0_a.as_mut_ptr(), i0_v);
+            vst1q_u32(i1_a.as_mut_ptr(), i1_v);
+            vst1q_u32(i2_a.as_mut_ptr(), i2_v);
+            let dp = dr.as_mut_ptr().add(x * 3);
+            for i in 0..4 {
+                *dp.add(i * 3) = *lut.get_unchecked(i0_a[i] as usize);
+                *dp.add(i * 3 + 1) = *lut.get_unchecked(i1_a[i] as usize);
+                *dp.add(i * 3 + 2) = *lut.get_unchecked(i2_a[i] as usize);
+            }
+        }
+        x += 4;
+    }
+    x
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_still_u16_typed<L: Copy + Send + Sync>(
     src_slice: &[u16],
@@ -589,15 +835,38 @@ fn finish_still_u16_typed<L: Copy + Send + Sync>(
 ) {
     let row_samples = width * 3;
     let pixels = width * height;
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let run_rows = |y0: usize, s_chunk: &[u16], d_chunk: &mut [L]| {
-        if let Some([cx, cy, edge, start, slope, ref_r, boost]) = sh {
+        let cy = sh.map_or(0.0, |p| p[1]);
+        let shade_params = sh.map(|[cx, _cy, edge, start, slope, ref_r, boost]| {
             let ref_scale = if ref_r > start && boost > 1.0 { 1.0 + (ref_r - start) / slope } else { 1.0 };
             let max_gain = if ref_r > start && boost > 1.0 { boost } else { 1.0 };
-            let inv_slope = 1.0 / slope;
-            for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
-                let dy = (y0 + dy_i) as f32 - cy;
+            (cx, edge, start, 1.0 / slope, ref_scale, max_gain)
+        });
+        for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
+            let dy = (y0 + dy_i) as f32 - cy;
+            #[allow(unused_mut)]
+            let mut x_tail = 0usize;
+            #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+            if use_avx2 && width >= 8 {
+                x_tail = unsafe {
+                    finish_still_u16_row_avx2(
+                        sr, dr, lut_slice, width, sh, dy, gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
+                    )
+                };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if width >= 4 {
+                x_tail = unsafe {
+                    finish_still_u16_row_neon(
+                        sr, dr, lut_slice, width, sh, dy, gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
+                    )
+                };
+            }
+            if let Some((cx, edge, start, inv_slope, ref_scale, max_gain)) = shade_params {
                 let dy2 = dy * dy;
-                for x in 0..width {
+                for x in x_tail..width {
                     let dx = x as f32 - cx;
                     let d = (dx * dx + dy2).sqrt();
                     let over = (d - start).max(0.0);
@@ -615,17 +884,16 @@ fn finish_still_u16_typed<L: Copy + Send + Sync>(
                     dr[o + 1] = lut_slice[i1];
                     dr[o + 2] = lut_slice[i2];
                 }
-            }
-        } else {
-            for (sr, dr) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)) {
-                for (sp, dp) in sr.chunks_exact(3).zip(dr.chunks_exact_mut(3)) {
+            } else {
+                for x in x_tail..width {
+                    let o = x * 3;
                     let [i0, i1, i2] = still_finish_pixel(
-                        f32::from(sp[0]), f32::from(sp[1]), f32::from(sp[2]),
+                        f32::from(sr[o]), f32::from(sr[o + 1]), f32::from(sr[o + 2]),
                         gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
                     );
-                    dp[0] = lut_slice[i0];
-                    dp[1] = lut_slice[i1];
-                    dp[2] = lut_slice[i2];
+                    dr[o] = lut_slice[i0];
+                    dr[o + 1] = lut_slice[i1];
+                    dr[o + 2] = lut_slice[i2];
                 }
             }
         }

@@ -1,7 +1,10 @@
 """RAW Bayer helpers: trimmed-mean stacking and hot/defect pixel map calibration."""
 from __future__ import annotations
 
+import ctypes
 import os
+
+from mars_isp._ffi import _C_FLOAT, _C_PTR, _C_SIZE, _isp_function
 
 
 class RawStacker:
@@ -26,6 +29,20 @@ class RawStacker:
         else:
             if p.shape != self._sum.shape:
                 raise ValueError(f"frame size mismatch in stack: {p.shape} vs {self._sum.shape}")
+            if (
+                p.dtype == np.uint16
+                and self._min.dtype == np.uint16
+                and self._max.dtype == np.uint16
+                and self._sum.flags.c_contiguous
+                and self._min.flags.c_contiguous
+                and self._max.flags.c_contiguous
+            ):
+                fn = _isp_function("mars_isp_stack_accum_u16_v1", (_C_PTR, _C_PTR, _C_PTR, _C_PTR, _C_SIZE))
+                if fn is not None:
+                    pc = np.require(p, dtype=np.uint16, requirements=["C", "A"])
+                    if fn(pc.ctypes.data, self._sum.ctypes.data, self._min.ctypes.data, self._max.ctypes.data, int(pc.size)) == 0:
+                        self.n += 1
+                        return
             self._sum += p
             np.minimum(self._min, p, out=self._min)
             np.maximum(self._max, p, out=self._max)
@@ -81,8 +98,62 @@ def build_defect_map(
     """Build an ``N x 2`` ``(y, x)`` int32 hot-pixel coordinate map from a dark frame."""
     import numpy as np
 
-    a = np.asarray(dark_plane).astype(np.float32)
+    arr = np.asarray(dark_plane)
     scale = float(white_level) / max(float(ref_white_level), 1.0)
+    if arr.size == 0:
+        return np.empty((0, 2), dtype=np.int32)
+    if arr.ndim == 2 and arr.dtype == np.uint16:
+        fn = _isp_function(
+            "mars_isp_defect_map_u16_v1",
+            (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
+        )
+        if fn is not None:
+            src_c = np.require(arr, dtype=np.uint16, requirements=["C", "A"])
+            h, w = src_c.shape
+            cap = max(4096, min(int(arr.size), 262_144))
+            ys_buf = np.empty(cap, dtype=np.int32)
+            xs_buf = np.empty(cap, dtype=np.int32)
+            cnt = _C_SIZE(0)
+            if fn(
+                src_c.ctypes.data, w, h, float(white_level), float(ref_white_level),
+                float(sigma), float(min_dn_10bit), ys_buf.ctypes.data, xs_buf.ctypes.data,
+                cap, ctypes.byref(cnt),
+            ) == 0:
+                n_found = int(cnt.value)
+                if n_found <= cap:
+                    return np.stack([ys_buf[:n_found], xs_buf[:n_found]], axis=1).astype(np.int32)
+                ys_buf = np.empty(n_found, dtype=np.int32)
+                xs_buf = np.empty(n_found, dtype=np.int32)
+                if fn(
+                    src_c.ctypes.data, w, h, float(white_level), float(ref_white_level),
+                    float(sigma), float(min_dn_10bit), ys_buf.ctypes.data, xs_buf.ctypes.data,
+                    n_found, ctypes.byref(cnt),
+                ) == 0:
+                    return np.stack([ys_buf, xs_buf], axis=1).astype(np.int32)
+    if np.issubdtype(arr.dtype, np.unsignedinteger) and arr.dtype.itemsize <= 2:
+        hist = np.bincount(arr.ravel())
+        n = int(arr.size)
+        mid_lo = (n - 1) // 2
+        mid_hi = n // 2
+        cdf = np.cumsum(hist)
+        v_lo = float(np.searchsorted(cdf, mid_lo, side="right"))
+        v_hi = float(np.searchsorted(cdf, mid_hi, side="right"))
+        med = 0.5 * (v_lo + v_hi)
+
+        nz = np.flatnonzero(hist)
+        dists = np.abs(nz.astype(np.float64) - med)
+        order = np.argsort(dists, kind="mergesort")
+        d_sorted = dists[order]
+        c_cdf = np.cumsum(hist[nz[order]])
+        m_lo = float(d_sorted[np.searchsorted(c_cdf, mid_lo, side="right")])
+        m_hi = float(d_sorted[np.searchsorted(c_cdf, mid_hi, side="right")])
+        mad = 0.5 * (m_lo + m_hi)
+
+        thr = max(med + float(sigma) * max(mad, scale), float(min_dn_10bit) * scale)
+        ys, xs = np.nonzero(arr >= thr)
+        return np.stack([ys, xs], axis=1).astype(np.int32)
+
+    a = arr.astype(np.float32)
     med = float(np.median(a))
     mad = float(np.median(np.abs(a - med)))
     thr = max(med + float(sigma) * max(mad, scale), float(min_dn_10bit) * scale)

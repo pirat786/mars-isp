@@ -742,6 +742,192 @@ pub unsafe extern "C" fn mars_isp_dpc_u16_to_f32_v1(
     0
 }
 
+fn dpc_rows_u16_to_u16(
+    src: &[u16],
+    dst_rows: &mut [u16],
+    y_start: usize,
+    width: usize,
+    height: usize,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    let mut fixed = 0usize;
+    let row_count = dst_rows.len() / width;
+    let mut row_f32 = if use_avx2 { vec![0.0f32; width] } else { Vec::new() };
+    for dy_local in 0..row_count {
+        let y = y_start + dy_local;
+        let py = y % 2;
+        let cy = y / 2;
+        let ch_h = (height - py).div_ceil(2);
+        let ry_m1 = reflect_idx(cy as isize - 1, ch_h) * 2 + py;
+        let ry_p1 = reflect_idx(cy as isize + 1, ch_h) * 2 + py;
+        let r_top = &src[ry_m1 * width..(ry_m1 + 1) * width];
+        let r_mid = &src[y * width..(y + 1) * width];
+        let r_bot = &src[ry_p1 * width..(ry_p1 + 1) * width];
+        let out_row = &mut dst_rows[dy_local * width..(dy_local + 1) * width];
+
+        let left_end = width.min(2);
+        for x in 0..left_end {
+            let px = x % 2;
+            let cx = x / 2;
+            let ch_w = (width - px).div_ceil(2);
+            let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
+            let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
+            let (val, hit) = dpc_pixel(
+                f32::from(r_top[rx_m1]), f32::from(r_top[x]), f32::from(r_top[rx_p1]),
+                f32::from(r_mid[rx_m1]), f32::from(r_mid[x]), f32::from(r_mid[rx_p1]),
+                f32::from(r_bot[rx_m1]), f32::from(r_bot[x]), f32::from(r_bot[rx_p1]),
+                abs_thr, rel_thr,
+            );
+            out_row[x] = (val + 0.5).clamp(0.0, 65535.0) as u16;
+            fixed += usize::from(hit);
+        }
+
+        let inner_end = width.saturating_sub(2);
+        let mut x = 2usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && inner_end > 2 {
+            let (next_x, avx_fixed) = unsafe {
+                dpc_row_u16_avx2(r_top, r_mid, r_bot, &mut row_f32, width, abs_thr, rel_thr)
+            };
+            for (dst_px, &v) in out_row[2..next_x].iter_mut().zip(row_f32[2..next_x].iter()) {
+                *dst_px = (v + 0.5).clamp(0.0, 65535.0) as u16;
+            }
+            x = next_x;
+            fixed += avx_fixed;
+        }
+
+        while x < inner_end {
+            let (val, hit) = dpc_pixel(
+                f32::from(r_top[x - 2]), f32::from(r_top[x]), f32::from(r_top[x + 2]),
+                f32::from(r_mid[x - 2]), f32::from(r_mid[x]), f32::from(r_mid[x + 2]),
+                f32::from(r_bot[x - 2]), f32::from(r_bot[x]), f32::from(r_bot[x + 2]),
+                abs_thr, rel_thr,
+            );
+            out_row[x] = (val + 0.5).clamp(0.0, 65535.0) as u16;
+            fixed += usize::from(hit);
+            x += 1;
+        }
+
+        for x in inner_end.max(left_end)..width {
+            let px = x % 2;
+            let cx = x / 2;
+            let ch_w = (width - px).div_ceil(2);
+            let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
+            let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
+            let (val, hit) = dpc_pixel(
+                f32::from(r_top[rx_m1]), f32::from(r_top[x]), f32::from(r_top[rx_p1]),
+                f32::from(r_mid[rx_m1]), f32::from(r_mid[x]), f32::from(r_mid[rx_p1]),
+                f32::from(r_bot[rx_m1]), f32::from(r_bot[x]), f32::from(r_bot[rx_p1]),
+                abs_thr, rel_thr,
+            );
+            out_row[x] = (val + 0.5).clamp(0.0, 65535.0) as u16;
+            fixed += usize::from(hit);
+        }
+    }
+    fixed
+}
+
+/// Defect pixel correction reading and writing a 2D uint16 Bayer plane directly.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned and disjoint for `width * height` `u16` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_dpc_u16_v1(
+    src: *const u16,
+    dst: *mut u16,
+    width: usize,
+    height: usize,
+    white_level: f32,
+    abs_thr_10bit: f32,
+    rel_thr: f32,
+    defect_ys: *const i32,
+    defect_xs: *const i32,
+    defect_count: usize,
+    out_fixed: *mut usize,
+) -> i32 {
+    if src.is_null()
+        || dst.is_null()
+        || !src.is_aligned()
+        || !dst.is_aligned()
+        || !white_level.is_finite()
+        || white_level <= 0.0
+    {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    if pixels == 0 || pixels > isize::MAX as usize / size_of::<u16>() {
+        return -1;
+    }
+    let src_slice = unsafe { slice::from_raw_parts(src, pixels) };
+    let dst_slice = unsafe { slice::from_raw_parts_mut(dst, pixels) };
+    let abs_thr = abs_thr_10bit * white_level / 1023.0;
+
+    let threads = crate::parallel_threads(height, pixels, 262_144);
+    let mut fixed = if threads > 1 {
+        let rows_per = height.div_ceil(threads);
+        let counts: std::vec::Vec<usize> = std::thread::scope(|scope| {
+            let mut handles = std::vec::Vec::with_capacity(threads);
+            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * width).enumerate() {
+                let y_start = t_idx * rows_per;
+                handles.push(scope.spawn(move || {
+                    dpc_rows_u16_to_u16(src_slice, chunk, y_start, width, height, abs_thr, rel_thr)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
+        });
+        counts.into_iter().sum()
+    } else {
+        dpc_rows_u16_to_u16(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr)
+    };
+
+    if defect_count > 0 && !defect_ys.is_null() && !defect_xs.is_null() {
+        let ys = unsafe { slice::from_raw_parts(defect_ys, defect_count) };
+        let xs = unsafe { slice::from_raw_parts(defect_xs, defect_count) };
+        for (&y_i, &x_i) in ys.iter().zip(xs.iter()) {
+            if y_i >= 0 && x_i >= 0 {
+                let (y, x) = (y_i as usize, x_i as usize);
+                if y < height && x < width {
+                    let idx = y * width + x;
+                    let py = y % 2;
+                    let px = x % 2;
+                    let cy = y / 2;
+                    let cx = x / 2;
+                    let ch_h = (height - py).div_ceil(2);
+                    let ch_w = (width - px).div_ceil(2);
+                    let mut vals = [0.0f32; 9];
+                    let mut k = 0usize;
+                    for dy in -1isize..=1 {
+                        let ry = reflect_idx(cy as isize + dy, ch_h) * 2 + py;
+                        for dx in -1isize..=1 {
+                            let rx = reflect_idx(cx as isize + dx, ch_w) * 2 + px;
+                            vals[k] = f32::from(src_slice[ry * width + rx]);
+                            k += 1;
+                        }
+                    }
+                    let med = (median9(vals) + 0.5).clamp(0.0, 65535.0) as u16;
+                    if dst_slice[idx] == src_slice[idx] && dst_slice[idx] != med {
+                        fixed += 1;
+                    }
+                    dst_slice[idx] = med;
+                }
+            }
+        }
+    }
+
+    if !out_fixed.is_null() {
+        unsafe { *out_fixed = fixed };
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

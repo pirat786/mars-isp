@@ -564,53 +564,94 @@ pub unsafe extern "C" fn mars_isp_frame_stats_v2(
     let clip_thr = wl * cf;
     let step = if step_in > 0 { step_in } else if pixels > 250_000 { 2 } else { 1 };
 
-    fn stats_typed<T: Copy>(
+    fn stats_typed<T: Copy + Sync>(
         s: &[T],
-        to_f32: impl Fn(T) -> f32,
+        to_f32: impl Fn(T) -> f32 + Sync,
         w: usize,
         h: usize,
         ch: usize,
         clip_thr: f32,
         step: usize,
     ) -> [f32; 5] {
-        let mut mn = f32::INFINITY;
-        let mut mx = f32::NEG_INFINITY;
-        let mut sum = 0.0f64;
-        let mut clipped = 0usize;
-        let mut grad_sum = 0.0f64;
-        let mut grad_cnt = 0usize;
         let stride = w * ch;
-        for y in (1..h - 1).step_by(step) {
-            let row = &s[y * stride..(y + 1) * stride];
-            let prev = &s[(y - 1) * stride..y * stride];
-            let next = &s[(y + 1) * stride..(y + 2) * stride];
-            for x in (1..w - 1).step_by(step) {
-                let o = x * ch;
-                let v = if ch == 1 {
-                    to_f32(row[o])
-                } else {
-                    (to_f32(row[o]) + to_f32(row[o + 1]) + to_f32(row[o + 2])) * (1.0 / 3.0)
-                };
-                if v < mn { mn = v; }
-                if v > mx { mx = v; }
-                sum += f64::from(v);
-                let is_clip = if ch == 1 {
-                    v >= clip_thr
-                } else {
-                    to_f32(row[o]).max(to_f32(row[o + 1])).max(to_f32(row[o + 2])) >= clip_thr
-                };
-                if is_clip { clipped += 1; }
-                let (l, r, u, d) = if ch == 1 {
-                    (to_f32(row[o - 1]), to_f32(row[o + 1]), to_f32(prev[o]), to_f32(next[o]))
-                } else {
-                    (to_f32(row[o - 2]), to_f32(row[o + 4]), to_f32(prev[o + 1]), to_f32(next[o + 1]))
-                };
-                let gx = r - l;
-                let gy = d - u;
-                grad_sum += f64::from(gx * gx + gy * gy);
-                grad_cnt += 1;
+        let scan_range = |y_start: usize, y_end: usize| -> (f32, f32, f64, usize, f64, usize) {
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            let mut sum = 0.0f64;
+            let mut clipped = 0usize;
+            let mut grad_sum = 0.0f64;
+            let mut grad_cnt = 0usize;
+            let first_y = if y_start <= 1 {
+                1
+            } else {
+                let rem = (y_start - 1) % step;
+                if rem == 0 { y_start } else { y_start + (step - rem) }
+            };
+            let end_y = y_end.min(h - 1);
+            let mut y = first_y;
+            while y < end_y {
+                let row = &s[y * stride..(y + 1) * stride];
+                let prev = &s[(y - 1) * stride..y * stride];
+                let next = &s[(y + 1) * stride..(y + 2) * stride];
+                for x in (1..w - 1).step_by(step) {
+                    let o = x * ch;
+                    let v = if ch == 1 {
+                        to_f32(row[o])
+                    } else {
+                        (to_f32(row[o]) + to_f32(row[o + 1]) + to_f32(row[o + 2])) * (1.0 / 3.0)
+                    };
+                    if v < mn { mn = v; }
+                    if v > mx { mx = v; }
+                    sum += f64::from(v);
+                    let is_clip = if ch == 1 {
+                        v >= clip_thr
+                    } else {
+                        to_f32(row[o]).max(to_f32(row[o + 1])).max(to_f32(row[o + 2])) >= clip_thr
+                    };
+                    if is_clip { clipped += 1; }
+                    let (l, r, u, d) = if ch == 1 {
+                        (to_f32(row[o - 1]), to_f32(row[o + 1]), to_f32(prev[o]), to_f32(next[o]))
+                    } else {
+                        (to_f32(row[o - 2]), to_f32(row[o + 4]), to_f32(prev[o + 1]), to_f32(next[o + 1]))
+                    };
+                    let gx = r - l;
+                    let gy = d - u;
+                    grad_sum += f64::from(gx * gx + gy * gy);
+                    grad_cnt += 1;
+                }
+                y += step;
             }
-        }
+            (mn, mx, sum, clipped, grad_sum, grad_cnt)
+        };
+
+        let threads = crate::parallel_threads(h, w * h, 131_072);
+        let (mn, mx, sum, clipped, grad_sum, grad_cnt) = if threads > 1 {
+            let rows_per = (h - 2).div_ceil(threads).max(1);
+            let parts: Vec<_> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for t in 0..threads {
+                    let y0 = 1 + t * rows_per;
+                    if y0 >= h - 1 {
+                        break;
+                    }
+                    let y1 = (y0 + rows_per).min(h - 1);
+                    handles.push(scope.spawn(move || scan_range(y0, y1)));
+                }
+                handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+            });
+            let mut res = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize, 0.0f64, 0usize);
+            for p in parts {
+                if p.0 < res.0 { res.0 = p.0; }
+                if p.1 > res.1 { res.1 = p.1; }
+                res.2 += p.2;
+                res.3 += p.3;
+                res.4 += p.4;
+                res.5 += p.5;
+            }
+            res
+        } else {
+            scan_range(1, h - 1)
+        };
         let cnt = grad_cnt.max(1) as f64;
         [
             if mn.is_finite() { mn } else { 0.0 },

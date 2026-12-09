@@ -132,34 +132,51 @@ def correct_defect_pixels(
     *,
     abs_thr_10bit: float = 12.0,
     rel_thr: float = 0.30,
+    keep_u16: bool = False,
     out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int] | None:
-    """Correct hot/cold and static defect pixels on a 2D Bayer plane, returning (float32, n_fixed) or None."""
+    """Correct hot/cold and static defect pixels on a 2D Bayer plane, returning (array, n_fixed) or None."""
     import numpy as np
 
     if plane is None or getattr(plane, "ndim", 0) != 2:
         return None
-    use_u16 = plane.dtype == np.uint16
-    fn_name = "mars_isp_dpc_u16_to_f32_v1" if use_u16 else "mars_isp_dpc_v1"
+    use_u16_out = plane.dtype == np.uint16 and (keep_u16 or (out is not None and out.dtype == np.uint16))
+    use_u16_in = plane.dtype == np.uint16
+    if use_u16_out:
+        fn_name = "mars_isp_dpc_u16_v1"
+        target_dtype = np.dtype("uint16")
+    elif use_u16_in:
+        fn_name = "mars_isp_dpc_u16_to_f32_v1"
+        target_dtype = np.dtype("float32")
+    else:
+        fn_name = "mars_isp_dpc_v1"
+        target_dtype = np.dtype("float32")
     native = _isp_function(
         fn_name,
         (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
     )
+    if native is None and use_u16_out:
+        fn_name = "mars_isp_dpc_u16_to_f32_v1"
+        target_dtype = np.dtype("float32")
+        native = _isp_function(
+            fn_name,
+            (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
+        )
     if native is None:
         return None
-    src = np.require(plane, dtype=np.uint16 if use_u16 else np.float32, requirements=["C", "A"])
+    src = np.require(plane, dtype=np.uint16 if use_u16_in else np.float32, requirements=["C", "A"])
     h, w = src.shape
     if h == 0 or w == 0:
         return src.copy(), 0
     if (
         out is None
         or out.shape != (h, w)
-        or out.dtype != np.dtype("float32")
+        or out.dtype != target_dtype
         or not out.flags.c_contiguous
         or not out.flags.writeable
         or np.shares_memory(src, out)
     ):
-        dst = np.empty((h, w), dtype=np.float32)
+        dst = np.empty((h, w), dtype=target_dtype)
     else:
         dst = out
     dys_ptr = dxs_ptr = None

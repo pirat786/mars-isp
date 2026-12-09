@@ -1,6 +1,8 @@
 //! Parallel baseline JPEG encoder (ITU-T T.81) with DRI/RST strips.
+#[cfg(not(target_os = "linux"))]
 use core::ffi::{c_int, c_void};
 
+#[cfg(not(target_os = "linux"))]
 pub type JpegVisitor = Option<unsafe extern "C" fn(data: *const u8, size: usize, context: *mut c_void)>;
 
 const ZIGZAG: [usize; 64] = [

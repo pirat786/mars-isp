@@ -21,11 +21,21 @@ def _step_hotpix(work, pipe: IspPipeline, _wl: float):
     return res if res is not None else work
 
 
-def _step_dpc(work, pipe: IspPipeline, wl: float):
-    res = ops.correct_defect_pixels(
-        work, wl, pipe.defect_map,
-        abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
-    )
+def _step_dpc(work, pipe: IspPipeline, wl: float, ws: IspWorkspace | None = None):
+    import numpy as np
+
+    if work.dtype == np.dtype("uint16"):
+        buf = ws.get_raw(work.shape, work.dtype) if ws is not None else None
+        res = ops.correct_defect_pixels(
+            work, wl, pipe.defect_map,
+            abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
+            keep_u16=True, out=buf,
+        )
+    else:
+        res = ops.correct_defect_pixels(
+            work, wl, pipe.defect_map,
+            abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
+        )
     return res[0] if res is not None else work
 
 
@@ -48,13 +58,17 @@ def _step_black_level(work, pipe: IspPipeline, wl: float):
     return res if res is not None else work
 
 
-def _step_chroma_nr(out, pipe: IspPipeline):
+def _step_chroma_nr(out, pipe: IspPipeline, ws: IspWorkspace | None = None):
+    buf = ws.get_post(out.shape, out.dtype) if ws is not None else None
+    if buf is not None and buf is out:
+        buf = None
     res = ops.denoise_chroma(
         out,
         strength=int(pipe.chroma_nr_strength),
         gray_floor=pipe.chroma_gray_floor,
         gray_y_lo=float(pipe.chroma_gray_y_lo),
         gray_y_span=float(pipe.chroma_gray_y_span),
+        out=buf,
     )
     return res if res is not None else out
 
@@ -77,10 +91,13 @@ def _step_mask_ring(out, pipe: IspPipeline):
     return res if res is not None else out
 
 
-def _step_flip(out, pipe: IspPipeline):
+def _step_flip(out, pipe: IspPipeline, ws: IspWorkspace | None = None):
     if not (pipe.hflip or pipe.vflip):
         return out
-    res = ops.flip_rgb(out, hflip=pipe.hflip, vflip=pipe.vflip)
+    buf = ws.get_post(out.shape, out.dtype) if ws is not None else None
+    if buf is not None and buf is out:
+        buf = None
+    res = ops.flip_rgb(out, hflip=pipe.hflip, vflip=pipe.vflip, out=buf)
     return res if res is not None else out
 
 
@@ -133,34 +150,40 @@ class IspWorkspace:
     """Reusable preallocated buffers for single-thread zero-alloc IspPipeline execution across frame series."""
 
     def __init__(self) -> None:
+        self._raw: Any = None
         self._demosaic: Any = None
         self._out: Any = None
+        self._post: Any = None
 
-    def get_demosaic(self, shape: tuple[int, ...], dtype: Any):
+    @staticmethod
+    def _alloc_or_reuse(buf: Any, shape: tuple[int, ...], dtype: Any):
         import numpy as np
 
         if (
-            self._demosaic is None
-            or self._demosaic.shape != shape
-            or self._demosaic.dtype != dtype
-            or not self._demosaic.flags.c_contiguous
-            or not self._demosaic.flags.writeable
+            buf is None
+            or buf.shape != shape
+            or buf.dtype != dtype
+            or not buf.flags.c_contiguous
+            or not buf.flags.writeable
         ):
-            self._demosaic = np.empty(shape, dtype=dtype)
+            return np.empty(shape, dtype=dtype)
+        return buf
+
+    def get_raw(self, shape: tuple[int, ...], dtype: Any):
+        self._raw = self._alloc_or_reuse(self._raw, shape, dtype)
+        return self._raw
+
+    def get_demosaic(self, shape: tuple[int, ...], dtype: Any):
+        self._demosaic = self._alloc_or_reuse(self._demosaic, shape, dtype)
         return self._demosaic
 
     def get_out(self, shape: tuple[int, ...], dtype: Any):
-        import numpy as np
-
-        if (
-            self._out is None
-            or self._out.shape != shape
-            or self._out.dtype != dtype
-            or not self._out.flags.c_contiguous
-            or not self._out.flags.writeable
-        ):
-            self._out = np.empty(shape, dtype=dtype)
+        self._out = self._alloc_or_reuse(self._out, shape, dtype)
         return self._out
+
+    def get_post(self, shape: tuple[int, ...], dtype: Any):
+        self._post = self._alloc_or_reuse(self._post, shape, dtype)
+        return self._post
 
 
 def available_steps() -> dict[str, tuple[str, ...]]:
@@ -302,7 +325,10 @@ class IspPipeline:
         wl = float(white_level)
 
         for step in self.raw_steps:
-            work = RAW_STEPS[step](work, self, wl)
+            if step == "dpc":
+                work = _step_dpc(work, self, wl, workspace)
+            else:
+                work = RAW_STEPS[step](work, self, wl)
 
         if self.black_level_pct > 0.0 and "black_level" not in self.raw_steps:
             work = _step_black_level(work, self, wl)
@@ -376,6 +402,11 @@ class IspPipeline:
             out = np.ascontiguousarray(self.post_hook(out))
 
         for step in self.post_steps:
-            out = POST_STEPS[step](out, self)
+            if step == "chroma_nr":
+                out = _step_chroma_nr(out, self, workspace)
+            elif step == "flip":
+                out = _step_flip(out, self, workspace)
+            else:
+                out = POST_STEPS[step](out, self)
 
         return out

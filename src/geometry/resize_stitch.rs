@@ -251,6 +251,71 @@ pub unsafe extern "C" fn mars_isp_resize_v1(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn row_sad_avx2(a: &[u8], b: &[u8], len: usize) -> u64 {
+    use core::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        unsafe {
+            let va = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
+        }
+        i += 32;
+    }
+    let mut lanes = [0u64; 4];
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc) };
+    let mut sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for k in i..len {
+        sum += u64::from(a[k].abs_diff(b[k]));
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn row_sad_neon(a: &[u8], b: &[u8], len: usize) -> u64 {
+    use core::arch::aarch64::*;
+    let mut acc = unsafe { vdupq_n_u64(0) };
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let va = vld1q_u8(a.as_ptr().add(i));
+            let vb = vld1q_u8(b.as_ptr().add(i));
+            let diff = vabdq_u8(va, vb);
+            let s16 = vpaddlq_u8(diff);
+            let s32 = vpaddlq_u16(s16);
+            acc = vpadalq_u32(acc, s32);
+        }
+        i += 16;
+    }
+    let mut sum = unsafe { vgetq_lane_u64::<0>(acc) + vgetq_lane_u64::<1>(acc) };
+    for k in i..len {
+        sum += u64::from(a[k].abs_diff(b[k]));
+    }
+    sum
+}
+
+#[inline(always)]
+fn row_sad_u8(a: &[u8], b: &[u8], len: usize, use_avx2: bool) -> u64 {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    if use_avx2 && len >= 32 {
+        return unsafe { row_sad_avx2(a, b, len) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let _ = use_avx2;
+        return unsafe { row_sad_neon(a, b, len) };
+    }
+    let _ = use_avx2;
+    let mut sum = 0u64;
+    for k in 0..len {
+        sum += u64::from(a[k].abs_diff(b[k]));
+    }
+    sum
+}
+
 /// Coarse-to-fine SAD overlap aligner for two `u8` frames (1ch or 3ch), ported from `corestitch`.
 /// Returns `(dx, dy, confidence)` in `out_*`.
 ///
@@ -284,6 +349,10 @@ pub unsafe extern "C" fn mars_isp_align_sad_v1(
     let min_ov = min_overlap_x.max(1).min(max_ov);
     let step = stride_step.max(1);
     let dy_lim = max_dy.max(0);
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+    let use_avx2 = false;
 
     let eval_sad = |ov: usize, dy: i32| -> f32 {
         let ax0 = aw - ov;
@@ -294,48 +363,103 @@ pub unsafe extern "C" fn mars_isp_align_sad_v1(
         }
         let mut sum = 0u64;
         let mut cnt = 0u64;
-        for y in (y_start..y_end).step_by(step) {
-            let by = (y as i32 + dy) as usize;
-            let ar = &a_slice[(y * aw + ax0) * channels..];
-            let br = &b_slice[(by * bw) * channels..];
-            for x in (0..ov).step_by(step) {
-                let o = x * channels;
-                for c in 0..channels {
-                    sum += u64::from(ar[o + c].abs_diff(br[o + c]));
+        if step == 1 {
+            let row_bytes = ov * channels;
+            for y in y_start..y_end {
+                let by = (y as i32 + dy) as usize;
+                let ar = &a_slice[(y * aw + ax0) * channels..];
+                let br = &b_slice[(by * bw) * channels..];
+                sum += row_sad_u8(ar, br, row_bytes, use_avx2);
+                cnt += row_bytes as u64;
+            }
+        } else {
+            for y in (y_start..y_end).step_by(step) {
+                let by = (y as i32 + dy) as usize;
+                let ar = &a_slice[(y * aw + ax0) * channels..];
+                let br = &b_slice[(by * bw) * channels..];
+                for x in (0..ov).step_by(step) {
+                    let o = x * channels;
+                    for c in 0..channels {
+                        sum += u64::from(ar[o + c].abs_diff(br[o + c]));
+                    }
+                    cnt += channels as u64;
                 }
-                cnt += channels as u64;
             }
         }
         if cnt == 0 { f32::INFINITY } else { sum as f32 / cnt as f32 }
     };
 
-    let mut best_ov = min_ov;
-    let mut best_dy = 0i32;
-    let mut best_sad = f32::INFINITY;
+    let eval_candidates = |cands: &[(usize, i32)]| -> (usize, i32, f32) {
+        #[cfg(not(target_os = "android"))]
+        let threads = crate::resolve_max_threads().min(cands.len()).max(1);
+        #[cfg(target_os = "android")]
+        let threads = 1usize;
+        if threads > 1 && cands.len() >= 16 {
+            let chunk = cands.len().div_ceil(threads);
+            let parts: Vec<(usize, usize, i32, f32)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for (t_idx, sub) in cands.chunks(chunk).enumerate() {
+                    let base = t_idx * chunk;
+                    handles.push(scope.spawn(move || {
+                        let mut b_idx = usize::MAX;
+                        let mut b_ov = min_ov;
+                        let mut b_dy = 0i32;
+                        let mut b_sad = f32::INFINITY;
+                        for (i, &(ov, dy)) in sub.iter().enumerate() {
+                            let s = eval_sad(ov, dy);
+                            if s < b_sad {
+                                b_sad = s;
+                                b_ov = ov;
+                                b_dy = dy;
+                                b_idx = base + i;
+                            }
+                        }
+                        (b_idx, b_ov, b_dy, b_sad)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut best = (usize::MAX, min_ov, 0i32, f32::INFINITY);
+            for cand in parts {
+                if cand.3 < best.3 || (cand.3 == best.3 && cand.0 < best.0) {
+                    best = cand;
+                }
+            }
+            (best.1, best.2, best.3)
+        } else {
+            let mut b_ov = min_ov;
+            let mut b_dy = 0i32;
+            let mut b_sad = f32::INFINITY;
+            for &(ov, dy) in cands {
+                let s = eval_sad(ov, dy);
+                if s < b_sad {
+                    b_sad = s;
+                    b_ov = ov;
+                    b_dy = dy;
+                }
+            }
+            (b_ov, b_dy, b_sad)
+        }
+    };
+
     let coarse_step = if max_ov - min_ov > 48 { 4 } else { 1 };
+    let mut coarse_cands = Vec::new();
     for ov in (min_ov..=max_ov).step_by(coarse_step) {
         for dy in -dy_lim..=dy_lim {
-            let sad = eval_sad(ov, dy);
-            if sad < best_sad {
-                best_sad = sad;
-                best_ov = ov;
-                best_dy = dy;
-            }
+            coarse_cands.push((ov, dy));
         }
     }
+    let (mut best_ov, mut best_dy, mut best_sad) = eval_candidates(&coarse_cands);
     if coarse_step > 1 {
         let lo = best_ov.saturating_sub(coarse_step).max(min_ov);
         let hi = (best_ov + coarse_step).min(max_ov);
+        let mut fine_cands = Vec::new();
         for ov in lo..=hi {
             for dy in -dy_lim..=dy_lim {
-                let sad = eval_sad(ov, dy);
-                if sad < best_sad {
-                    best_sad = sad;
-                    best_ov = ov;
-                    best_dy = dy;
-                }
+                fine_cands.push((ov, dy));
             }
         }
+        (best_ov, best_dy, best_sad) = eval_candidates(&fine_cands);
     }
     let conf = if best_sad.is_finite() { (1.0 - best_sad / 255.0).clamp(0.0, 1.0) } else { 0.0 };
     unsafe {
