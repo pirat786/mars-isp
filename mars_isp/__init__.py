@@ -62,6 +62,13 @@ from mars_isp.ops import (
     unpack_mono10,
 )
 from mars_isp.dng import write_dng
+from mars_isp.optics import (
+    build_borehole_unwrap_maps,
+    build_borehole_wall_maps,
+    build_fisheye_undistort_maps,
+    rho_per_focal,
+    theta_from_rho_per_focal,
+)
 from mars_isp.gentl import (
     GentlAravis,
     GentlBuffer,
@@ -110,4 +117,6 @@ __all__ = [
     "RawStacker", "build_defect_map", "load_defect_map", "write_dng",
     "LatestFramePipeline", "PlanePool", "acquire_stream_plane", "copy_stream_plane", "release_stream_plane",
     "parse_stream_roi", "flip_roi_norm", "crop_roi", "crop_roi_with_norm", "embed_jpeg_roi_tag", "extract_jpeg_roi_tag",
+    "rho_per_focal", "theta_from_rho_per_focal",
+    "build_fisheye_undistort_maps", "build_borehole_unwrap_maps", "build_borehole_wall_maps",
 ]
