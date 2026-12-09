@@ -155,7 +155,7 @@ def info() -> dict[str, object]:
     abi_fn = _isp_function("mars_isp_abi_version", (), ctypes.c_uint32)
     abi = int(abi_fn()) if abi_fn is not None else 0
     return {
-        "version": "0.7.0",
+        "version": "0.8.0",
         "abi_version": abi,
         "available": lib is not None,
         "library_path": _LOADED_LIB_PATH,
