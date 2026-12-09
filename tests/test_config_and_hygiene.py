@@ -6,7 +6,7 @@ import mars_isp
 
 
 def test_version_info_threads_and_simd():
-    assert mars_isp.__version__ == "0.8.0"
+    assert mars_isp.__version__ == "0.8.1"
     assert mars_isp.abi_version() >= 4
     caps = mars_isp.simd_caps()
     assert set(caps) == {"avx2", "neon"}

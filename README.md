@@ -74,6 +74,32 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 > - **Specialized kernels**: Fixed-size branchless sorting networks (8/9-element medians) and SIMD `fast_exp_neg` replace general-purpose OpenCV routines.
 > - **Zero Python/NumPy overhead** across multi-threaded row bands.
 
+#### 3. Pipeline, Zero-Alloc `uint16` & Geometry Benchmarks (`v0.8.1`, `tests/bench_mars_isp.py`, Desktop `x86_64`)
+
+Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`):
+
+| Operation | Median | Min – Max | Notes |
+| :--- | :--- | :--- | :--- |
+| **`black_level` (`uint16`)** | **2.11 ms** | 1.95 – 2.84 ms | Native AVX2 + MT |
+| **`auto_wb_lift` (`uint16` zero-alloc vs `float32`)** | **0.68 ms** *(vs 0.83 ms)* | 0.64 – 1.06 ms | Direct `u16` path, no `f32` cast |
+| **`finish_still_rgb` (`uint16→uint8` vs `float32→uint8`)** | **14.28 ms** *(vs 40.87 ms)* | 14.00 – 14.53 ms | **2.86× faster**, fused WB + CCM + LUT |
+| **`IspPipeline.run` (`uint16` + `IspWorkspace`)** | **137.60 ms** | 129.00 – 138.34 ms | Full zero-alloc Bayer→sRGB pipeline |
+| **`frame_stats` (`uint16`)** | **1.88 ms** | 1.81 – 2.27 ms | Single-pass histogram / exposure stats |
+| **`remap` (`uint8`, fast Q8)** | **34.25 ms** | 32.28 – 35.10 ms | Fixed-point Q8 bilinear warp |
+| **`polar_unwrap` (`4096×1400` `uint8`, fast Q8)** | **14.73 ms** | 14.57 – 16.86 ms | Borehole 360° fisheye unwrap |
+| **`resize` (`20 MP → 1080p` `uint8`)** | **5.78 ms** | 5.76 – 5.96 ms | Parallel SIMD bilinear downsample |
+
+### Tests & Benchmarks
+
+- **Rust unit tests:** `cargo test --locked`
+- **Python test suite:** `python -m pytest tests -q` (`23 passed, 1 skipped` on Windows; Aravis capture tests run on Linux with `MARS_ISP_TEST_FAKE_ARAVIS=1`):
+  - `tests/test_pipeline.py` — demosaicing (`ea`, `malvar5x5`, `rcd`, `ahd`), Bayer filters, `finish_still_rgb`, `IspPipeline`, `IspWorkspace`, PNG/JPEG/DNG encoding, `RawStacker`
+  - `tests/test_optics.py` — `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`, fisheye & borehole 360° map builders
+  - `tests/test_extensions.py` — `defringe`, `denoise_chroma`, `auto_wb_lift`, `neutralize_clipped`, `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`
+  - `tests/test_config_and_hygiene.py` — `__version__`, `abi_version()`, `simd_caps()`, `set_num_threads()`, ABI v4 config structs
+  - `tests/test_aravis.py` — Linux `libaravis-0.8` discovery and capture
+- **20 MP Performance Benchmark:** `python tests/bench_mars_isp.py`
+
 ---
 
 ## Русский
@@ -141,6 +167,32 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 | **Демозаика RCD** | 262.3 мс | **249.8 мс** | **1.05×** |
 | **Демозаика Edge-Aware 3×3** | 27.0 мс | **25.7 мс** | ~1.0× *(NEON уже был)* |
 
+#### 3. Замеры конвейера, zero-alloc `uint16` и геометрии (`v0.8.1`, `tests/bench_mars_isp.py`, ПК `x86_64`)
+
+Кадр `5472×3648` (`19.96 Мп`), ABI v4 (`python tests/bench_mars_isp.py`):
+
+| Операция | Медиана | Min – Max | Примечание |
+| :--- | :--- | :--- | :--- |
+| **`black_level` (`uint16`)** | **2.11 мс** | 1.95 – 2.84 мс | Нативный AVX2 + MT |
+| **`auto_wb_lift` (`uint16` zero-alloc vs `float32`)** | **0.68 мс** *(было 0.83 мс)* | 0.64 – 1.06 мс | Прямой путь по `u16` без перевода в `f32` |
+| **`finish_still_rgb` (`uint16→uint8` vs `float32→uint8`)** | **14.28 мс** *(было 40.87 мс)* | 14.00 – 14.53 мс | **В 2.86× быстрее**, fused WB + CCM + LUT |
+| **`IspPipeline.run` (`uint16` + `IspWorkspace`)** | **137.60 мс** | 129.00 – 138.34 мс | Полный zero-alloc конвейер Bayer→sRGB |
+| **`frame_stats` (`uint16`)** | **1.88 мс** | 1.81 – 2.27 мс | Однопроходная статистика кадра |
+| **`remap` (`uint8`, fast Q8)** | **34.25 мс** | 32.28 – 35.10 мс | Билинейный warp на фиксированной точке Q8 |
+| **`polar_unwrap` (`4096×1400` `uint8`, fast Q8)** | **14.73 мс** | 14.57 – 16.86 мс | Скважинная развёртка fisheye 360° |
+| **`resize` (`20 Мп → 1080p` `uint8`)** | **5.78 мс** | 5.76 – 5.96 мс | Параллельный SIMD-даунсэмплинг |
+
+### Тесты и бенчмарки
+
+- **Unit-тесты Rust:** `cargo test --locked`
+- **Тесты Python:** `python -m pytest tests -q` (`23 passed, 1 skipped` на Windows; тесты Aravis на Linux запускаются с `MARS_ISP_TEST_FAKE_ARAVIS=1`):
+  - `tests/test_pipeline.py` — демозаика (`ea`, `malvar5x5`, `rcd`, `ahd`), фильтры Bayer, `finish_still_rgb`, `IspPipeline`, `IspWorkspace`, кодирование PNG/JPEG/DNG, `RawStacker`
+  - `tests/test_optics.py` — `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`, построители карт fisheye и развёртки 360°
+  - `tests/test_extensions.py` — `defringe`, `denoise_chroma`, `auto_wb_lift`, `neutralize_clipped`, `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`
+  - `tests/test_config_and_hygiene.py` — `__version__`, `abi_version()`, `simd_caps()`, `set_num_threads()`, структуры конфигурации ABI v4
+  - `tests/test_aravis.py` — обнаружение и захват через `libaravis-0.8` на Linux
+- **Бенчмарк 20 Мп:** `python tests/bench_mars_isp.py`
+
 ---
 
 ## Установка (1 команда через `pip`)
@@ -149,15 +201,15 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 
 - **Windows (x86_64):**
   ```powershell
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.0/mars_isp-0.8.0-py3-none-win_amd64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.1/mars_isp-0.8.1-py3-none-win_amd64.whl
   ```
 - **Linux (x86_64):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.0/mars_isp-0.8.0-py3-none-manylinux_2_17_x86_64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.1/mars_isp-0.8.1-py3-none-manylinux_2_17_x86_64.whl
   ```
 - **Raspberry Pi / Linux (ARM64, `aarch64`):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.0/mars_isp-0.8.0-py3-none-manylinux_2_31_aarch64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.1/mars_isp-0.8.1-py3-none-manylinux_2_31_aarch64.whl
   ```
 
 Проверка после установки:
@@ -165,7 +217,7 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 ```python
 import mars_isp
 
-print(mars_isp.__version__)    # "0.8.0"
+print(mars_isp.__version__)    # "0.8.1"
 print(mars_isp.available())    # True
 print(mars_isp.abi_version())  # версия C ABI (4)
 print(mars_isp.info())         # версия, ABI, путь к библиотеке, потоки, SIMD (AVX2/NEON)
