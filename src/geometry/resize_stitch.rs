@@ -499,10 +499,9 @@ pub unsafe extern "C" fn mars_isp_blend_feather_v1(
     let l_slice = unsafe { core::slice::from_raw_parts(left, lw * lh * channels) };
     let r_slice = unsafe { core::slice::from_raw_parts(right, rw * rh * channels) };
     let d_slice = unsafe { core::slice::from_raw_parts_mut(dst, dw * dh * channels) };
-    d_slice.fill(0);
 
     let overlap = lw.saturating_sub(dx).min(rw);
-    let mut weights = Vec::with_capacity(overlap);
+    let mut weights_q12: Vec<u16> = Vec::with_capacity(overlap);
     for i in 0..overlap {
         let t = (i as f32 + 0.5) / overlap.max(1) as f32;
         let w = if cosine != 0 {
@@ -510,40 +509,49 @@ pub unsafe extern "C" fn mars_isp_blend_feather_v1(
         } else {
             t
         };
-        weights.push(w);
+        weights_q12.push((w * 4096.0).round().clamp(0.0, 4096.0) as u16);
     }
 
-    for y in 0..lh.min(dh) {
-        let copy_w = lw.min(dw) * channels;
-        d_slice[y * dw * channels..y * dw * channels + copy_w]
-            .copy_from_slice(&l_slice[y * lw * channels..y * lw * channels + copy_w]);
-    }
-    for ry in 0..rh {
-        let out_y = ry as i32 + dy;
-        if out_y < 0 || out_y >= dh as i32 {
-            continue;
-        }
-        let oy = out_y as usize;
-        let r_row = &r_slice[ry * rw * channels..(ry + 1) * rw * channels];
-        let d_row = &mut d_slice[oy * dw * channels..(oy + 1) * dw * channels];
-        let max_rx = rw.min(dw.saturating_sub(dx));
-        for rx in 0..max_rx {
-            let ox = dx + rx;
-            if rx < overlap && oy < lh {
-                let w = weights[rx];
-                let iw = 1.0 - w;
-                for c in 0..channels {
-                    let lv = f32::from(d_row[ox * channels + c]);
-                    let rv = f32::from(r_row[rx * channels + c]);
-                    d_row[ox * channels + c] = (lv * iw + rv * w).round().clamp(0.0, 255.0) as u8;
+    let d_stride = dw * channels;
+    let l_copy_len = lw.min(dw) * channels;
+    let max_rx = rw.min(dw.saturating_sub(dx));
+    crate::parallel_rows_mut(d_slice, d_stride, dh, dw * dh, 65_536, |y0, d_chunk| {
+        for (row_off, d_row) in d_chunk.chunks_exact_mut(d_stride).enumerate() {
+            let oy = y0 + row_off;
+            if oy < lh {
+                d_row[..l_copy_len].copy_from_slice(&l_slice[oy * lw * channels..oy * lw * channels + l_copy_len]);
+                if l_copy_len < d_stride {
+                    d_row[l_copy_len..].fill(0);
                 }
             } else {
+                d_row.fill(0);
+            }
+            let ry_i = oy as i32 - dy;
+            if ry_i < 0 || ry_i >= rh as i32 || max_rx == 0 {
+                continue;
+            }
+            let r_row = &r_slice[ry_i as usize * rw * channels..(ry_i as usize + 1) * rw * channels];
+            let ov_end = if oy < lh { overlap.min(max_rx) } else { 0 };
+            for rx in 0..ov_end {
+                let w = u32::from(weights_q12[rx]);
+                let iw = 4096 - w;
+                let d_off = (dx + rx) * channels;
+                let r_off = rx * channels;
                 for c in 0..channels {
-                    d_row[ox * channels + c] = r_row[rx * channels + c];
+                    let lv = u32::from(d_row[d_off + c]);
+                    let rv = u32::from(r_row[r_off + c]);
+                    d_row[d_off + c] = ((lv * iw + rv * w + 2048) >> 12) as u8;
                 }
             }
+            if ov_end < max_rx {
+                let d_start = (dx + ov_end) * channels;
+                let d_end = (dx + max_rx) * channels;
+                let r_start = ov_end * channels;
+                let r_end = max_rx * channels;
+                d_row[d_start..d_end].copy_from_slice(&r_row[r_start..r_end]);
+            }
         }
-    }
+    });
     0
 }
 

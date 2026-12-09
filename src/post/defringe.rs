@@ -7,7 +7,7 @@ const DEFRINGE_CONTRAST_HI: f32 = 0.30;
 const DEFRINGE_BRIGHT_LO: f32 = 0.35;
 const DEFRINGE_BRIGHT_SPAN: f32 = 0.20;
 const DEFRINGE_SOBEL_GAIN: f32 = 4.0;
-const DEFRINGE_BAND_ROWS: usize = 256;
+const DEFRINGE_BAND_ROWS: usize = 48;
 const DEFRINGE_LUMA_SHIFT: f32 = 0.704;
 const DEFRINGE_MAX_FRAC: f32 = 0.12;
 
@@ -516,7 +516,7 @@ fn process_defringe_band(
 }
 
 fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
-    let sub_rows = (y1_band - y0_band).max(1);
+    let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
     let pad = 8usize;
     let total_rows = local_src.len() / (width * 3);
     let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
@@ -562,7 +562,7 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
 }
 
 fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
-    let sub_rows = (y1_band - y0_band).max(1);
+    let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
     let pad = 8usize;
     let total_rows = local_src.len() / (width * 3);
     let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
