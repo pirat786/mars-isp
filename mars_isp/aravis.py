@@ -62,6 +62,16 @@ class _AravisControls(ctypes.Structure):
     _fields_ = [("exposure_mode", _C_TEXT), ("test_image", _C_TEXT), ("values", ctypes.c_double * 7)]
 
 
+class _AravisControlsV2(ctypes.Structure):
+    _fields_ = [
+        ("exposure_mode", _C_TEXT),
+        ("test_image", _C_TEXT),
+        ("values", ctypes.c_double * 7),
+        ("reverse_x", ctypes.c_int8),
+        ("reverse_y", ctypes.c_int8),
+    ]
+
+
 class _AravisFrameFormat(ctypes.Structure):
     _fields_ = [("name", ctypes.c_char * 64), ("kind", ctypes.c_uint8),
                 ("bits", ctypes.c_uint8), ("packing", ctypes.c_uint8)]
@@ -287,30 +297,47 @@ class AravisCamera:
 
     def apply_capture_controls(self, *, exposure_auto=None, shutter=None, gain=None,
                                test_image="off", brightness=None, contrast=None,
-                               saturation=None, sharpness=None, ev=None):
+                               saturation=None, sharpness=None, ev=None,
+                               reverse_x: bool | None = False, reverse_y: bool | None = False):
         """Apply the Mars exposure, gain and raw-capture controls."""
         mode = _aravis_text(exposure_auto.capitalize()) if exposure_auto is not None else None
         test_image = test_image or "off"
         pattern = "Off" if test_image == "off" else f"TestImage{test_image}"
         values = (shutter, gain, brightness, contrast, saturation, sharpness, ev)
-        controls = _AravisControls(mode, _aravis_text(pattern), (ctypes.c_double * 7)(
+        c_vals = (ctypes.c_double * 7)(
             *(float(value) if value is not None else float("nan") for value in values)
-        ))
+        )
+        lib = _native_lib()
+        if hasattr(lib, "mars_aravis_apply_controls_v2"):
+            rx = -1 if reverse_x is None else (1 if reverse_x else 0)
+            ry = -1 if reverse_y is None else (1 if reverse_y else 0)
+            controls = _AravisControlsV2(mode, _aravis_text(pattern), c_vals, rx, ry)
+            self._call("apply_controls_v2", (ctypes.POINTER(_AravisControlsV2),), ctypes.byref(controls))
+            return
+        controls = _AravisControls(mode, _aravis_text(pattern), c_vals)
         self._call("apply_controls", (ctypes.POINTER(_AravisControls),), ctypes.byref(controls))
 
-    def pick_capture_format(self, prefer_10bit=True):
+    def pick_capture_format(self, prefer_10bit=True, *, prefer_bits: int | None = None):
         """Return (kind, bits, packing, name), or None if no candidate is accepted."""
         if not self._pointer:
             raise AravisError("Camera is closed")
-        select = _aravis_function("pick_format", (_C_PTR, _C_INT, ctypes.POINTER(_AravisFrameFormat)))
         selected = _AravisFrameFormat()
-        status = select(self._pointer, bool(prefer_10bit), ctypes.byref(selected))
+        lib = _native_lib()
+        if prefer_bits is not None and hasattr(lib, "mars_aravis_pick_format_v2"):
+            select = _aravis_function("pick_format_v2", (_C_PTR, _C_INT, ctypes.POINTER(_AravisFrameFormat)))
+            status = select(self._pointer, int(prefer_bits), ctypes.byref(selected))
+            op = "pick_format_v2"
+        else:
+            select = _aravis_function("pick_format", (_C_PTR, _C_INT, ctypes.POINTER(_AravisFrameFormat)))
+            status = select(self._pointer, bool(prefer_10bit), ctypes.byref(selected))
+            op = "pick_format"
         if status == 1:
             return None
-        _aravis_check("pick_format", status)
-        return (("rggb", "bggr", "grbg", "gbrg", "rgb8", "bgr8")[selected.kind],
-                selected.bits, ("8", "16", "packed10")[selected.packing],
-                selected.name.decode("utf-8", errors="replace"))
+        _aravis_check(op, status)
+        kinds = ("rggb", "bggr", "grbg", "gbrg", "rgb8", "bgr8", "mono")
+        kind = kinds[selected.kind] if selected.kind < len(kinds) else "mono"
+        pack_name = ("8", "16", "packed10" if selected.bits <= 10 else "packed12")[selected.packing]
+        return (kind, selected.bits, pack_name, selected.name.decode("utf-8", errors="replace"))
 
     def apply_normalized_roi(self, roi):
         """Apply (x0, y0, x1, y1) and return its actual pixel region, or None."""

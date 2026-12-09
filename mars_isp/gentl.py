@@ -559,9 +559,27 @@ _KNOWN_CTI_DIRS = (
 )
 
 _CTI_MEMO: Optional[list[str]] = None
+_EXTRA_CTI_DIRS: list[str] = []
+
+
+def register_cti_dirs(*dirs: str) -> None:
+    """Register additional GenTL .cti search directories and clear the in-memory memo."""
+    global _CTI_MEMO
+    changed = False
+    for d in dirs:
+        if d and d not in _EXTRA_CTI_DIRS:
+            _EXTRA_CTI_DIRS.append(d)
+            changed = True
+    if changed:
+        _CTI_MEMO = None
 
 
 def _cti_cache_file() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("TMPDIR") or os.environ.get("TMP") or "/tmp"
+    return os.path.join(base, "mars_isp_u3v_cti.txt")
+
+
+def _legacy_cti_cache_file() -> str:
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("TMPDIR") or os.environ.get("TMP") or "/tmp"
     return os.path.join(base, "call_camera_u3v_cti.txt")
 
@@ -607,19 +625,20 @@ def _collect_cti_in_dir(folder: str, found: list[str], seen: set) -> None:
 
 
 def _load_cti_cache() -> list[str]:
-    path = _cti_cache_file()
-    try:
-        with open(path, encoding="utf-8") as fh:
-            lines = [ln.strip() for ln in fh if ln.strip()]
-    except OSError:
-        return []
-    existing = [p for p in lines if os.path.isfile(p)]
-    if not existing:
-        return []
-    filtered = prefer_usb_cti(existing)
-    if filtered != existing:
-        _save_cti_cache(filtered)
-    return filtered
+    for path in (_cti_cache_file(), _legacy_cti_cache_file()):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = [ln.strip() for ln in fh if ln.strip()]
+        except OSError:
+            continue
+        existing = [p for p in lines if os.path.isfile(p)]
+        if not existing:
+            continue
+        filtered = prefer_usb_cti(existing)
+        if filtered != existing or path != _cti_cache_file():
+            _save_cti_cache(filtered)
+        return filtered
+    return []
 
 
 def _save_cti_cache(paths: list[str]) -> None:
@@ -632,19 +651,23 @@ def _save_cti_cache(paths: list[str]) -> None:
         pass
 
 
-def discover_cti_files() -> list[str]:
+def discover_cti_files(*, extra_dirs: list[str] | tuple[str, ...] | None = None, reset_cache: bool = False) -> list[str]:
     """USB3/U3V GenTL producer. Без walk по Program Files и без GigE .cti."""
     global _CTI_MEMO
-    if _CTI_MEMO is not None:
+    if reset_cache:
+        _CTI_MEMO = None
+    if _CTI_MEMO is not None and not extra_dirs:
         return list(_CTI_MEMO)
-    cached = _load_cti_cache()
-    if cached:
-        _CTI_MEMO = cached
-        return list(cached)
+    if not reset_cache and not extra_dirs and not _EXTRA_CTI_DIRS:
+        cached = _load_cti_cache()
+        if cached:
+            _CTI_MEMO = cached
+            return list(cached)
 
     found: list[str] = []
     seen: set = set()
-    for root in list(_env_cti_dirs()) + list(_KNOWN_CTI_DIRS):
+    roots = list(_env_cti_dirs()) + list(extra_dirs or ()) + list(_EXTRA_CTI_DIRS) + list(_KNOWN_CTI_DIRS)
+    for root in roots:
         if not root:
             continue
         if os.path.isfile(root) and root.lower().endswith(".cti"):

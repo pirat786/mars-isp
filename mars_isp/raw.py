@@ -70,14 +70,21 @@ def load_defect_map(path: str, log=None):
         return None
 
 
-def build_defect_map(dark_plane, white_level: float = 1023.0, min_dn_10bit: float = 6.0):
+def build_defect_map(
+    dark_plane,
+    white_level: float = 1023.0,
+    min_dn_10bit: float = 6.0,
+    *,
+    sigma: float = 8.0,
+    ref_white_level: float = 1023.0,
+):
     """Build an ``N x 2`` ``(y, x)`` int32 hot-pixel coordinate map from a dark frame."""
     import numpy as np
 
     a = np.asarray(dark_plane).astype(np.float32)
-    scale = float(white_level) / 1023.0
+    scale = float(white_level) / max(float(ref_white_level), 1.0)
     med = float(np.median(a))
     mad = float(np.median(np.abs(a - med)))
-    thr = max(med + 8.0 * max(mad, scale), min_dn_10bit * scale)
+    thr = max(med + float(sigma) * max(mad, scale), float(min_dn_10bit) * scale)
     ys, xs = np.nonzero(a >= thr)
     return np.stack([ys, xs], axis=1).astype(np.int32)

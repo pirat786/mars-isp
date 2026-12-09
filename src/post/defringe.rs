@@ -2,14 +2,91 @@ use core::{mem::size_of, slice};
 use super::clamp_idx;
 use super::defringe_simd::*;
 
-pub(super) const DEFRINGE_CONTRAST_LO: f32 = 0.12;
+const DEFRINGE_CONTRAST_LO: f32 = 0.12;
 const DEFRINGE_CONTRAST_HI: f32 = 0.30;
-pub(super) const DEFRINGE_BRIGHT_LO: f32 = 0.35;
+const DEFRINGE_BRIGHT_LO: f32 = 0.35;
 const DEFRINGE_BRIGHT_SPAN: f32 = 0.20;
 const DEFRINGE_SOBEL_GAIN: f32 = 4.0;
 const DEFRINGE_BAND_ROWS: usize = 256;
 const DEFRINGE_LUMA_SHIFT: f32 = 0.704;
 const DEFRINGE_MAX_FRAC: f32 = 0.12;
+
+/// Configurable parameters for `mars_isp_defringe_v2`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DefringeConfig {
+    pub contrast_lo: f32,
+    pub contrast_hi: f32,
+    pub bright_lo: f32,
+    pub bright_span: f32,
+    pub sobel_gain: f32,
+    pub luma_shift: f32,
+    pub max_frac: f32,
+}
+
+impl Default for DefringeConfig {
+    fn default() -> Self {
+        Self {
+            contrast_lo: DEFRINGE_CONTRAST_LO,
+            contrast_hi: DEFRINGE_CONTRAST_HI,
+            bright_lo: DEFRINGE_BRIGHT_LO,
+            bright_span: DEFRINGE_BRIGHT_SPAN,
+            sobel_gain: DEFRINGE_SOBEL_GAIN,
+            luma_shift: DEFRINGE_LUMA_SHIFT,
+            max_frac: DEFRINGE_MAX_FRAC,
+        }
+    }
+}
+
+impl DefringeConfig {
+    fn sanitize(self) -> Self {
+        let d = Self::default();
+        let contrast_lo = if self.contrast_lo.is_finite() && self.contrast_lo >= 0.0 {
+            self.contrast_lo
+        } else {
+            d.contrast_lo
+        };
+        let contrast_hi = if self.contrast_hi.is_finite() && self.contrast_hi > contrast_lo {
+            self.contrast_hi
+        } else {
+            contrast_lo + (d.contrast_hi - d.contrast_lo)
+        };
+        let bright_lo = if self.bright_lo.is_finite() && self.bright_lo >= 0.0 {
+            self.bright_lo
+        } else {
+            d.bright_lo
+        };
+        let bright_span = if self.bright_span.is_finite() && self.bright_span > 0.0 {
+            self.bright_span
+        } else {
+            d.bright_span
+        };
+        let sobel_gain = if self.sobel_gain.is_finite() && self.sobel_gain > 0.0 {
+            self.sobel_gain
+        } else {
+            d.sobel_gain
+        };
+        let luma_shift = if self.luma_shift.is_finite() && self.luma_shift >= 0.0 {
+            self.luma_shift
+        } else {
+            d.luma_shift
+        };
+        let max_frac = if self.max_frac.is_finite() && self.max_frac > 0.0 {
+            self.max_frac
+        } else {
+            d.max_frac
+        };
+        Self {
+            contrast_lo,
+            contrast_hi,
+            bright_lo,
+            bright_span,
+            sobel_gain,
+            luma_shift,
+            max_frac,
+        }
+    }
+}
 
 
 struct DefringeScratch {
@@ -44,6 +121,7 @@ fn process_defringe_band(
     a: usize,
     top: f32,
     strength: f32,
+    cfg: DefringeConfig,
     sc: &mut DefringeScratch,
 ) -> bool {
     let n = bh * bw;
@@ -59,14 +137,14 @@ fn process_defringe_band(
             has_magenta = true;
         }
     }
-    if !has_magenta || max_lum < DEFRINGE_BRIGHT_LO * top {
+    if !has_magenta || max_lum < cfg.bright_lo * top {
         return false;
     }
 
     let edge = &mut sc.edge[..n];
     edge.fill(0.0);
-    let inv_gain = 1.0 / (DEFRINGE_SOBEL_GAIN * top);
-    let inv_span = 1.0 / (DEFRINGE_CONTRAST_HI - DEFRINGE_CONTRAST_LO);
+    let inv_gain = 1.0 / (cfg.sobel_gain * top);
+    let inv_span = 1.0 / (cfg.contrast_hi - cfg.contrast_lo);
     let mut any_edge = false;
 
     for y in 0..bh {
@@ -79,7 +157,7 @@ fn process_defringe_band(
         if bw > 2 {
             let mut gx = (rt[1] + 2.0 * rm[1] + rb[1]) - (rt[0] + 2.0 * rm[0] + rb[0]);
             let mut gy = (rb[0] + 2.0 * rb[0] + rb[1]) - (rt[0] + 2.0 * rt[0] + rt[1]);
-            let e0 = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+            let e0 = ((gx * gx + gy * gy).sqrt() * inv_gain - cfg.contrast_lo) * inv_span;
             if e0 > 0.0 {
                 any_edge = true;
                 e_row[0] = e0.min(1.0);
@@ -88,7 +166,7 @@ fn process_defringe_band(
             let mut x_tail = 1usize;
             #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
             if bw >= 10 && std::arch::is_x86_feature_detected!("avx2") {
-                let (xt, any) = unsafe { sobel_row_avx2(rt, rm, rb, e_row, bw, inv_gain, inv_span) };
+                let (xt, any) = unsafe { sobel_row_avx2(rt, rm, rb, e_row, bw, cfg.contrast_lo, inv_gain, inv_span) };
                 x_tail = xt;
                 if any {
                     any_edge = true;
@@ -96,7 +174,7 @@ fn process_defringe_band(
             }
             #[cfg(target_arch = "aarch64")]
             if bw >= 6 {
-                let (xt, any) = unsafe { sobel_row_neon(rt, rm, rb, e_row, bw, inv_gain, inv_span) };
+                let (xt, any) = unsafe { sobel_row_neon(rt, rm, rb, e_row, bw, cfg.contrast_lo, inv_gain, inv_span) };
                 x_tail = xt;
                 if any {
                     any_edge = true;
@@ -105,7 +183,7 @@ fn process_defringe_band(
             for x in x_tail..bw - 1 {
                 let gxx = (rt[x + 1] + 2.0 * rm[x + 1] + rb[x + 1]) - (rt[x - 1] + 2.0 * rm[x - 1] + rb[x - 1]);
                 let gyy = (rb[x - 1] + 2.0 * rb[x] + rb[x + 1]) - (rt[x - 1] + 2.0 * rt[x] + rt[x + 1]);
-                let e = ((gxx * gxx + gyy * gyy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+                let e = ((gxx * gxx + gyy * gyy).sqrt() * inv_gain - cfg.contrast_lo) * inv_span;
                 if e > 0.0 {
                     any_edge = true;
                     e_row[x] = e.min(1.0);
@@ -114,7 +192,7 @@ fn process_defringe_band(
             let lx = bw - 1;
             gx = (rt[lx] + 2.0 * rm[lx] + rb[lx]) - (rt[lx - 1] + 2.0 * rm[lx - 1] + rb[lx - 1]);
             gy = (rb[lx - 1] + 2.0 * rb[lx] + rb[lx]) - (rt[lx - 1] + 2.0 * rt[lx] + rt[lx]);
-            let el = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+            let el = ((gx * gx + gy * gy).sqrt() * inv_gain - cfg.contrast_lo) * inv_span;
             if el > 0.0 {
                 any_edge = true;
                 e_row[lx] = el.min(1.0);
@@ -125,7 +203,7 @@ fn process_defringe_band(
                 let xp = clamp_idx(x as isize + 1, bw);
                 let gx = (rt[xp] + 2.0 * rm[xp] + rb[xp]) - (rt[xm] + 2.0 * rm[xm] + rb[xm]);
                 let gy = (rb[xm] + 2.0 * rb[x] + rb[xp]) - (rt[xm] + 2.0 * rt[x] + rt[xp]);
-                let e = ((gx * gx + gy * gy).sqrt() * inv_gain - DEFRINGE_CONTRAST_LO) * inv_span;
+                let e = ((gx * gx + gy * gy).sqrt() * inv_gain - cfg.contrast_lo) * inv_span;
                 if e > 0.0 {
                     any_edge = true;
                     e_row[x] = e.min(1.0);
@@ -324,11 +402,11 @@ fn process_defringe_band(
         }
     }
 
-    let limit = DEFRINGE_MAX_FRAC * top;
+    let limit = cfg.max_frac * top;
     let inv_limit = 1.0 / limit;
-    let inv_bright_span = 1.0 / DEFRINGE_BRIGHT_SPAN;
+    let inv_bright_span = 1.0 / cfg.bright_span;
     let inv_top = 1.0 / top;
-    let scale_k = strength / (1.0 + DEFRINGE_LUMA_SHIFT);
+    let scale_k = strength / (1.0 + cfg.luma_shift);
 
     let m_buf = &sc.m_buf[..n];
     let tmp = &sc.hmax3[..n];
@@ -378,6 +456,7 @@ fn process_defringe_band(
                     s_row,
                     bw,
                     inv_top,
+                    cfg.bright_lo,
                     inv_bright_span,
                     limit,
                     inv_limit,
@@ -396,6 +475,7 @@ fn process_defringe_band(
                     s_row,
                     bw,
                     inv_top,
+                    cfg.bright_lo,
                     inv_bright_span,
                     limit,
                     inv_limit,
@@ -427,7 +507,7 @@ fn process_defringe_band(
                 .max(l6[x])
                 .max(l7[x])
                 .max(l8[x]);
-            let near_bright = ((mx_lum * inv_top - DEFRINGE_BRIGHT_LO) * inv_bright_span).clamp(0.0, 1.0);
+            let near_bright = ((mx_lum * inv_top - cfg.bright_lo) * inv_bright_span).clamp(0.0, 1.0);
             let weak = ((2.0 * limit - m) * inv_limit).clamp(0.0, 1.0);
             s_row[x] = scale_k * blur_e * near_bright * weak * m;
         }
@@ -435,7 +515,7 @@ fn process_defringe_band(
     true
 }
 
-fn defringe_band_u8(band_out: &mut [u8], full_src: &[u8], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32) {
+fn defringe_band_u8(band_out: &mut [u8], full_src: &[u8], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32, cfg: DefringeConfig) {
     let sub_rows = (y1_band - y0_band).max(1);
     let pad = 8usize;
     let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
@@ -462,13 +542,13 @@ fn defringe_band_u8(band_out: &mut [u8], full_src: &[u8], y0_band: usize, y1_ban
             sc.lum[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
             sc.m_buf[i] = (r + bl) * 0.5 - g;
         }
-        if process_defringe_band(width, bh, y0, y1, a, 255.0, strength, &mut sc) {
+        if process_defringe_band(width, bh, y0, y1, a, 255.0, strength, cfg, &mut sc) {
             let out_sub = &mut band_out[(y0 - y0_band) * stride..(y1 - y0_band) * stride];
             let shifts = &sc.shifts[..(y1 - y0) * width];
             for (px, &sh) in out_sub.chunks_exact_mut(3).zip(shifts.iter()) {
                 if sh > 0.0 {
                     let r = (px[0] as f32 - sh).clamp(0.0, 255.0);
-                    let g = (px[1] as f32 + DEFRINGE_LUMA_SHIFT * sh).clamp(0.0, 255.0);
+                    let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 255.0);
                     let bl = (px[2] as f32 - sh).clamp(0.0, 255.0);
                     px[0] = (r + 0.5) as u8;
                     px[1] = (g + 0.5) as u8;
@@ -480,7 +560,7 @@ fn defringe_band_u8(band_out: &mut [u8], full_src: &[u8], y0_band: usize, y1_ban
     }
 }
 
-fn defringe_band_u16(band_out: &mut [u16], full_src: &[u16], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32) {
+fn defringe_band_u16(band_out: &mut [u16], full_src: &[u16], y0_band: usize, y1_band: usize, width: usize, height: usize, strength: f32, cfg: DefringeConfig) {
     let sub_rows = (y1_band - y0_band).max(1);
     let pad = 8usize;
     let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
@@ -498,13 +578,13 @@ fn defringe_band_u16(band_out: &mut [u16], full_src: &[u16], y0_band: usize, y1_
             sc.lum[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
             sc.m_buf[i] = (r + bl) * 0.5 - g;
         }
-        if process_defringe_band(width, bh, y0, y1, a, 65535.0, strength, &mut sc) {
+        if process_defringe_band(width, bh, y0, y1, a, 65535.0, strength, cfg, &mut sc) {
             let out_sub = &mut band_out[(y0 - y0_band) * stride..(y1 - y0_band) * stride];
             let shifts = &sc.shifts[..(y1 - y0) * width];
             for (px, &sh) in out_sub.chunks_exact_mut(3).zip(shifts.iter()) {
                 if sh > 0.0 {
                     let r = (px[0] as f32 - sh).clamp(0.0, 65535.0);
-                    let g = (px[1] as f32 + DEFRINGE_LUMA_SHIFT * sh).clamp(0.0, 65535.0);
+                    let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 65535.0);
                     let bl = (px[2] as f32 - sh).clamp(0.0, 65535.0);
                     px[0] = (r + 0.5) as u16;
                     px[1] = (g + 0.5) as u16;
@@ -513,6 +593,93 @@ fn defringe_band_u16(band_out: &mut [u16], full_src: &[u16], y0_band: usize, y1_
             }
         }
         y0 = y1;
+    }
+}
+
+/// Suppress purple fringe along high-contrast edges in-place with configurable thresholds.
+///
+/// # Safety
+/// `rgb` must be valid, writable and aligned for `width * height * 3` samples.
+/// `cfg` may be null (uses defaults) or point to a valid `DefringeConfig`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_defringe_v2(
+    rgb: *mut u8,
+    width: usize,
+    height: usize,
+    strength: f32,
+    cfg: *const DefringeConfig,
+    sample_bytes: usize,
+) -> i32 {
+    if rgb.is_null() || !strength.is_finite() || strength < 0.0 {
+        return -1;
+    }
+    if strength == 0.0 || width == 0 || height == 0 {
+        return 0;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    let config = if cfg.is_null() {
+        DefringeConfig::default()
+    } else {
+        unsafe { *cfg }.sanitize()
+    };
+
+    let threads = crate::parallel_threads(height, pixels, 131_072);
+    let band_rows = if threads > 1 {
+        height.div_ceil(threads).max(64)
+    } else {
+        DEFRINGE_BAND_ROWS
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_defringe<T: Copy + Send + Sync>(
+        buf: &mut [T],
+        width: usize,
+        height: usize,
+        band_rows: usize,
+        pixels: usize,
+        strength: f32,
+        cfg: DefringeConfig,
+        band_fn: fn(&mut [T], &[T], usize, usize, usize, usize, f32, DefringeConfig),
+    ) {
+        let src_copy = buf.to_vec();
+        let stride = width * 3;
+        let band_bytes = band_rows * stride;
+        let num_bands = height.div_ceil(band_rows);
+        if num_bands > 1 && pixels >= 131_072 {
+            std::thread::scope(|scope| {
+                for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
+                    let y0 = b_idx * band_rows;
+                    let y1 = (y0 + band_rows).min(height);
+                    let src_ref = &src_copy;
+                    scope.spawn(move || band_fn(chunk, src_ref, y0, y1, width, height, strength, cfg));
+                }
+            });
+        } else {
+            for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
+                let y0 = b_idx * band_rows;
+                let y1 = (y0 + band_rows).min(height);
+                band_fn(chunk, &src_copy, y0, y1, width, height, strength, cfg);
+            }
+        }
+    }
+
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
+            run_defringe(buf, width, height, band_rows, pixels, strength, config, defringe_band_u8);
+            0
+        }
+        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
+            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
+            run_defringe(buf, width, height, band_rows, pixels, strength, config, defringe_band_u16);
+            0
+        }
+        _ => -1,
     }
 }
 
@@ -528,69 +695,6 @@ pub unsafe extern "C" fn mars_isp_defringe_v1(
     strength: f32,
     sample_bytes: usize,
 ) -> i32 {
-    if rgb.is_null() || !strength.is_finite() || strength < 0.0 {
-        return -1;
-    }
-    if strength == 0.0 || width == 0 || height == 0 {
-        return 0;
-    }
-    let Some(pixels) = width.checked_mul(height) else {
-        return -1;
-    };
-    let Some(samples) = pixels.checked_mul(3) else {
-        return -1;
-    };
-
-    let threads = crate::parallel_threads(height, pixels, 131_072);
-    let band_rows = if threads > 1 {
-        height.div_ceil(threads).max(64)
-    } else {
-        DEFRINGE_BAND_ROWS
-    };
-
-    fn run_defringe<T: Copy + Send + Sync>(
-        buf: &mut [T],
-        width: usize,
-        height: usize,
-        band_rows: usize,
-        pixels: usize,
-        strength: f32,
-        band_fn: fn(&mut [T], &[T], usize, usize, usize, usize, f32),
-    ) {
-        let src_copy = buf.to_vec();
-        let stride = width * 3;
-        let band_bytes = band_rows * stride;
-        let num_bands = height.div_ceil(band_rows);
-        if num_bands > 1 && pixels >= 131_072 {
-            std::thread::scope(|scope| {
-                for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                    let y0 = b_idx * band_rows;
-                    let y1 = (y0 + band_rows).min(height);
-                    let src_ref = &src_copy;
-                    scope.spawn(move || band_fn(chunk, src_ref, y0, y1, width, height, strength));
-                }
-            });
-        } else {
-            for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                let y0 = b_idx * band_rows;
-                let y1 = (y0 + band_rows).min(height);
-                band_fn(chunk, &src_copy, y0, y1, width, height, strength);
-            }
-        }
-    }
-
-    match sample_bytes {
-        1 if samples <= isize::MAX as usize => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
-            run_defringe(buf, width, height, band_rows, pixels, strength, defringe_band_u8);
-            0
-        }
-        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
-            run_defringe(buf, width, height, band_rows, pixels, strength, defringe_band_u16);
-            0
-        }
-        _ => -1,
-    }
+    unsafe { mars_isp_defringe_v2(rgb, width, height, strength, core::ptr::null(), sample_bytes) }
 }
 

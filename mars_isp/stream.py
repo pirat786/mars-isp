@@ -113,33 +113,32 @@ def extract_jpeg_roi_tag(jpeg: bytes) -> tuple[bool, tuple[float, float, float, 
 
 
 class PlanePool:
-    """Thread-safe pool of reusable 2D uint8 Bayer planes to avoid page-fault overhead."""
+    """Thread-safe pool of reusable contiguous ndarrays to avoid page-fault overhead."""
 
     def __init__(self, max_planes: int = 8):
         self._max_planes = max(1, int(max_planes))
         self._pool: list = []
         self._lock = threading.Lock()
 
-    def acquire(self, shape: tuple[int, int]):
+    def acquire(self, shape: tuple[int, ...], dtype="uint8"):
         import numpy as np
 
+        dt = np.dtype(dtype)
         with self._lock:
             for i, cand in enumerate(self._pool):
-                if cand.shape == shape:
+                if cand.shape == shape and cand.dtype == dt:
                     return self._pool.pop(i)
-        return np.empty(shape, dtype=np.uint8)
+        return np.empty(shape, dtype=dt)
 
     def copy(self, plane):
         import numpy as np
 
-        buf = self.acquire(tuple(plane.shape))
+        buf = self.acquire(tuple(plane.shape), dtype=plane.dtype)
         np.copyto(buf, plane)
         return buf
 
     def release(self, plane) -> None:
-        import numpy as np
-
-        if plane is None or getattr(plane, "ndim", 0) != 2 or plane.dtype != np.uint8:
+        if plane is None or getattr(plane, "ndim", 0) not in (2, 3) or not plane.flags.c_contiguous or not plane.flags.writeable:
             return
         with self._lock:
             if len(self._pool) < self._max_planes:
@@ -167,8 +166,9 @@ def release_stream_plane(plane) -> None:
 class LatestFramePipeline:
     """Bounded live encoding with latest-result delivery and no startup prefill."""
 
-    def __init__(self, encode, write, workers: int = 3):
+    def __init__(self, encode, write, workers: int = 3, *, close_timeout: float = 3.0):
         self._encode, self._write = encode, write
+        self._close_timeout = float(close_timeout)
         self._slots = threading.BoundedSemaphore(workers)
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mars-jpeg")
         self._condition = threading.Condition()
@@ -234,13 +234,13 @@ class LatestFramePipeline:
                     self._error = exc
                 return
 
-    def close(self):
+    def close(self, timeout: float | None = None):
         with self._condition:
             self._stopped = True
             self._ready = None
             self._condition.notify_all()
         self._pool.shutdown(wait=True, cancel_futures=True)
-        self._writer.join(timeout=3.0)
+        self._writer.join(timeout=self._close_timeout if timeout is None else float(timeout))
 
     def __enter__(self):
         return self

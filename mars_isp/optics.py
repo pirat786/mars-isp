@@ -161,6 +161,12 @@ def build_borehole_wall_maps(
     rho_wall: float,
     projection: str = "equisolid",
     fov_deg: float = 180.0,
+    *,
+    out_width: int | None = None,
+    out_height: int | None = None,
+    min_rho_ratio: float = 0.3,
+    max_theta_deg: float = 89.0,
+    z_step: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build (map_x, map_y) remap tables for depth-uniform cylindrical borehole wall unwrap."""
     import numpy as np
@@ -169,13 +175,16 @@ def build_borehole_wall_maps(
     proj = proj if proj in _WALL_PROJECTIONS else "equisolid"
     theta_max = math.radians(min(max(float(fov_deg), 10.0), 359.0) / 2.0)
     focal = float(rho_outer) / float(rho_per_focal(proj, theta_max))
-    rho_in = max(float(rho_inner), 0.3 * float(rho_outer))
+    rho_in = max(float(rho_inner), float(min_rho_ratio) * float(rho_outer))
     theta_in = float(theta_from_rho_per_focal(proj, rho_in / focal))
     theta_out = float(theta_from_rho_per_focal(proj, float(rho_outer) / focal))
-    n_cols = max(1, int(round(2.0 * math.pi * float(rho_wall))))
+    n_cols = max(1, int(out_width)) if out_width is not None else max(1, int(round(2.0 * math.pi * float(rho_wall))))
     radius = n_cols / (2.0 * math.pi)
     z_far = radius / math.tan(theta_in)
-    z_near = radius / math.tan(min(theta_out, math.radians(89.0)))
-    z = np.arange(z_near, z_far, 1.0, dtype=np.float32)[::-1]
+    z_near = radius / math.tan(min(theta_out, math.radians(float(max_theta_deg))))
+    if out_height is not None and int(out_height) > 0:
+        z = np.linspace(z_far, z_near, int(out_height), dtype=np.float32)
+    else:
+        z = np.arange(z_near, z_far, max(float(z_step), 1e-3), dtype=np.float32)[::-1]
     rho = focal * rho_per_focal(proj, np.arctan2(radius, z))
     return _native_polar_maps(cx, cy, rho, n_cols)

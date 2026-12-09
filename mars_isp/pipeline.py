@@ -49,12 +49,19 @@ def _step_black_level(work, pipe: IspPipeline, wl: float):
 
 
 def _step_chroma_nr(out, pipe: IspPipeline):
-    res = ops.denoise_chroma(out, strength=int(pipe.chroma_nr_strength), gray_floor=pipe.chroma_gray_floor)
+    res = ops.denoise_chroma(
+        out,
+        strength=int(pipe.chroma_nr_strength),
+        gray_floor=pipe.chroma_gray_floor,
+        gray_y_lo=float(pipe.chroma_gray_y_lo),
+        gray_y_span=float(pipe.chroma_gray_y_span),
+    )
     return res if res is not None else out
 
 
 def _step_defringe(out, pipe: IspPipeline):
-    res = ops.defringe(out, strength=float(pipe.defringe_strength))
+    kw = dict(pipe.defringe_params) if pipe.defringe_params else {}
+    res = ops.defringe(out, strength=float(pipe.defringe_strength), **kw)
     return res if res is not None else out
 
 
@@ -123,7 +130,7 @@ _DIRECT_OPS: dict[str, Callable[..., Any]] = {
 
 
 class IspWorkspace:
-    """Reusable preallocated buffers for zero-alloc IspPipeline execution across frame series."""
+    """Reusable preallocated buffers for single-thread zero-alloc IspPipeline execution across frame series."""
 
     def __init__(self) -> None:
         self._demosaic: Any = None
@@ -204,13 +211,23 @@ class IspPipeline:
     gamma: float = 1.0
     shoulder: float = 0.0
     shade: tuple[float, ...] | None = None
+    wb_floor: float = 0.02
+    wb_ceil: float = 0.90
+    wb_gain_min: float = 0.01
+    wb_gain_max: float = 4.0
+    lift_max: float = 3.5
+    lift_deadband: float = 1.05
+    green_clip_frac: float = 0.98
     out16: bool = False
 
     # Post-sRGB steps
     post_steps: tuple[str, ...] = ("chroma_nr", "defringe")
     chroma_nr_strength: int = 4
     chroma_gray_floor: bool = True
+    chroma_gray_y_lo: float = 12.0
+    chroma_gray_y_span: float = 36.0
     defringe_strength: float = 0.85
+    defringe_params: dict[str, float] | None = None
     sharpen_amount: float = 0.25
     sharpen_spike_thresh: float = 6.0
     ring_mask: tuple[float, float, float, float] | None = None
@@ -230,6 +247,18 @@ class IspPipeline:
         for step in self.post_steps:
             if step not in POST_STEPS:
                 raise ValueError(f"Unknown post_step {step!r}; expected one of {tuple(POST_STEPS)}")
+
+    @classmethod
+    def fisheye(cls, **overrides: Any) -> IspPipeline:
+        """Create a pipeline configured for circular fisheye optics."""
+        return cls(**overrides)
+
+    @classmethod
+    def standard(cls, **overrides: Any) -> IspPipeline:
+        """Create a pipeline configured for full-frame rectilinear optics."""
+        kw: dict[str, Any] = {"ring": (0.0, 1.0), "post_steps": ("chroma_nr",)}
+        kw.update(overrides)
+        return cls(**kw)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -319,6 +348,9 @@ class IspPipeline:
             rgb_in, ccm_arr, wl,
             use_ccm=self.use_ccm, gains=gains_in,
             ring=self.ring, chroma_max=self.chroma_max, target_med=self.target_med,
+            wb_floor=self.wb_floor, wb_ceil=self.wb_ceil,
+            gain_min=self.wb_gain_min, gain_max=self.wb_gain_max,
+            lift_max=self.lift_max, lift_deadband=self.lift_deadband,
         )
         if wb_lift is not None:
             gains, auto_lift = wb_lift
@@ -326,7 +358,7 @@ class IspPipeline:
             gains, auto_lift = (gains_in or (1.0, 1.0, 1.0)), 1.0
 
         if self.do_neutralize_clipped:
-            ops.neutralize_clipped(rgb_in, wl, gains)
+            ops.neutralize_clipped(rgb_in, wl, gains, green_frac=float(self.green_clip_frac))
 
         lift_val = float(self.lift) if self.lift is not None else float(auto_lift)
         lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16)

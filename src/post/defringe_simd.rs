@@ -1,5 +1,3 @@
-use super::defringe::{DEFRINGE_BRIGHT_LO, DEFRINGE_CONTRAST_LO};
-
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn sobel_row_avx2(
@@ -8,6 +6,7 @@ pub(super) unsafe fn sobel_row_avx2(
     rb: &[f32],
     e_row: &mut [f32],
     bw: usize,
+    contrast_lo: f32,
     inv_gain: f32,
     inv_span: f32,
 ) -> (usize, bool) {
@@ -15,7 +14,7 @@ pub(super) unsafe fn sobel_row_avx2(
     let zero = _mm256_setzero_ps();
     let one = _mm256_set1_ps(1.0);
     let two = _mm256_set1_ps(2.0);
-    let lo = _mm256_set1_ps(DEFRINGE_CONTRAST_LO);
+    let lo = _mm256_set1_ps(contrast_lo);
     let ig = _mm256_set1_ps(inv_gain);
     let is = _mm256_set1_ps(inv_span);
     let mut any_v = zero;
@@ -58,6 +57,7 @@ pub(super) unsafe fn sobel_row_neon(
     rb: &[f32],
     e_row: &mut [f32],
     bw: usize,
+    contrast_lo: f32,
     inv_gain: f32,
     inv_span: f32,
 ) -> (usize, bool) {
@@ -65,7 +65,7 @@ pub(super) unsafe fn sobel_row_neon(
     let zero = unsafe { vdupq_n_f32(0.0) };
     let one = unsafe { vdupq_n_f32(1.0) };
     let two = unsafe { vdupq_n_f32(2.0) };
-    let lo = unsafe { vdupq_n_f32(DEFRINGE_CONTRAST_LO) };
+    let lo = unsafe { vdupq_n_f32(contrast_lo) };
     let ig = unsafe { vdupq_n_f32(inv_gain) };
     let is = unsafe { vdupq_n_f32(inv_span) };
     let mut any_v = zero;
@@ -318,6 +318,7 @@ pub(super) unsafe fn defringe_shift_row_avx2(
     s_row: &mut [f32],
     bw: usize,
     inv_top: f32,
+    bright_lo: f32,
     inv_bright_span: f32,
     limit: f32,
     inv_limit: f32,
@@ -327,7 +328,7 @@ pub(super) unsafe fn defringe_shift_row_avx2(
     let zero = _mm256_setzero_ps();
     let one = _mm256_set1_ps(1.0);
     let inv_top_v = _mm256_set1_ps(inv_top);
-    let blo_v = _mm256_set1_ps(DEFRINGE_BRIGHT_LO);
+    let blo_v = _mm256_set1_ps(bright_lo);
     let ibs_v = _mm256_set1_ps(inv_bright_span);
     let two_lim_v = _mm256_set1_ps(2.0 * limit);
     let ilim_v = _mm256_set1_ps(inv_limit);
@@ -368,6 +369,7 @@ pub(super) unsafe fn defringe_shift_row_neon(
     s_row: &mut [f32],
     bw: usize,
     inv_top: f32,
+    bright_lo: f32,
     inv_bright_span: f32,
     limit: f32,
     inv_limit: f32,
@@ -377,7 +379,7 @@ pub(super) unsafe fn defringe_shift_row_neon(
     let zero = unsafe { vdupq_n_f32(0.0) };
     let one = unsafe { vdupq_n_f32(1.0) };
     let inv_top_v = unsafe { vdupq_n_f32(inv_top) };
-    let blo_v = unsafe { vdupq_n_f32(DEFRINGE_BRIGHT_LO) };
+    let blo_v = unsafe { vdupq_n_f32(bright_lo) };
     let ibs_v = unsafe { vdupq_n_f32(inv_bright_span) };
     let two_lim_v = unsafe { vdupq_n_f32(2.0 * limit) };
     let ilim_v = unsafe { vdupq_n_f32(inv_limit) };

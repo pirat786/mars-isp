@@ -15,7 +15,6 @@ from mars_isp._ffi import (
     _JpegVisitor,
     _isp_function,
     _load_stream_isp,
-    _load_versioned_fn,
     _require_rgb3d,
 )
 
@@ -23,11 +22,41 @@ if TYPE_CHECKING:
     import numpy as np
 
 
-_STILL_FINISH_SPECS = (
-    (3, "mars_isp_still_finish_v3", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE)),
-    (2, "mars_isp_still_finish_v2", (_C_PTR, _C_PTR, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_SIZE, _C_SIZE)),
-    (1, "mars_isp_still_finish_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_SIZE, _C_SIZE)),
-)
+class _DefringeConfig(ctypes.Structure):
+    _fields_ = [
+        ("contrast_lo", _C_FLOAT),
+        ("contrast_hi", _C_FLOAT),
+        ("bright_lo", _C_FLOAT),
+        ("bright_span", _C_FLOAT),
+        ("sobel_gain", _C_FLOAT),
+        ("luma_shift", _C_FLOAT),
+        ("max_frac", _C_FLOAT),
+    ]
+
+
+class _ChromaDenoiseConfig(ctypes.Structure):
+    _fields_ = [
+        ("gray_floor", _C_INT),
+        ("gray_y_lo", _C_FLOAT),
+        ("gray_y_span", _C_FLOAT),
+    ]
+
+
+class _AutoWbConfig(ctypes.Structure):
+    _fields_ = [
+        ("ring_lo", _C_FLOAT),
+        ("ring_hi", _C_FLOAT),
+        ("chroma_max", _C_FLOAT),
+        ("target_med", _C_FLOAT),
+        ("wb_floor", _C_FLOAT),
+        ("wb_ceil", _C_FLOAT),
+        ("gain_min", _C_FLOAT),
+        ("gain_max", _C_FLOAT),
+        ("lift_max", _C_FLOAT),
+        ("lift_deadband", _C_FLOAT),
+        ("luma_floor", _C_FLOAT),
+        ("target_samples", ctypes.c_uint32),
+    ]
 
 
 def finish_still_rgb(
@@ -116,26 +145,69 @@ def sharpen_y(rgb: np.ndarray, amount: float = 0.25, spike_thresh: float = 6.0) 
 
 
 
-def defringe(rgb: np.ndarray, strength: float = 0.85) -> np.ndarray | None:
+def defringe(
+    rgb: np.ndarray,
+    strength: float = 0.85,
+    *,
+    contrast_lo: float = 0.12,
+    contrast_hi: float = 0.30,
+    bright_lo: float = 0.35,
+    bright_span: float = 0.20,
+    sobel_gain: float = 4.0,
+    luma_shift: float = 0.704,
+    max_frac: float = 0.12,
+) -> np.ndarray | None:
     """Suppress purple fringe in-place on uint8/uint16 RGB, or return None if unavailable."""
-    native = _isp_function("mars_isp_defringe_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE))
     buf = _require_rgb3d(rgb, writeable=True)
-    if native is None or buf is None:
+    if buf is None:
         return None
     h, w = buf.shape[:2]
+    native_v2 = _isp_function("mars_isp_defringe_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE))
+    if native_v2 is not None:
+        cfg = _DefringeConfig(
+            float(contrast_lo), float(contrast_hi), float(bright_lo),
+            float(bright_span), float(sobel_gain), float(luma_shift), float(max_frac),
+        )
+        return buf if native_v2(buf.ctypes.data, w, h, float(strength), ctypes.byref(cfg), int(buf.itemsize)) == 0 else None
+    native = _isp_function("mars_isp_defringe_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE))
+    if native is None:
+        return None
     return buf if native(buf.ctypes.data, w, h, float(strength), int(buf.itemsize)) == 0 else None
 
 
-def denoise_chroma(rgb: np.ndarray, strength: int = 4, *, gray_floor: bool = True) -> np.ndarray | None:
+def denoise_chroma(
+    rgb: np.ndarray,
+    strength: int = 4,
+    *,
+    gray_floor: bool = True,
+    gray_y_lo: float = 12.0,
+    gray_y_span: float = 36.0,
+    out: np.ndarray | None = None,
+) -> np.ndarray | None:
     """Denoise chroma on uint8/uint16 RGB preserving luminance, or return None if unavailable."""
     import numpy as np
 
-    native = _isp_function("mars_isp_denoise_chroma_v2", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE))
     src = _require_rgb3d(rgb)
-    if native is None or src is None:
+    if src is None:
         return None
     h, w = src.shape[:2]
-    out = np.empty_like(src)
+    if (
+        out is None
+        or out.shape != src.shape
+        or out.dtype != src.dtype
+        or not out.flags.c_contiguous
+        or not out.flags.writeable
+        or np.shares_memory(src, out)
+    ):
+        out = np.empty_like(src)
+    native_v3 = _isp_function("mars_isp_denoise_chroma_v3", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE))
+    if native_v3 is not None:
+        cfg = _ChromaDenoiseConfig(int(bool(gray_floor)), float(gray_y_lo), float(gray_y_span))
+        rc = native_v3(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), ctypes.byref(cfg), int(src.itemsize))
+        return out if rc == 0 else None
+    native = _isp_function("mars_isp_denoise_chroma_v2", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE))
+    if native is None:
+        return None
     rc = native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(bool(gray_floor)), int(src.itemsize))
     return out if rc == 0 else None
 
@@ -178,29 +250,26 @@ def mask_ring(rgb: np.ndarray, cx: float, cy: float, core_mask: float = 0.0, rim
     return buf if rc == 0 else None
 
 
-_SRGB_LUT_CACHE: dict[tuple[int, float, float, bool], Any] = {}
-
-
-def srgb_lut(white_level: float = 255.0, *, gamma: float = 1.0, shoulder: float = 0.0, out16: bool = False) -> np.ndarray:
-    """Build (and cache) an sRGB tone LUT with optional extra shadow gamma and Reinhard shoulder."""
+@lru_cache(maxsize=64)
+def _srgb_lut_cached(n: int, g_key: float, sh_key: float, out16: bool) -> np.ndarray:
     import numpy as np
 
-    n = max(int(round(float(white_level))), 1) + 1
-    g = float(gamma)
-    sh = max(0.0, float(shoulder))
-    key = (n, round(g, 4), round(sh, 4), bool(out16))
-    cached = _SRGB_LUT_CACHE.get(key)
-    if cached is not None:
-        return cached
     dtype = np.uint16 if out16 else np.uint8
     native = _isp_function("mars_isp_srgb_lut_v1", (_C_PTR, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE))
     if native is None:
         raise RuntimeError("mars_isp_srgb_lut_v1 unavailable")
     out = np.empty(n, dtype=dtype)
-    if native(out.ctypes.data, n, g, sh, out.itemsize) != 0:
+    if native(out.ctypes.data, n, g_key, sh_key, out.itemsize) != 0:
         raise RuntimeError("mars_isp_srgb_lut_v1 failed")
-    _SRGB_LUT_CACHE[key] = out
     return out
+
+
+def srgb_lut(white_level: float = 255.0, *, gamma: float = 1.0, shoulder: float = 0.0, out16: bool = False) -> np.ndarray:
+    """Build (and cache) an sRGB tone LUT with optional extra shadow gamma and Reinhard shoulder."""
+    n = max(int(round(float(white_level))), 1) + 1
+    g = round(float(gamma), 4)
+    sh = round(max(0.0, float(shoulder)), 4)
+    return _srgb_lut_cached(n, g, sh, bool(out16))
 
 
 @lru_cache(maxsize=32)
@@ -318,8 +387,8 @@ def compress_strip_bgr(bgr: np.ndarray, adler_in: int = 1, level: int = 1) -> tu
     return result, int(adler_out.value)
 
 
-def flip_rgb(frame: np.ndarray, *, hflip: bool = False, vflip: bool = False) -> np.ndarray | None:
-    """Flip a contiguous RGB8/RGB16 frame in Rust, returning a new array or None if unavailable."""
+def flip_rgb(frame: np.ndarray, *, hflip: bool = False, vflip: bool = False, out: np.ndarray | None = None) -> np.ndarray | None:
+    """Flip a contiguous RGB8/RGB16 frame in Rust, returning a new array (or ``out``) or None if unavailable."""
     import numpy as np
 
     if not hflip and not vflip:
@@ -328,7 +397,15 @@ def flip_rgb(frame: np.ndarray, *, hflip: bool = False, vflip: bool = False) -> 
     src = _require_rgb3d(frame)
     if fn is None or src is None:
         return None
-    out = np.empty_like(src)
+    if (
+        out is None
+        or out.shape != src.shape
+        or out.dtype != src.dtype
+        or not out.flags.c_contiguous
+        or not out.flags.writeable
+        or np.shares_memory(src, out)
+    ):
+        out = np.empty_like(src)
     h, w = src.shape[:2]
     rc = fn(src.ctypes.data, out.ctypes.data, w, h, int(bool(hflip)), int(bool(vflip)), int(src.itemsize))
     return out if rc == 0 else None
@@ -350,6 +427,14 @@ def auto_wb_lift(
     ring: tuple[float, float] = (0.32, 0.78),
     chroma_max: float = 0.22,
     target_med: float = 0.16,
+    wb_floor: float = 0.02,
+    wb_ceil: float = 0.90,
+    gain_min: float = 0.01,
+    gain_max: float = 4.0,
+    lift_max: float = 3.5,
+    lift_deadband: float = 1.05,
+    luma_floor: float = 0.004,
+    target_samples: int = 80_000,
 ) -> tuple[tuple[float, float, float], float] | None:
     """Compute gray-world WB gains (if gains is None) and dim-lift gain over the given ring/region."""
     import numpy as np
@@ -365,8 +450,27 @@ def auto_wb_lift(
         return None
     lift_val = _C_FLOAT(1.0)
     h, w = rgb.shape[:2]
+    cfg = _AutoWbConfig(
+        float(ring[0]), float(ring[1]), float(chroma_max), float(target_med),
+        float(wb_floor), float(wb_ceil), float(gain_min), float(gain_max),
+        float(lift_max), float(lift_deadband), float(luma_floor), max(1000, int(target_samples)),
+    )
 
     if rgb.dtype == np.dtype("uint16"):
+        fn_u16_v2 = _isp_function(
+            "mars_isp_auto_wb_lift_u16_v2",
+            (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_PTR, _C_PTR, _C_PTR),
+        )
+        if fn_u16_v2 is not None:
+            src_u16 = np.require(rgb, dtype=np.uint16, requirements=["C", "A"])
+            rc = fn_u16_v2(
+                src_u16.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
+                float(white_level), int(bool(compute_wb)), ctypes.byref(cfg),
+                g_arr.ctypes.data, ctypes.byref(lift_val),
+            )
+            if rc != 0:
+                return None
+            return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
         fn_u16 = _isp_function(
             "mars_isp_auto_wb_lift_u16_v1",
             (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR),
@@ -381,6 +485,21 @@ def auto_wb_lift(
             if rc != 0:
                 return None
             return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
+
+    fn_v3 = _isp_function(
+        "mars_isp_auto_wb_lift_v3",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_PTR, _C_PTR, _C_PTR),
+    )
+    if fn_v3 is not None:
+        src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
+        rc = fn_v3(
+            src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
+            float(white_level), int(bool(compute_wb)), ctypes.byref(cfg),
+            g_arr.ctypes.data, ctypes.byref(lift_val),
+        )
+        if rc != 0:
+            return None
+        return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
 
     fn_v2 = _isp_function(
         "mars_isp_auto_wb_lift_v2",
@@ -399,18 +518,24 @@ def auto_wb_lift(
     return (float(g_arr[0]), float(g_arr[1]), float(g_arr[2])), float(lift_val.value)
 
 
-def neutralize_clipped(rgb: np.ndarray, white_level: float, gains: Any) -> np.ndarray | None:
-    """Neutralize sensor-clipped pixels (green >= 0.98 * white_level) in-place on uint16/float32 RGB."""
+def neutralize_clipped(rgb: np.ndarray, white_level: float, gains: Any, *, green_frac: float = 0.98) -> np.ndarray | None:
+    """Neutralize sensor-clipped pixels (green >= ``green_frac * white_level``) in-place on uint16/float32 RGB."""
     import numpy as np
 
-    fn = _isp_function("mars_isp_neutralize_clipped_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE))
     buf = _require_rgb3d(rgb, dtypes=("uint16", "float32"), writeable=True)
-    if fn is None or buf is None:
+    if buf is None:
         return None
     g_arr = np.ascontiguousarray(gains, dtype=np.float32)
     if g_arr.shape != (3,):
         return None
     h, w = buf.shape[:2]
+    fn_v2 = _isp_function("mars_isp_neutralize_clipped_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_FLOAT, _C_SIZE))
+    if fn_v2 is not None:
+        rc = fn_v2(buf.ctypes.data, w, h, float(white_level), g_arr.ctypes.data, float(green_frac), int(buf.itemsize))
+        return buf if rc == 0 else None
+    fn = _isp_function("mars_isp_neutralize_clipped_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE))
+    if fn is None:
+        return None
     rc = fn(buf.ctypes.data, w, h, float(white_level), g_arr.ctypes.data, int(buf.itemsize))
     return buf if rc == 0 else None
 

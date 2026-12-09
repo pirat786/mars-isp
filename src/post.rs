@@ -19,9 +19,11 @@ mod chroma_denoise;
 mod shading_mask;
 
 #[allow(unused_imports)]
-pub use defringe::mars_isp_defringe_v1;
+pub use defringe::{mars_isp_defringe_v1, mars_isp_defringe_v2};
 #[allow(unused_imports)]
-pub use chroma_denoise::{mars_isp_denoise_chroma_v1, mars_isp_denoise_chroma_v2};
+pub use chroma_denoise::{
+    mars_isp_denoise_chroma_v1, mars_isp_denoise_chroma_v2, mars_isp_denoise_chroma_v3,
+};
 #[allow(unused_imports)]
 pub use shading_mask::{mars_isp_mask_ring_v1, mars_isp_radial_shade_v1};
 

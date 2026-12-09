@@ -47,15 +47,84 @@ pub use filters::{
 #[cfg(not(target_os = "android"))]
 pub use raw_extra::{
     mars_isp_black_level_v1, mars_isp_denoise_bayer_v1, mars_isp_estimate_cfa_black_v1,
-    mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1,
+    mars_isp_estimate_cfa_black_v2, mars_isp_hotpix_cfa_v1, mars_isp_lsc_mesh_v1,
+    mars_isp_sharpen_y_v1,
 };
 #[allow(unused_imports)]
 pub use bayer::mars_isp_dpc_u16_to_f32_v1;
 
-/// Return the native library ABI version (currently 3).
+/// Return the native library ABI version (currently 4).
 #[unsafe(no_mangle)]
 pub extern "C" fn mars_isp_abi_version() -> u32 {
-    3
+    4
+}
+
+#[cfg(not(target_os = "android"))]
+static MAX_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn resolve_max_threads() -> usize {
+    let explicit = MAX_THREADS.load(core::sync::atomic::Ordering::Relaxed);
+    if explicit > 0 {
+        return explicit;
+    }
+    static ENV_THREADS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env_val = *ENV_THREADS.get_or_init(|| {
+        std::env::var("MARS_ISP_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+    });
+    if let Some(n) = env_val {
+        return n;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+}
+
+/// Set the maximum number of worker threads (`0` resets to auto/env). Returns the effective limit.
+#[unsafe(no_mangle)]
+pub extern "C" fn mars_isp_set_num_threads_v1(n: usize) -> usize {
+    #[cfg(target_os = "android")]
+    {
+        let _ = n;
+        return 1;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        MAX_THREADS.store(n, core::sync::atomic::Ordering::Relaxed);
+        resolve_max_threads()
+    }
+}
+
+/// Return the effective maximum number of worker threads.
+#[unsafe(no_mangle)]
+pub extern "C" fn mars_isp_get_num_threads_v1() -> usize {
+    #[cfg(target_os = "android")]
+    {
+        1
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        resolve_max_threads()
+    }
+}
+
+/// Return SIMD capability bitmask: bit 0 = AVX2 (`x86_64`), bit 1 = NEON (`aarch64`).
+#[unsafe(no_mangle)]
+pub extern "C" fn mars_isp_simd_caps_v1() -> u32 {
+    let mut caps = 0u32;
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        caps |= 1;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        caps |= 2;
+    }
+    caps
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -92,11 +161,7 @@ pub(crate) fn parallel_threads(rows: usize, pixels: usize, min_pixels: usize) ->
         if rows < 128 || pixels < min_pixels {
             return 1;
         }
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-            .min(rows)
+        resolve_max_threads().min(rows)
     }
 }
 
@@ -165,7 +230,8 @@ pub use still_finish::{
 mod color_ops;
 #[cfg(not(target_os = "android"))]
 pub use color_ops::{
-    mars_isp_auto_wb_lift_u16_v1, mars_isp_auto_wb_lift_v1, mars_isp_auto_wb_lift_v2,
-    mars_isp_flip_rgb_v1, mars_isp_frame_stats_v1, mars_isp_neutralize_clipped_v1,
-    mars_isp_srgb_lut_v1,
+    mars_isp_auto_wb_lift_u16_v1, mars_isp_auto_wb_lift_u16_v2, mars_isp_auto_wb_lift_v1,
+    mars_isp_auto_wb_lift_v2, mars_isp_auto_wb_lift_v3, mars_isp_flip_rgb_v1,
+    mars_isp_frame_stats_v1, mars_isp_frame_stats_v2, mars_isp_neutralize_clipped_v1,
+    mars_isp_neutralize_clipped_v2, mars_isp_srgb_lut_v1,
 };

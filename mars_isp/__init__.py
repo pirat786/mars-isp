@@ -3,7 +3,17 @@ from __future__ import annotations
 
 import threading
 
-from mars_isp._ffi import _load_native_mars_library, _load_stream_isp
+__version__ = "0.7.0"
+
+from mars_isp._ffi import (
+    NativeUnavailableError,
+    _load_native_mars_library,
+    _load_stream_isp,
+    get_num_threads,
+    info,
+    set_num_threads,
+    simd_caps,
+)
 from mars_isp.aravis import (
     AravisBackend,
     AravisCamera,
@@ -77,6 +87,7 @@ from mars_isp.gentl import (
     GentlStream,
     discover_cti_files,
     prefer_usb_cti,
+    register_cti_dirs,
     set_log_fn as set_gentl_log_fn,
 )
 from mars_isp.pipeline import (
@@ -104,6 +115,7 @@ from mars_isp.stream import (
 )
 
 __all__ = [
+    "__version__", "NativeUnavailableError", "set_num_threads", "get_num_threads", "simd_caps", "info",
     "available", "abi_version", "discover", "NativeBayerStream", "try_apply", "bayer8_stream_color",
     "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
     "hotpix_cfa", "denoise_bayer", "sharpen_y", "lsc_mesh", "frame_stats",
@@ -114,7 +126,7 @@ __all__ = [
     "IspPipeline", "IspWorkspace", "apply_step", "available_steps", "RAW_STEPS", "POST_STEPS", "DEMOSAIC_METHODS",
     "preview_tables", "apply_preview",
     "AravisBackend", "AravisCamera", "AravisError", "AravisFrame", "AravisStream", "encode_jpeg",
-    "GentlAravis", "GentlBuffer", "GentlCamera", "GentlStream", "discover_cti_files", "prefer_usb_cti", "set_gentl_log_fn",
+    "GentlAravis", "GentlBuffer", "GentlCamera", "GentlStream", "discover_cti_files", "prefer_usb_cti", "register_cti_dirs", "set_gentl_log_fn",
     "RawStacker", "build_defect_map", "load_defect_map", "write_dng",
     "LatestFramePipeline", "PlanePool", "acquire_stream_plane", "copy_stream_plane", "release_stream_plane",
     "parse_stream_roi", "flip_roi_norm", "crop_roi", "crop_roi_with_norm", "embed_jpeg_roi_tag", "extract_jpeg_roi_tag",

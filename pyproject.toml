@@ -14,4 +14,4 @@ dependencies = ["numpy"]
 packages = ["mars_isp"]
 
 [tool.setuptools.package-data]
-mars_isp = ["*.dll", "*.so", "*.dylib"]
+mars_isp = ["*.dll", "*.so", "*.dylib", "py.typed"]

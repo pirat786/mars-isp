@@ -128,6 +128,75 @@ pub unsafe extern "C" fn mars_isp_flip_rgb_v1(
     }
 }
 
+/// Configurable parameters for `mars_isp_auto_wb_lift_v3` and `mars_isp_auto_wb_lift_u16_v2`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AutoWbConfig {
+    pub ring_lo: f32,
+    pub ring_hi: f32,
+    pub chroma_max: f32,
+    pub target_med: f32,
+    pub wb_floor: f32,
+    pub wb_ceil: f32,
+    pub gain_min: f32,
+    pub gain_max: f32,
+    pub lift_max: f32,
+    pub lift_deadband: f32,
+    pub luma_floor: f32,
+    pub target_samples: u32,
+}
+
+impl Default for AutoWbConfig {
+    fn default() -> Self {
+        Self {
+            ring_lo: 0.32,
+            ring_hi: 0.78,
+            chroma_max: 0.22,
+            target_med: 0.16,
+            wb_floor: 0.02,
+            wb_ceil: 0.90,
+            gain_min: 0.01,
+            gain_max: 4.0,
+            lift_max: 3.5,
+            lift_deadband: 1.05,
+            luma_floor: 0.004,
+            target_samples: 80_000,
+        }
+    }
+}
+
+impl AutoWbConfig {
+    fn sanitize(self) -> Self {
+        let d = Self::default();
+        let ring_lo = if self.ring_lo.is_finite() { self.ring_lo } else { d.ring_lo };
+        let ring_hi = if self.ring_hi.is_finite() { self.ring_hi } else { d.ring_hi };
+        let chroma_max = if self.chroma_max.is_finite() && self.chroma_max > 0.0 { self.chroma_max } else { d.chroma_max };
+        let target_med = if self.target_med.is_finite() && self.target_med > 0.0 { self.target_med } else { d.target_med };
+        let wb_floor = if self.wb_floor.is_finite() && self.wb_floor >= 0.0 { self.wb_floor } else { d.wb_floor };
+        let wb_ceil = if self.wb_ceil.is_finite() && self.wb_ceil > wb_floor { self.wb_ceil } else { d.wb_ceil };
+        let gain_min = if self.gain_min.is_finite() && self.gain_min > 0.0 { self.gain_min } else { d.gain_min };
+        let gain_max = if self.gain_max.is_finite() && self.gain_max >= gain_min { self.gain_max } else { d.gain_max.max(gain_min) };
+        let lift_max = if self.lift_max.is_finite() && self.lift_max >= 1.0 { self.lift_max } else { d.lift_max };
+        let lift_deadband = if self.lift_deadband.is_finite() && self.lift_deadband >= 1.0 { self.lift_deadband } else { d.lift_deadband };
+        let luma_floor = if self.luma_floor.is_finite() && self.luma_floor >= 0.0 { self.luma_floor } else { d.luma_floor };
+        let target_samples = if self.target_samples >= 1000 { self.target_samples } else { d.target_samples };
+        Self {
+            ring_lo,
+            ring_hi,
+            chroma_max,
+            target_med,
+            wb_floor,
+            wb_ceil,
+            gain_min,
+            gain_max,
+            lift_max,
+            lift_deadband,
+            luma_floor,
+            target_samples,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn auto_wb_lift_impl<S: Copy>(
     src: &[S],
@@ -138,15 +207,13 @@ fn auto_wb_lift_impl<S: Copy>(
     use_ccm: i32,
     white_level: f32,
     compute_wb: i32,
-    ring_lo: f32,
-    ring_hi: f32,
-    chroma_max: f32,
-    target_med: f32,
+    cfg: AutoWbConfig,
     gains: &mut [f32; 3],
 ) -> f32 {
     let pixels = width * height;
-    let step = if pixels > 80_000 {
-        ((pixels as f32 / 80_000.0).sqrt() as usize).max(1)
+    let tgt_samples = cfg.target_samples as usize;
+    let step = if pixels > tgt_samples {
+        ((pixels as f32 / tgt_samples as f32).sqrt() as usize).max(1)
     } else {
         1
     };
@@ -155,12 +222,12 @@ fn auto_wb_lift_impl<S: Copy>(
     let cy = (sh.saturating_sub(1)) as f32 * 0.5;
     let cx = (sw.saturating_sub(1)) as f32 * 0.5;
     let rmax = cy.min(cx).max(1.0);
-    let full_frame = ring_lo <= 0.0 && ring_hi >= 1.0;
-    let r2_lo = (ring_lo.max(0.0) * rmax) * (ring_lo.max(0.0) * rmax);
-    let r2_hi = (ring_hi.max(ring_lo) * rmax) * (ring_hi.max(ring_lo) * rmax);
-    let chroma_thr = f64::from(if chroma_max.is_finite() && chroma_max > 0.0 { chroma_max } else { 0.22 });
-    let tgt_frac = if target_med.is_finite() && target_med > 0.0 { target_med } else { 0.16 };
-    let floor = (white_level * 0.004).max(2.0);
+    let full_frame = cfg.ring_lo <= 0.0 && cfg.ring_hi >= 1.0;
+    let r2_lo = (cfg.ring_lo.max(0.0) * rmax) * (cfg.ring_lo.max(0.0) * rmax);
+    let r2_hi = (cfg.ring_hi.max(cfg.ring_lo) * rmax) * (cfg.ring_hi.max(cfg.ring_lo) * rmax);
+    let chroma_thr = f64::from(cfg.chroma_max);
+    let tgt_frac = cfg.target_med;
+    let floor = (white_level * cfg.luma_floor).max(2.0);
 
     if compute_wb != 0 {
         let mut sum_r = 0.0f64;
@@ -171,8 +238,8 @@ fn auto_wb_lift_impl<S: Copy>(
         let mut neu_g = 0.0f64;
         let mut neu_b = 0.0f64;
         let mut neu_cnt = 0usize;
-        let wb_floor = (white_level * 0.02).max(2.0);
-        let wb_ceil = white_level * 0.90;
+        let wb_floor = (white_level * cfg.wb_floor).max(2.0);
+        let wb_ceil = white_level * cfg.wb_ceil;
         for sy in 0..sh {
             let dy = sy as f32 - cy;
             let dy2 = dy * dy;
@@ -216,9 +283,9 @@ fn auto_wb_lift_impl<S: Copy>(
             (sum_r, sum_g, sum_b, cnt)
         };
         if use_cnt >= 64 && sr > 1.0 && sg > 1.0 && sb > 1.0 {
-            gains[0] = ((sg / sr) as f32).clamp(0.01, 4.0);
+            gains[0] = ((sg / sr) as f32).clamp(cfg.gain_min, cfg.gain_max);
             gains[1] = 1.0;
-            gains[2] = ((sg / sb) as f32).clamp(0.01, 4.0);
+            gains[2] = ((sg / sb) as f32).clamp(cfg.gain_min, cfg.gain_max);
         }
     }
 
@@ -277,19 +344,19 @@ fn auto_wb_lift_impl<S: Copy>(
         if med >= target {
             1.0
         } else {
-            let g = (target / med.max(1.0)).min(3.5);
-            if g >= 1.05 { g } else { 1.0 }
+            let g = (target / med.max(1.0)).min(cfg.lift_max);
+            if g >= cfg.lift_deadband { g } else { 1.0 }
         }
     }
 }
 
-/// Compute gray-world WB gains (when `compute_wb != 0`) and dim-lift gain over a configurable ring/region.
-/// Set `ring_lo <= 0.0` and `ring_hi >= 1.0` to sample the entire frame (non-fisheye).
+/// Compute gray-world WB gains and dim-lift gain using full `AutoWbConfig`.
 ///
 /// # Safety
 /// `rgb` must be valid and aligned for `width * height * 3` `f32` values.
+/// `cfg` may be null (uses defaults) or point to a valid `AutoWbConfig`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mars_isp_auto_wb_lift_v2(
+pub unsafe extern "C" fn mars_isp_auto_wb_lift_v3(
     rgb: *const f32,
     width: usize,
     height: usize,
@@ -297,10 +364,7 @@ pub unsafe extern "C" fn mars_isp_auto_wb_lift_v2(
     use_ccm: i32,
     white_level: f32,
     compute_wb: i32,
-    ring_lo: f32,
-    ring_hi: f32,
-    chroma_max: f32,
-    target_med: f32,
+    cfg: *const AutoWbConfig,
     in_out_gains: *mut [f32; 3],
     out_lift: *mut f32,
 ) -> i32 {
@@ -325,12 +389,108 @@ pub unsafe extern "C" fn mars_isp_auto_wb_lift_v2(
     if samples > isize::MAX as usize / core::mem::size_of::<f32>() {
         return -1;
     }
+    let config = if cfg.is_null() {
+        AutoWbConfig::default()
+    } else {
+        unsafe { *cfg }.sanitize()
+    };
     let src = unsafe { core::slice::from_raw_parts(rgb, samples) };
     let m = unsafe { *matrix };
     let mut gains = unsafe { *in_out_gains };
     let lift = auto_wb_lift_impl(
-        src, |v| v, width, height, m, use_ccm, white_level, compute_wb,
-        ring_lo, ring_hi, chroma_max, target_med, &mut gains,
+        src, |v| v, width, height, m, use_ccm, white_level, compute_wb, config, &mut gains,
+    );
+    unsafe {
+        *in_out_gains = gains;
+        *out_lift = lift;
+    }
+    0
+}
+
+/// Compute gray-world WB gains (when `compute_wb != 0`) and dim-lift gain over a configurable ring/region.
+/// Set `ring_lo <= 0.0` and `ring_hi >= 1.0` to sample the entire frame (non-fisheye).
+///
+/// # Safety
+/// `rgb` must be valid and aligned for `width * height * 3` `f32` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_auto_wb_lift_v2(
+    rgb: *const f32,
+    width: usize,
+    height: usize,
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    white_level: f32,
+    compute_wb: i32,
+    ring_lo: f32,
+    ring_hi: f32,
+    chroma_max: f32,
+    target_med: f32,
+    in_out_gains: *mut [f32; 3],
+    out_lift: *mut f32,
+) -> i32 {
+    let cfg = AutoWbConfig {
+        ring_lo,
+        ring_hi,
+        chroma_max,
+        target_med,
+        ..AutoWbConfig::default()
+    };
+    unsafe {
+        mars_isp_auto_wb_lift_v3(
+            rgb, width, height, matrix, use_ccm, white_level, compute_wb, &cfg, in_out_gains, out_lift,
+        )
+    }
+}
+
+/// Zero-alloc `uint16` version of `mars_isp_auto_wb_lift_v3`.
+///
+/// # Safety
+/// `rgb` must be valid and aligned for `width * height * 3` `u16` values.
+/// `cfg` may be null (uses defaults) or point to a valid `AutoWbConfig`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_auto_wb_lift_u16_v2(
+    rgb: *const u16,
+    width: usize,
+    height: usize,
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    white_level: f32,
+    compute_wb: i32,
+    cfg: *const AutoWbConfig,
+    in_out_gains: *mut [f32; 3],
+    out_lift: *mut f32,
+) -> i32 {
+    if rgb.is_null()
+        || matrix.is_null()
+        || in_out_gains.is_null()
+        || out_lift.is_null()
+        || !rgb.is_aligned()
+        || width == 0
+        || height == 0
+        || !white_level.is_finite()
+        || white_level <= 0.0
+    {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    if samples > isize::MAX as usize / core::mem::size_of::<u16>() {
+        return -1;
+    }
+    let config = if cfg.is_null() {
+        AutoWbConfig::default()
+    } else {
+        unsafe { *cfg }.sanitize()
+    };
+    let src = unsafe { core::slice::from_raw_parts(rgb, samples) };
+    let m = unsafe { *matrix };
+    let mut gains = unsafe { *in_out_gains };
+    let lift = auto_wb_lift_impl(
+        src, f32::from, width, height, m, use_ccm, white_level, compute_wb, config, &mut gains,
     );
     unsafe {
         *in_out_gains = gains;
@@ -359,53 +519,35 @@ pub unsafe extern "C" fn mars_isp_auto_wb_lift_u16_v1(
     in_out_gains: *mut [f32; 3],
     out_lift: *mut f32,
 ) -> i32 {
-    if rgb.is_null()
-        || matrix.is_null()
-        || in_out_gains.is_null()
-        || out_lift.is_null()
-        || !rgb.is_aligned()
-        || width == 0
-        || height == 0
-        || !white_level.is_finite()
-        || white_level <= 0.0
-    {
-        return -1;
-    }
-    let Some(pixels) = width.checked_mul(height) else {
-        return -1;
+    let cfg = AutoWbConfig {
+        ring_lo,
+        ring_hi,
+        chroma_max,
+        target_med,
+        ..AutoWbConfig::default()
     };
-    let Some(samples) = pixels.checked_mul(3) else {
-        return -1;
-    };
-    if samples > isize::MAX as usize / core::mem::size_of::<u16>() {
-        return -1;
-    }
-    let src = unsafe { core::slice::from_raw_parts(rgb, samples) };
-    let m = unsafe { *matrix };
-    let mut gains = unsafe { *in_out_gains };
-    let lift = auto_wb_lift_impl(
-        src, f32::from, width, height, m, use_ccm, white_level, compute_wb,
-        ring_lo, ring_hi, chroma_max, target_med, &mut gains,
-    );
     unsafe {
-        *in_out_gains = gains;
-        *out_lift = lift;
+        mars_isp_auto_wb_lift_u16_v2(
+            rgb, width, height, matrix, use_ccm, white_level, compute_wb, &cfg, in_out_gains, out_lift,
+        )
     }
-    0
 }
 
-/// Compute single-pass frame statistics `[min, max, mean, clipped_pct, focus_tenengrad]`.
+/// Compute single-pass frame statistics `[min, max, mean, clipped_pct, focus_tenengrad]`
+/// with configurable `clip_frac` (<=0 -> 0.98) and `step` (0 -> auto).
 ///
 /// # Safety
 /// `buf` must be valid for `width * height * channels * sample_bytes`; `out_stats` for 5 `f32`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mars_isp_frame_stats_v1(
+pub unsafe extern "C" fn mars_isp_frame_stats_v2(
     buf: *const u8,
     width: usize,
     height: usize,
     channels: usize,
     sample_bytes: usize,
     white_level: f32,
+    clip_frac: f32,
+    step_in: usize,
     out_stats: *mut [f32; 5],
 ) -> i32 {
     if buf.is_null() || out_stats.is_null() || width < 3 || height < 3 || (channels != 1 && channels != 3) {
@@ -418,7 +560,9 @@ pub unsafe extern "C" fn mars_isp_frame_stats_v1(
         return -1;
     };
     let wl = if white_level.is_finite() && white_level > 0.0 { white_level } else { 255.0 };
-    let clip_thr = wl * 0.98;
+    let cf = if clip_frac.is_finite() && clip_frac > 0.0 { clip_frac } else { 0.98 };
+    let clip_thr = wl * cf;
+    let step = if step_in > 0 { step_in } else if pixels > 250_000 { 2 } else { 1 };
 
     fn stats_typed<T: Copy>(
         s: &[T],
@@ -427,6 +571,7 @@ pub unsafe extern "C" fn mars_isp_frame_stats_v1(
         h: usize,
         ch: usize,
         clip_thr: f32,
+        step: usize,
     ) -> [f32; 5] {
         let mut mn = f32::INFINITY;
         let mut mx = f32::NEG_INFINITY;
@@ -434,7 +579,6 @@ pub unsafe extern "C" fn mars_isp_frame_stats_v1(
         let mut clipped = 0usize;
         let mut grad_sum = 0.0f64;
         let mut grad_cnt = 0usize;
-        let step = if w * h > 250_000 { 2 } else { 1 };
         let stride = w * ch;
         for y in (1..h - 1).step_by(step) {
             let row = &s[y * stride..(y + 1) * stride];
@@ -480,16 +624,37 @@ pub unsafe extern "C" fn mars_isp_frame_stats_v1(
     let res = match sample_bytes {
         1 if samples <= isize::MAX as usize => {
             let s = unsafe { core::slice::from_raw_parts(buf, samples) };
-            stats_typed(s, f32::from, width, height, channels, clip_thr)
+            stats_typed(s, f32::from, width, height, channels, clip_thr, step)
         }
         2 if samples <= isize::MAX as usize / core::mem::size_of::<u16>() && buf.cast::<u16>().is_aligned() => {
             let s = unsafe { core::slice::from_raw_parts(buf.cast::<u16>(), samples) };
-            stats_typed(s, f32::from, width, height, channels, clip_thr)
+            stats_typed(s, f32::from, width, height, channels, clip_thr, step)
         }
         _ => return -1,
     };
     unsafe { *out_stats = res };
     0
+}
+
+/// Compute single-pass frame statistics `[min, max, mean, clipped_pct, focus_tenengrad]`.
+///
+/// # Safety
+/// `buf` must be valid for `width * height * channels * sample_bytes`; `out_stats` for 5 `f32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_frame_stats_v1(
+    buf: *const u8,
+    width: usize,
+    height: usize,
+    channels: usize,
+    sample_bytes: usize,
+    white_level: f32,
+    out_stats: *mut [f32; 5],
+) -> i32 {
+    unsafe {
+        mars_isp_frame_stats_v2(
+            buf, width, height, channels, sample_bytes, white_level, 0.98, 0, out_stats,
+        )
+    }
 }
 
 /// Compute gray-world WB gains and dim-lift gain using default fisheye ring parameters.
@@ -516,18 +681,19 @@ pub unsafe extern "C" fn mars_isp_auto_wb_lift_v1(
     }
 }
 
-/// Neutralize sensor-clipped pixels (where green >= 0.98 * white_level or WB-scaled channel >= white_level) in-place.
+/// Neutralize sensor-clipped pixels with configurable `green_frac` (<=0 -> 0.98) in-place.
 /// Supports `sample_bytes` = 2 (`u16`) or 4 (`f32`).
 ///
 /// # Safety
 /// `rgb` must be valid, writable and aligned for `width * height * 3` samples.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mars_isp_neutralize_clipped_v1(
+pub unsafe extern "C" fn mars_isp_neutralize_clipped_v2(
     rgb: *mut u8,
     width: usize,
     height: usize,
     white_level: f32,
     gains: *const [f32; 3],
+    green_frac: f32,
     sample_bytes: usize,
 ) -> i32 {
     if rgb.is_null() || gains.is_null() || width == 0 || height == 0 || !white_level.is_finite() || white_level <= 0.0 {
@@ -546,7 +712,8 @@ pub unsafe extern "C" fn mars_isp_neutralize_clipped_v1(
     let inv0 = 1.0 / g0;
     let inv1 = 1.0 / g1;
     let inv2 = 1.0 / g2;
-    let green_thr = 0.98 * white_level;
+    let gf = if green_frac.is_finite() && green_frac > 0.0 { green_frac } else { 0.98 };
+    let green_thr = gf * white_level;
     let row_elems = width * 3;
 
     fn run_typed<T: Copy + Send + Sync>(
@@ -604,6 +771,25 @@ pub unsafe extern "C" fn mars_isp_neutralize_clipped_v1(
             0
         }
         _ => -1,
+    }
+}
+
+/// Neutralize sensor-clipped pixels (where green >= 0.98 * white_level or WB-scaled channel >= white_level) in-place.
+/// Supports `sample_bytes` = 2 (`u16`) or 4 (`f32`).
+///
+/// # Safety
+/// `rgb` must be valid, writable and aligned for `width * height * 3` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_neutralize_clipped_v1(
+    rgb: *mut u8,
+    width: usize,
+    height: usize,
+    white_level: f32,
+    gains: *const [f32; 3],
+    sample_bytes: usize,
+) -> i32 {
+    unsafe {
+        mars_isp_neutralize_clipped_v2(rgb, width, height, white_level, gains, 0.98, sample_bytes)
     }
 }
 

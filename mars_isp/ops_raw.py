@@ -132,6 +132,7 @@ def correct_defect_pixels(
     *,
     abs_thr_10bit: float = 12.0,
     rel_thr: float = 0.30,
+    out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int] | None:
     """Correct hot/cold and static defect pixels on a 2D Bayer plane, returning (float32, n_fixed) or None."""
     import numpy as np
@@ -150,7 +151,17 @@ def correct_defect_pixels(
     h, w = src.shape
     if h == 0 or w == 0:
         return src.copy(), 0
-    dst = np.empty((h, w), dtype=np.float32)
+    if (
+        out is None
+        or out.shape != (h, w)
+        or out.dtype != np.dtype("float32")
+        or not out.flags.c_contiguous
+        or not out.flags.writeable
+        or np.shares_memory(src, out)
+    ):
+        dst = np.empty((h, w), dtype=np.float32)
+    else:
+        dst = out
     dys_ptr = dxs_ptr = None
     dcount = 0
     if defect_map is not None:
@@ -213,12 +224,17 @@ def lsc_mesh(buf: np.ndarray, mesh: Any) -> np.ndarray | None:
 
 
 
-def frame_stats(buf: np.ndarray, white_level: float | None = None) -> dict[str, float] | None:
+def frame_stats(
+    buf: np.ndarray,
+    white_level: float | None = None,
+    *,
+    clip_frac: float = 0.98,
+    step: int = 0,
+) -> dict[str, float] | None:
     """Compute single-pass frame stats (min, max, mean, clipped_pct, focus) on 2D/3D uint8/uint16."""
     import numpy as np
 
-    fn = _isp_function("mars_isp_frame_stats_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR))
-    if fn is None or buf is None or buf.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    if buf is None or buf.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         return None
     if buf.ndim == 2:
         h, w = buf.shape
@@ -230,6 +246,14 @@ def frame_stats(buf: np.ndarray, white_level: float | None = None) -> dict[str, 
     src = np.require(buf, requirements=["C", "A"])
     wl = float(white_level) if white_level is not None else (255.0 if src.dtype == np.dtype("uint8") else 1023.0)
     out = (_C_FLOAT * 5)()
+    fn_v2 = _isp_function("mars_isp_frame_stats_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_PTR))
+    if fn_v2 is not None:
+        if fn_v2(src.ctypes.data, w, h, ch, int(src.itemsize), wl, float(clip_frac), max(0, int(step)), out) != 0:
+            return None
+        return {"min": float(out[0]), "max": float(out[1]), "mean": float(out[2]), "clipped_pct": float(out[3]), "focus": float(out[4])}
+    fn = _isp_function("mars_isp_frame_stats_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR))
+    if fn is None:
+        return None
     if fn(src.ctypes.data, w, h, ch, int(src.itemsize), wl, out) != 0:
         return None
     return {"min": float(out[0]), "max": float(out[1]), "mean": float(out[2]), "clipped_pct": float(out[3]), "focus": float(out[4])}
@@ -243,15 +267,15 @@ def estimate_cfa_black(
     *,
     max_dn8: float = 20.0,
     skip_dn8: float = 1.0,
+    rim_frac: float = 0.90,
+    hi_rim_frac: float = 0.15,
+    hi_fb_frac: float = 0.08,
+    percentile: float = 0.05,
 ) -> tuple[float, float, float, float] | None:
-    """Estimate 4 CFA channel black levels ``(R, Gr, Gb, B)`` from the dark outer rim."""
+    """Estimate 4 CFA channel black levels ``(R, Gr, Gb, B)`` from the dark outer rim (or full frame if ``rim_frac <= 0``)."""
     import numpy as np
 
-    fn = _isp_function(
-        "mars_isp_estimate_cfa_black_v1",
-        (_C_PTR, _C_SIZE, _C_SIZE, ctypes.c_uint32, ctypes.c_uint32, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR),
-    )
-    if fn is None or raw is None or getattr(raw, "ndim", 0) != 2:
+    if raw is None or getattr(raw, "ndim", 0) != 2:
         return None
     pat_code = _BAYER_PATTERNS.get(str(pattern).upper())
     if pat_code is None:
@@ -265,6 +289,24 @@ def estimate_cfa_black(
     src_c = np.require(arr, requirements=["C", "A"])
     h, w = src_c.shape
     out = (ctypes.c_float * 4)()
+    fn_v2 = _isp_function(
+        "mars_isp_estimate_cfa_black_v2",
+        (_C_PTR, _C_SIZE, _C_SIZE, ctypes.c_uint32, ctypes.c_uint32, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR),
+    )
+    if fn_v2 is not None:
+        if fn_v2(
+            src_c.ctypes.data, w, h, dtype_code, pat_code,
+            float(white_level), float(max_dn8), float(skip_dn8),
+            float(rim_frac), float(hi_rim_frac), float(hi_fb_frac), float(percentile), out,
+        ) != 0:
+            return None
+        return (float(out[0]), float(out[1]), float(out[2]), float(out[3]))
+    fn = _isp_function(
+        "mars_isp_estimate_cfa_black_v1",
+        (_C_PTR, _C_SIZE, _C_SIZE, ctypes.c_uint32, ctypes.c_uint32, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR),
+    )
+    if fn is None:
+        return None
     if fn(
         src_c.ctypes.data, w, h, dtype_code, pat_code,
         float(white_level), float(max_dn8), float(skip_dn8), out,

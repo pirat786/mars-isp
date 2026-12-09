@@ -481,15 +481,17 @@ pub unsafe extern "C" fn mars_isp_black_level_v1(
     }
 }
 
-/// Estimate 4 CFA channel black levels `(R, Gr, Gb, B)` from the dark outer rim (`>= 0.90 * rmax`).
+/// Estimate 4 CFA channel black levels `(R, Gr, Gb, B)` with configurable rim/thresholds/percentile.
 ///
 /// `dtype_code`: `0 = u8`, `1 = u16`, `2 = f32`.
 /// `pattern`: `0 = RGGB`, `1 = BGGR`, `2 = GRBG`, `3 = GBRG`.
+/// `rim_frac`: `<= 0.0` samples full frame; `!finite` defaults to `0.90`.
 ///
 /// # Safety
 /// `raw` must be valid for `w * h` elements and `out_levels` for 4 `f32` values.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v2(
     raw: *const u8,
     w: usize,
     h: usize,
@@ -498,6 +500,10 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
     white_level: f32,
     max_dn8: f32,
     skip_dn8: f32,
+    rim_frac: f32,
+    hi_rim_frac: f32,
+    hi_fb_frac: f32,
+    percentile: f32,
     out_levels: *mut f32,
 ) -> i32 {
     if raw.is_null() || out_levels.is_null() || w < 2 || h < 2 || !white_level.is_finite() || white_level <= 0.0 {
@@ -511,9 +517,13 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
     let cy = (even_h as f32 - 1.0) * 0.5;
     let cx = (even_w as f32 - 1.0) * 0.5;
     let rmax = cy.min(cx).max(1.0);
-    let rim_r2 = (0.90 * rmax) * (0.90 * rmax);
-    let hi_rim = white_level * 0.15;
-    let hi_fallback = white_level * 0.08;
+    let rf = if rim_frac.is_finite() { rim_frac } else { 0.90 };
+    let rim_r2 = if rf > 0.0 { (rf * rmax) * (rf * rmax) } else { 0.0 };
+    let hrf = if hi_rim_frac.is_finite() && hi_rim_frac > 0.0 { hi_rim_frac } else { 0.15 };
+    let hff = if hi_fb_frac.is_finite() && hi_fb_frac > 0.0 { hi_fb_frac } else { 0.08 };
+    let pct = if percentile.is_finite() && percentile > 0.0 && percentile < 1.0 { percentile } else { 0.05 };
+    let hi_rim = white_level * hrf;
+    let hi_fallback = white_level * hff;
     let cap = (max_dn8 * white_level / 255.0).max(0.0);
     let skip = (skip_dn8 * white_level / 255.0).max(0.0);
 
@@ -574,7 +584,7 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
             continue;
         }
         let n = buf.len();
-        let pos = 0.05 * (n - 1) as f32;
+        let pos = pct * (n - 1) as f32;
         let lo = pos.floor() as usize;
         let hi = (lo + 1).min(n - 1);
         let frac = pos - lo as f32;
@@ -597,5 +607,28 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
         std::ptr::copy_nonoverlapping(levels.as_ptr(), out_levels, 4);
     }
     0
+}
+
+/// Estimate 4 CFA channel black levels `(R, Gr, Gb, B)` from the dark outer rim (`>= 0.90 * rmax`).
+///
+/// # Safety
+/// `raw` must be valid for `w * h` elements and `out_levels` for 4 `f32` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
+    raw: *const u8,
+    w: usize,
+    h: usize,
+    dtype_code: u32,
+    pattern: u32,
+    white_level: f32,
+    max_dn8: f32,
+    skip_dn8: f32,
+    out_levels: *mut f32,
+) -> i32 {
+    unsafe {
+        mars_isp_estimate_cfa_black_v2(
+            raw, w, h, dtype_code, pattern, white_level, max_dn8, skip_dn8, 0.90, 0.15, 0.08, 0.05, out_levels,
+        )
+    }
 }
 

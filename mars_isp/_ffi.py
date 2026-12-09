@@ -14,10 +14,16 @@ _C_FLOAT = ctypes.c_float
 _C_TEXT = ctypes.c_char_p
 _C_INT64 = ctypes.c_int64
 _JpegVisitor = ctypes.CFUNCTYPE(None, _C_PTR, _C_SIZE, _C_PTR)
+_LOADED_LIB_PATH: str | None = None
+
+
+class NativeUnavailableError(RuntimeError):
+    """Raised when the native mars_isp library or a required symbol cannot be loaded."""
 
 
 @lru_cache(maxsize=1)
 def _load_native_mars_library():
+    global _LOADED_LIB_PATH
     if sys.platform == "win32":
         filename = "call_camera_isp.dll"
     elif sys.platform == "darwin":
@@ -38,7 +44,10 @@ def _load_native_mars_library():
         paths.append(Path.home() / ".local" / "lib" / filename)
     for path in paths:
         try:
-            return ctypes.CDLL(str(path.resolve(strict=True)))
+            resolved = str(path.resolve(strict=True))
+            lib = ctypes.CDLL(resolved)
+            _LOADED_LIB_PATH = resolved
+            return lib
         except OSError:
             continue
     return None
@@ -115,3 +124,41 @@ def _check_bayer_out(raw, out, shape) -> None:
         or not out.flags.aligned or not out.flags.writeable or np.shares_memory(raw, out)
     ):
         raise ValueError("Expected a separate, contiguous and writable RGB output buffer")
+
+
+def set_num_threads(n: int) -> int:
+    """Set the maximum number of Rust worker threads (0 resets to auto/MARS_ISP_THREADS)."""
+    fn = _isp_function("mars_isp_set_num_threads_v1", (_C_SIZE,), _C_SIZE)
+    if fn is None:
+        return 1
+    return int(fn(max(0, int(n))))
+
+
+def get_num_threads() -> int:
+    """Return the effective maximum number of Rust worker threads."""
+    fn = _isp_function("mars_isp_get_num_threads_v1", (), _C_SIZE)
+    if fn is None:
+        return 1
+    return int(fn())
+
+
+def simd_caps() -> dict[str, bool]:
+    """Return detected native SIMD capabilities."""
+    fn = _isp_function("mars_isp_simd_caps_v1", (), ctypes.c_uint32)
+    mask = int(fn()) if fn is not None else 0
+    return {"avx2": bool(mask & 1), "neon": bool(mask & 2)}
+
+
+def info() -> dict[str, object]:
+    """Return runtime diagnostics for mars_isp (version, ABI, library path, threads, SIMD)."""
+    lib = _native_lib()
+    abi_fn = _isp_function("mars_isp_abi_version", (), ctypes.c_uint32)
+    abi = int(abi_fn()) if abi_fn is not None else 0
+    return {
+        "version": "0.7.0",
+        "abi_version": abi,
+        "available": lib is not None,
+        "library_path": _LOADED_LIB_PATH,
+        "threads": get_num_threads(),
+        "simd": simd_caps(),
+    }

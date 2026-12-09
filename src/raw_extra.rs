@@ -127,8 +127,8 @@ mod sharpen_lsc;
 pub use hotpix::mars_isp_hotpix_cfa_v1;
 pub use bayer_denoise::mars_isp_denoise_bayer_v1;
 pub use sharpen_lsc::{
-    mars_isp_black_level_v1, mars_isp_estimate_cfa_black_v1, mars_isp_lsc_mesh_v1,
-    mars_isp_sharpen_y_v1,
+    mars_isp_black_level_v1, mars_isp_estimate_cfa_black_v1, mars_isp_estimate_cfa_black_v2,
+    mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1,
 };
 
 #[cfg(test)]

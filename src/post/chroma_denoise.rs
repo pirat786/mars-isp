@@ -290,6 +290,47 @@ fn median_and_blur_plane(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     out
 }
 
+/// Configurable parameters for `mars_isp_denoise_chroma_v3`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ChromaDenoiseConfig {
+    pub gray_floor: i32,
+    pub gray_y_lo: f32,
+    pub gray_y_span: f32,
+}
+
+impl Default for ChromaDenoiseConfig {
+    fn default() -> Self {
+        Self {
+            gray_floor: 1,
+            gray_y_lo: 12.0,
+            gray_y_span: 36.0,
+        }
+    }
+}
+
+impl ChromaDenoiseConfig {
+    fn sanitize(self) -> Self {
+        let d = Self::default();
+        let gray_y_lo = if self.gray_y_lo.is_finite() && self.gray_y_lo >= 0.0 {
+            self.gray_y_lo
+        } else {
+            d.gray_y_lo
+        };
+        let gray_y_span = if self.gray_y_span.is_finite() && self.gray_y_span > 0.0 {
+            self.gray_y_span
+        } else {
+            d.gray_y_span
+        };
+        Self {
+            gray_floor: self.gray_floor,
+            gray_y_lo,
+            gray_y_span,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn denoise_chroma_impl<T: ChromaSample>(
     src: &[T],
     dst: &mut [T],
@@ -299,7 +340,7 @@ fn denoise_chroma_impl<T: ChromaSample>(
     k_scale: f32,
     mid: f32,
     top: f32,
-    gray_floor: bool,
+    cfg: ChromaDenoiseConfig,
 ) {
     let scale = strength.max(1);
     let sw = (width / scale).max(1);
@@ -351,10 +392,7 @@ fn denoise_chroma_impl<T: ChromaSample>(
         }
     };
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
+    let threads = crate::resolve_max_threads();
 
     if sh >= 64 && width * height >= 131_072 && threads > 1 {
         let ds_threads = threads.min(sh);
@@ -387,9 +425,9 @@ fn denoise_chroma_impl<T: ChromaSample>(
         )
     };
 
-    if gray_floor {
-        let y_lo = 12.0 * k_scale;
-        let inv_y_span = 1.0 / (36.0 * k_scale);
+    if cfg.gray_floor != 0 {
+        let y_lo = cfg.gray_y_lo * k_scale;
+        let inv_y_span = 1.0 / (cfg.gray_y_span * k_scale).max(1e-3);
         for i in 0..sn {
             let t = ((sy_buf[i] - y_lo) * inv_y_span).clamp(0.0, 1.0);
             let smooth = t * t * (3.0 - 2.0 * t);
@@ -459,6 +497,55 @@ fn denoise_chroma_impl<T: ChromaSample>(
     crate::parallel_rows_mut(dst, row_samples, height, width * height, 131_072, process_rows);
 }
 
+/// Denoise chroma (Cr/Cb at reduced resolution) with configurable shadow gray-floor thresholds.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned and disjoint for `width * height * 3` samples.
+/// `cfg` may be null (uses defaults) or point to a valid `ChromaDenoiseConfig`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_denoise_chroma_v3(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    strength: usize,
+    cfg: *const ChromaDenoiseConfig,
+    sample_bytes: usize,
+) -> i32 {
+    if src.is_null() || dst.is_null() || width == 0 || height == 0 || strength == 0 {
+        return -1;
+    }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    let config = if cfg.is_null() {
+        ChromaDenoiseConfig::default()
+    } else {
+        unsafe { *cfg }.sanitize()
+    };
+    match sample_bytes {
+        1 if samples <= isize::MAX as usize => {
+            let s = unsafe { slice::from_raw_parts(src, samples) };
+            let d = unsafe { slice::from_raw_parts_mut(dst, samples) };
+            denoise_chroma_impl(s, d, width, height, strength, 1.0, 128.0, 255.0, config);
+            0
+        }
+        2 if samples <= isize::MAX as usize / size_of::<u16>()
+            && src.cast::<u16>().is_aligned()
+            && dst.cast::<u16>().is_aligned() =>
+        {
+            let s = unsafe { slice::from_raw_parts(src.cast::<u16>(), samples) };
+            let d = unsafe { slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
+            denoise_chroma_impl(s, d, width, height, strength, 257.0, 32768.0, 65535.0, config);
+            0
+        }
+        _ => -1,
+    }
+}
+
 /// Denoise chroma (Cr/Cb at reduced resolution) with optional deep-shadow gray floor.
 ///
 /// # Safety
@@ -473,34 +560,11 @@ pub unsafe extern "C" fn mars_isp_denoise_chroma_v2(
     gray_floor: i32,
     sample_bytes: usize,
 ) -> i32 {
-    if src.is_null() || dst.is_null() || width == 0 || height == 0 || strength == 0 {
-        return -1;
-    }
-    let Some(pixels) = width.checked_mul(height) else {
-        return -1;
+    let cfg = ChromaDenoiseConfig {
+        gray_floor,
+        ..ChromaDenoiseConfig::default()
     };
-    let Some(samples) = pixels.checked_mul(3) else {
-        return -1;
-    };
-    let gf = gray_floor != 0;
-    match sample_bytes {
-        1 if samples <= isize::MAX as usize => {
-            let s = unsafe { slice::from_raw_parts(src, samples) };
-            let d = unsafe { slice::from_raw_parts_mut(dst, samples) };
-            denoise_chroma_impl(s, d, width, height, strength, 1.0, 128.0, 255.0, gf);
-            0
-        }
-        2 if samples <= isize::MAX as usize / size_of::<u16>()
-            && src.cast::<u16>().is_aligned()
-            && dst.cast::<u16>().is_aligned() =>
-        {
-            let s = unsafe { slice::from_raw_parts(src.cast::<u16>(), samples) };
-            let d = unsafe { slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
-            denoise_chroma_impl(s, d, width, height, strength, 257.0, 32768.0, 65535.0, gf);
-            0
-        }
-        _ => -1,
-    }
+    unsafe { mars_isp_denoise_chroma_v3(src, dst, width, height, strength, &cfg, sample_bytes) }
 }
 
 /// Denoise chroma (Cr/Cb at reduced resolution) while preserving full luminance sharpness.
