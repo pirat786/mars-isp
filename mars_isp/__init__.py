@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 
-__version__ = "0.8.2"
+__version__ = "0.8.3"
 
 from mars_isp._ffi import (
     NativeUnavailableError,

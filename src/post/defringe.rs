@@ -518,44 +518,69 @@ fn process_defringe_band(
 fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
     let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
     let pad = 8usize;
+    const TILE_W: usize = 256;
     let total_rows = local_src.len() / (width * 3);
-    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
+    let max_bw = (TILE_W + 2 * pad).min(width);
+    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, max_bw);
     let stride = width * 3;
+    let bright_thr = cfg.bright_lo * 255.0;
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
         let a = y0.saturating_sub(pad).max(a_base);
         let b = (y1 + pad).min(a_base + total_rows);
         let bh = b - a;
-        let src_band = &local_src[(a - a_base) * stride..(b - a_base) * stride];
-        #[cfg(target_arch = "aarch64")]
-        let i_start = unsafe {
-            let n = bh * width;
-            defringe_u8_lum_neon(src_band, &mut sc.lum[..n], &mut sc.m_buf[..n])
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let i_start = 0usize;
-        for (k, px) in src_band[i_start * 3..].chunks_exact(3).enumerate() {
-            let i = i_start + k;
-            let r = px[0] as f32;
-            let g = px[1] as f32;
-            let bl = px[2] as f32;
-            sc.lum[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
-            sc.m_buf[i] = (r + bl) * 0.5 - g;
-        }
-        if process_defringe_band(width, bh, y0, y1, a, 255.0, strength, cfg, &mut sc) {
-            let out_sub = &mut band_out[(y0 - y0_band) * stride..(y1 - y0_band) * stride];
-            let shifts = &sc.shifts[..(y1 - y0) * width];
-            for (px, &sh) in out_sub.chunks_exact_mut(3).zip(shifts.iter()) {
-                if sh > 0.0 {
-                    let r = (px[0] as f32 - sh).clamp(0.0, 255.0);
-                    let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 255.0);
-                    let bl = (px[2] as f32 - sh).clamp(0.0, 255.0);
-                    px[0] = (r + 0.5) as u8;
-                    px[1] = (g + 0.5) as u8;
-                    px[2] = (bl + 0.5) as u8;
+        let mut x0 = 0usize;
+        while x0 < width {
+            let x1 = (x0 + TILE_W).min(width);
+            let xa = x0.saturating_sub(pad);
+            let xb = (x1 + pad).min(width);
+            let bw = xb - xa;
+            let mut max_lum = 0.0f32;
+            let mut has_magenta = false;
+            for r_off in 0..bh {
+                let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
+                let lum_row = &mut sc.lum[r_off * bw..(r_off + 1) * bw];
+                let m_row = &mut sc.m_buf[r_off * bw..(r_off + 1) * bw];
+                #[cfg(target_arch = "aarch64")]
+                let i_start = unsafe { defringe_u8_lum_neon(row_slice, lum_row, m_row) };
+                #[cfg(not(target_arch = "aarch64"))]
+                let i_start = 0usize;
+                for (k, px) in row_slice[i_start * 3..].chunks_exact(3).enumerate() {
+                    let i = i_start + k;
+                    let r = px[0] as f32;
+                    let g = px[1] as f32;
+                    let bl = px[2] as f32;
+                    lum_row[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
+                    m_row[i] = (r + bl) * 0.5 - g;
+                }
+                for (&l, &m) in lum_row.iter().zip(m_row.iter()) {
+                    if l > max_lum { max_lum = l; }
+                    if m > 0.0 { has_magenta = true; }
                 }
             }
+            if has_magenta && max_lum >= bright_thr
+                && process_defringe_band(bw, bh, y0, y1, a, 255.0, strength, cfg, &mut sc)
+            {
+                let x_in_tile = x0 - xa;
+                let tile_w = x1 - x0;
+                let shifts = &sc.shifts[..(y1 - y0) * bw];
+                for local_y in 0..(y1 - y0) {
+                    let out_row = &mut band_out[(y0 - y0_band + local_y) * stride + x0 * 3..(y0 - y0_band + local_y) * stride + x1 * 3];
+                    let sh_row = &shifts[local_y * bw + x_in_tile..local_y * bw + x_in_tile + tile_w];
+                    for (px, &sh) in out_row.chunks_exact_mut(3).zip(sh_row.iter()) {
+                        if sh > 0.0 {
+                            let r = (px[0] as f32 - sh).clamp(0.0, 255.0);
+                            let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 255.0);
+                            let bl = (px[2] as f32 - sh).clamp(0.0, 255.0);
+                            px[0] = (r + 0.5) as u8;
+                            px[1] = (g + 0.5) as u8;
+                            px[2] = (bl + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+            x0 = x1;
         }
         y0 = y1;
     }
@@ -564,35 +589,64 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
 fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
     let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
     let pad = 8usize;
+    const TILE_W: usize = 256;
     let total_rows = local_src.len() / (width * 3);
-    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, width);
+    let max_bw = (TILE_W + 2 * pad).min(width);
+    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, max_bw);
     let stride = width * 3;
+    let bright_thr = cfg.bright_lo * 65535.0;
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
         let a = y0.saturating_sub(pad).max(a_base);
         let b = (y1 + pad).min(a_base + total_rows);
         let bh = b - a;
-        for (i, px) in local_src[(a - a_base) * stride..(b - a_base) * stride].chunks_exact(3).enumerate() {
-            let r = px[0] as f32;
-            let g = px[1] as f32;
-            let bl = px[2] as f32;
-            sc.lum[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
-            sc.m_buf[i] = (r + bl) * 0.5 - g;
-        }
-        if process_defringe_band(width, bh, y0, y1, a, 65535.0, strength, cfg, &mut sc) {
-            let out_sub = &mut band_out[(y0 - y0_band) * stride..(y1 - y0_band) * stride];
-            let shifts = &sc.shifts[..(y1 - y0) * width];
-            for (px, &sh) in out_sub.chunks_exact_mut(3).zip(shifts.iter()) {
-                if sh > 0.0 {
-                    let r = (px[0] as f32 - sh).clamp(0.0, 65535.0);
-                    let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 65535.0);
-                    let bl = (px[2] as f32 - sh).clamp(0.0, 65535.0);
-                    px[0] = (r + 0.5) as u16;
-                    px[1] = (g + 0.5) as u16;
-                    px[2] = (bl + 0.5) as u16;
+        let mut x0 = 0usize;
+        while x0 < width {
+            let x1 = (x0 + TILE_W).min(width);
+            let xa = x0.saturating_sub(pad);
+            let xb = (x1 + pad).min(width);
+            let bw = xb - xa;
+            let mut max_lum = 0.0f32;
+            let mut has_magenta = false;
+            for r_off in 0..bh {
+                let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
+                let lum_row = &mut sc.lum[r_off * bw..(r_off + 1) * bw];
+                let m_row = &mut sc.m_buf[r_off * bw..(r_off + 1) * bw];
+                for (i, px) in row_slice.chunks_exact(3).enumerate() {
+                    let r = px[0] as f32;
+                    let g = px[1] as f32;
+                    let bl = px[2] as f32;
+                    let l = 0.299 * r + 0.587 * g + 0.114 * bl;
+                    let m = (r + bl) * 0.5 - g;
+                    lum_row[i] = l;
+                    m_row[i] = m;
+                    if l > max_lum { max_lum = l; }
+                    if m > 0.0 { has_magenta = true; }
                 }
             }
+            if has_magenta && max_lum >= bright_thr
+                && process_defringe_band(bw, bh, y0, y1, a, 65535.0, strength, cfg, &mut sc)
+            {
+                let x_in_tile = x0 - xa;
+                let tile_w = x1 - x0;
+                let shifts = &sc.shifts[..(y1 - y0) * bw];
+                for local_y in 0..(y1 - y0) {
+                    let out_row = &mut band_out[(y0 - y0_band + local_y) * stride + x0 * 3..(y0 - y0_band + local_y) * stride + x1 * 3];
+                    let sh_row = &shifts[local_y * bw + x_in_tile..local_y * bw + x_in_tile + tile_w];
+                    for (px, &sh) in out_row.chunks_exact_mut(3).zip(sh_row.iter()) {
+                        if sh > 0.0 {
+                            let r = (px[0] as f32 - sh).clamp(0.0, 65535.0);
+                            let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 65535.0);
+                            let bl = (px[2] as f32 - sh).clamp(0.0, 65535.0);
+                            px[0] = (r + 0.5) as u16;
+                            px[1] = (g + 0.5) as u16;
+                            px[2] = (bl + 0.5) as u16;
+                        }
+                    }
+                }
+            }
+            x0 = x1;
         }
         y0 = y1;
     }
