@@ -4,6 +4,7 @@ pub mod align;
 pub mod blend;
 pub mod image;
 pub mod pipeline;
+pub mod seam;
 pub mod sink;
 
 use std::ffi::CStr;
@@ -20,6 +21,7 @@ pub use blend::{
 };
 pub use image::{ImageBuf, ImageView, PixelFormat, StitchError};
 pub use pipeline::{Axis, GainMode, StitchConfig, StitchPipeline};
+pub use seam::stitch_vertical_dp_seam;
 pub use sink::{FrameSink, MemoryCanvas, StreamingPngSink, StreamingRawSink};
 
 #[repr(C)]
@@ -604,4 +606,32 @@ pub unsafe extern "C" fn mars_isp_stitch_align_horizontal_sectors_v1(
         slice::from_raw_parts_mut(out_nccs, n).copy_from_slice(&nccs[..n]);
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_stitch_vertical_seam_v1(
+    top: MarsStitchFrame,
+    bottom: MarsStitchFrame,
+    dy: usize,
+    feather_radius: usize,
+    gain_match: i32,
+    gain_min: f32,
+    gain_max: f32,
+) -> MarsStitchResult {
+    let frames = [top, bottom];
+    let views = match unsafe { collect_views(frames.as_ptr(), 2) } {
+        Ok(v) => v,
+        Err(code) => return MarsStitchResult::error(code),
+    };
+    match stitch_vertical_dp_seam(
+        views[0],
+        views[1],
+        dy,
+        feather_radius,
+        gain_match != 0,
+        (gain_min, gain_max),
+    ) {
+        Ok(img) => MarsStitchResult::from_image(img),
+        Err(_) => MarsStitchResult::error(-5),
+    }
 }

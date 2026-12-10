@@ -47,3 +47,12 @@ def test_stitch_placed_and_sectors():
     shifts, nccs = stitch.align_vertical_sectors(top, bot, sectors=2, start_row=0, end_row=20)
     assert len(shifts) == 2
     assert len(nccs) == 2
+
+
+def test_stitch_vertical_seam():
+    top = np.full((40, 32, 3), 100, dtype=np.uint8)
+    bot = np.full((40, 32, 3), 100, dtype=np.uint8)
+    top[30, :, :] = 250
+    out = stitch.stitch_vertical_seam(top, bot, dy=20, feather_radius=2, gain_match=False)
+    assert out.shape == (60, 32, 3)
+    assert out[30, 16, 0] < 150

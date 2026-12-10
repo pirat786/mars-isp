@@ -480,6 +480,33 @@ def align_horizontal_sectors(
     return [float(out_dxs[i]) for i in range(sectors)], [float(out_nccs[i]) for i in range(sectors)]
 
 
+def stitch_vertical_seam(
+    top: npt.NDArray[np.uint8],
+    bottom: npt.NDArray[np.uint8],
+    dy: int,
+    feather_radius: int = 2,
+    gain_match: bool = True,
+    gain_clamp: tuple[float, float] = (0.75, 1.35),
+) -> npt.NDArray[np.uint8]:
+    """Stitch two same-width frames vertically along a minimum-error DP seam."""
+    fn = _require_fn(
+        "mars_isp_stitch_vertical_seam_v1",
+        (_MarsStitchFrame, _MarsStitchFrame, _C_SIZE, _C_SIZE, _C_INT, _C_FLOAT, _C_FLOAT),
+        _MarsStitchResult,
+    )
+    kept, c_frames = _prepare_frames([top, bottom])
+    res = fn(
+        c_frames[0],
+        c_frames[1],
+        int(dy),
+        int(feather_radius),
+        1 if gain_match else 0,
+        float(gain_clamp[0]),
+        float(gain_clamp[1]),
+    )
+    return _result_to_array(res)
+
+
 __all__ = [
     "align_horizontal_sectors",
     "align_sad",
@@ -491,4 +518,5 @@ __all__ = [
     "stitch_placed",
     "stitch_sad",
     "stitch_sad_with_report",
+    "stitch_vertical_seam",
 ]

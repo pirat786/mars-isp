@@ -41,7 +41,7 @@ pub use stitch::{
     mars_isp_stitch_align_vertical_sectors_v1, mars_isp_stitch_equalize_ramp_v1,
     mars_isp_stitch_fixed_to_png_v1, mars_isp_stitch_fixed_to_raw_v1,
     mars_isp_stitch_fixed_v1, mars_isp_stitch_free_v1, mars_isp_stitch_placed_v1,
-    mars_isp_stitch_sad_v1,
+    mars_isp_stitch_sad_v1, mars_isp_stitch_vertical_seam_v1,
 };
 
 #[cfg(not(target_os = "android"))]
