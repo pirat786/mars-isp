@@ -201,15 +201,15 @@ Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`)
 
 - **Windows (x86_64):**
   ```powershell
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.3/mars_isp-0.8.3-py3-none-win_amd64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.9.0/mars_isp-0.9.0-py3-none-win_amd64.whl
   ```
 - **Linux (x86_64):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.3/mars_isp-0.8.3-py3-none-manylinux_2_17_x86_64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.9.0/mars_isp-0.9.0-py3-none-manylinux_2_17_x86_64.whl
   ```
 - **Raspberry Pi / Linux (ARM64, `aarch64`):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.8.3/mars_isp-0.8.3-py3-none-manylinux_2_31_aarch64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.9.0/mars_isp-0.9.0-py3-none-manylinux_2_31_aarch64.whl
   ```
 
 Проверка после установки:
@@ -217,7 +217,7 @@ Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`)
 ```python
 import mars_isp
 
-print(mars_isp.__version__)    # "0.8.3"
+print(mars_isp.__version__)    # "0.9.0"
 print(mars_isp.available())    # True
 print(mars_isp.abi_version())  # версия C ABI (4)
 print(mars_isp.info())         # версия, ABI, путь к библиотеке, потоки, SIMD (AVX2/NEON)
