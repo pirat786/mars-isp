@@ -28,10 +28,20 @@ mod post;
 #[cfg(not(target_os = "android"))]
 mod geometry;
 #[cfg(not(target_os = "android"))]
+mod stitch;
+#[cfg(not(target_os = "android"))]
 pub use geometry::{
     mars_isp_align_sad_v1, mars_isp_blend_feather_v1, mars_isp_fisheye_maps_v1,
     mars_isp_polar_maps_v1, mars_isp_polar_unwrap_v1, mars_isp_remap_v1, mars_isp_resize_v1,
     mars_isp_rotate_v1,
+};
+#[cfg(not(target_os = "android"))]
+pub use stitch::{
+    mars_isp_stitch_align_horizontal_sectors_v1, mars_isp_stitch_align_sad_v1,
+    mars_isp_stitch_align_vertical_sectors_v1, mars_isp_stitch_equalize_ramp_v1,
+    mars_isp_stitch_fixed_to_png_v1, mars_isp_stitch_fixed_to_raw_v1,
+    mars_isp_stitch_fixed_v1, mars_isp_stitch_free_v1, mars_isp_stitch_placed_v1,
+    mars_isp_stitch_sad_v1,
 };
 
 #[cfg(not(target_os = "android"))]

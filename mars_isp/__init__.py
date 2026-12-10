@@ -99,6 +99,7 @@ from mars_isp.pipeline import (
     apply_step,
     available_steps,
 )
+from mars_isp import stitch
 from mars_isp.raw import RawStacker, build_defect_map, load_defect_map
 from mars_isp.stream import (
     LatestFramePipeline,
@@ -132,4 +133,5 @@ __all__ = [
     "parse_stream_roi", "flip_roi_norm", "crop_roi", "crop_roi_with_norm", "embed_jpeg_roi_tag", "extract_jpeg_roi_tag",
     "rho_per_focal", "theta_from_rho_per_focal",
     "build_fisheye_undistort_maps", "build_borehole_unwrap_maps", "build_borehole_wall_maps",
+    "stitch",
 ]
