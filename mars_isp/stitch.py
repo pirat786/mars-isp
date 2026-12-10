@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 from typing import Literal, Sequence
 
 import numpy as np
@@ -507,14 +508,279 @@ def stitch_vertical_seam(
     return _result_to_array(res)
 
 
+def flip_180(arr: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
+    """Return a C-contiguous 180-degree rotated copy of a uint8 image array."""
+    return np.ascontiguousarray(arr[::-1, ::-1])
+
+
+def align_halves(
+    top: npt.NDArray[np.uint8],
+    bottom: npt.NDArray[np.uint8],
+    *,
+    rotate_bottom_180: bool = False,
+    min_overlap: int = 40,
+    max_overlap: int | None = None,
+    max_drift_x: int = 120,
+) -> tuple[int, int, float]:
+    """Two-stage coarse-to-fine vertical ZMSAD alignment returning ``(dy, dx, confidence)``."""
+    top_arr = np.ascontiguousarray(top, dtype=np.uint8)
+    bot_arr = np.ascontiguousarray(bottom, dtype=np.uint8)
+    if rotate_bottom_180:
+        bot_arr = flip_180(bot_arr)
+
+    max_ov = max_overlap if max_overlap is not None else int(min(top_arr.shape[0], bot_arr.shape[0]) * 0.9)
+    min_ov = min(int(min_overlap), max(8, max_ov // 2))
+
+    if max(top_arr.shape[0], top_arr.shape[1]) > 900 and max_ov - min_ov > 40:
+        t_ds = np.ascontiguousarray(top_arr[::2, ::2])
+        b_ds = np.ascontiguousarray(bot_arr[::2, ::2])
+        dx_2, dy_2, _ = align_sad(
+            t_ds,
+            b_ds,
+            min_overlap_x=max(8, min_ov // 2),
+            max_overlap_x=max(16, max_ov // 2),
+            max_dy=max(4, int(max_drift_x) // 2),
+            stride_step=2,
+            axis="vertical",
+            metric="zmsad",
+            roi_margin=0.1,
+        )
+        dx_est = int(dx_2) * 2
+        ov_est = top_arr.shape[0] - int(dy_2) * 2
+        ref_min_ov = max(min_ov, ov_est - 10)
+        ref_max_ov = min(max_ov, ov_est + 10)
+        if ref_min_ov <= ref_max_ov:
+            x0_t = max(0, dx_est)
+            x0_b = max(0, -dx_est)
+            cw = min(top_arr.shape[1] - x0_t, bot_arr.shape[1] - x0_b)
+            if cw >= 64:
+                t_win = np.ascontiguousarray(top_arr[:, x0_t:x0_t + cw])
+                b_win = np.ascontiguousarray(bot_arr[:, x0_b:x0_b + cw])
+                r_dx, r_dy, r_conf = align_sad(
+                    t_win,
+                    b_win,
+                    min_overlap_x=ref_min_ov,
+                    max_overlap_x=ref_max_ov,
+                    max_dy=10,
+                    stride_step=1,
+                    axis="vertical",
+                    metric="zmsad",
+                    roi_margin=0.1,
+                )
+                return int(r_dy), int(dx_est + r_dx), float(r_conf)
+
+    dx_out, dy_out, conf = align_sad(
+        top_arr,
+        bot_arr,
+        min_overlap_x=min_ov,
+        max_overlap_x=int(max_ov),
+        max_dy=int(max_drift_x),
+        stride_step=1,
+        axis="vertical",
+        metric="zmsad",
+        roi_margin=0.1,
+    )
+    return int(dy_out), int(dx_out), float(conf)
+
+
+def estimate_halves_tilt(
+    top: npt.NDArray[np.uint8],
+    bottom: npt.NDArray[np.uint8],
+    dy: int,
+    dx: int,
+) -> float:
+    """Estimate micro-tilt (degrees) between two aligned halves using 4 vertical strips."""
+    x0_t = max(0, int(dx))
+    x0_b = max(0, -int(dx))
+    cw = min(top.shape[1] - x0_t, bottom.shape[1] - x0_b)
+    ov = top.shape[0] - int(dy)
+    margin = max(0, int(cw * 0.1))
+    usable_w = cw - 2 * margin
+    if usable_w < 200 or ov < 80:
+        return 0.0
+
+    t_ov = top[int(dy):, x0_t + margin:x0_t + cw - margin]
+    b_ov = bottom[:ov, x0_b + margin:x0_b + cw - margin]
+    strips = 4
+    sw = usable_w // strips
+    if sw < 40:
+        return 0.0
+
+    pts: list[tuple[float, float]] = []
+    min_ov = max(24, ov - 12)
+    for i in range(strips):
+        sx = i * sw
+        ex = (i + 1) * sw if i < strips - 1 else usable_w
+        st = np.ascontiguousarray(t_ov[:, sx:ex])
+        sb = np.ascontiguousarray(b_ov[:, sx:ex])
+        try:
+            _, s_dy, conf = align_sad(
+                st,
+                sb,
+                min_overlap_x=min_ov,
+                max_overlap_x=ov,
+                max_dy=8,
+                stride_step=1,
+                axis="vertical",
+                metric="zmsad",
+            )
+        except Exception:
+            continue
+        if conf >= 0.85:
+            pts.append((sx + (ex - sx) * 0.5, float(s_dy)))
+
+    if len(pts) < 2:
+        return 0.0
+
+    slopes: list[float] = []
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            dx_c = pts[j][0] - pts[i][0]
+            if dx_c > 10.0:
+                slopes.append((pts[j][1] - pts[i][1]) / dx_c)
+    if not slopes:
+        return 0.0
+    slopes.sort()
+    return math.degrees(math.atan(slopes[len(slopes) // 2]))
+
+
+def stitch_halves(
+    top: npt.NDArray[np.uint8],
+    bottom: npt.NDArray[np.uint8],
+    *,
+    rotate_bottom_180: bool = True,
+    offset: tuple[int, int] | None = None,
+    min_overlap: int = 150,
+    max_overlap: int | None = None,
+    max_drift_x: int = 120,
+    seam_overlap: int | None = 140,
+    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
+    blend_width: int | None = 6,
+    low_band_width: int | None = 48,
+    gain_match: bool = True,
+    gain_mode: Literal["luma", "rgb"] = "rgb",
+    crop_margins: bool = True,
+    auto_rotate: bool = True,
+    use_dp_seam: bool = True,
+    feather_radius: int = 2,
+) -> tuple[npt.NDArray[np.uint8], tuple[int, int]]:
+    """Align and stitch two core halves into a single image array, returning ``(stitched, (dy, dx))``."""
+    top_arr = np.ascontiguousarray(top, dtype=np.uint8)
+    bot_arr = np.ascontiguousarray(bottom, dtype=np.uint8)
+    if rotate_bottom_180:
+        bot_arr = flip_180(bot_arr)
+
+    if offset is None:
+        dy, dx, base_conf = align_halves(
+            top_arr,
+            bot_arr,
+            rotate_bottom_180=False,
+            min_overlap=min_overlap,
+            max_overlap=max_overlap,
+            max_drift_x=max_drift_x,
+        )
+        if auto_rotate:
+            tilt = estimate_halves_tilt(top_arr, bot_arr, dy, dx)
+            if 0.08 <= abs(tilt) <= 2.5:
+                from mars_isp.ops_geo import rotate as _geo_rotate
+                rot_bot = _geo_rotate(bot_arr, -tilt)
+                if rot_bot is not None:
+                    r_dy, r_dx, r_conf = align_halves(
+                        top_arr,
+                        rot_bot,
+                        rotate_bottom_180=False,
+                        min_overlap=min_overlap,
+                        max_overlap=max_overlap,
+                        max_drift_x=max_drift_x,
+                    )
+                    if r_conf >= base_conf - 0.002:
+                        bot_arr, dy, dx = rot_bot, r_dy, r_dx
+    else:
+        dy, dx = int(offset[0]), int(offset[1])
+
+    if crop_margins:
+        x0_top = max(0, dx)
+        x0_bot = max(0, -dx)
+        common_w = min(top_arr.shape[1] - x0_top, bot_arr.shape[1] - x0_bot)
+        if common_w > 0:
+            top_arr = np.ascontiguousarray(top_arr[:, x0_top:x0_top + common_w])
+            bot_arr = np.ascontiguousarray(bot_arr[:, x0_bot:x0_bot + common_w])
+            dx = 0
+
+    actual_overlap = top_arr.shape[0] - dy
+    if (
+        use_dp_seam
+        and dx == 0
+        and top_arr.shape[1] == bot_arr.shape[1]
+        and actual_overlap >= 8
+        and dy + bot_arr.shape[0] > top_arr.shape[0]
+    ):
+        dp_band = 220
+        if actual_overlap > dp_band:
+            trim_top = actual_overlap - dp_band
+            if trim_top < bot_arr.shape[0] - 16:
+                bot_arr = np.ascontiguousarray(bot_arr[trim_top:, :])
+                dy = top_arr.shape[0] - dp_band
+        out = stitch_vertical_seam(
+            top_arr,
+            bot_arr,
+            dy=dy,
+            feather_radius=feather_radius,
+            gain_match=gain_match,
+        )
+        return out, (dy, dx)
+
+    if seam_overlap is not None and actual_overlap > seam_overlap and dy + bot_arr.shape[0] > top_arr.shape[0]:
+        trim_top = actual_overlap - seam_overlap
+        if trim_top < bot_arr.shape[0] - 16:
+            if offset is None:
+                band = min(seam_overlap + 40, top_arr.shape[0], bot_arr.shape[0] - trim_top)
+                if band >= 48 and top_arr.shape[1] >= 64:
+                    pad = min(20, trim_top)
+                    s_top = np.ascontiguousarray(top_arr[top_arr.shape[0] - band:, :])
+                    s_bot = np.ascontiguousarray(bot_arr[trim_top - pad:trim_top - pad + band + pad, :])
+                    _, ldy, _ = align_sad(
+                        s_top,
+                        s_bot,
+                        min_overlap_x=max(24, band - 32),
+                        max_overlap_x=band,
+                        max_dy=14,
+                        stride_step=1,
+                        axis="vertical",
+                        metric="zmsad",
+                        roi_margin=0.1,
+                    )
+                    shift_y = ldy - pad
+                    trim_top = max(0, min(bot_arr.shape[0] - 16, trim_top - shift_y))
+            bot_arr = np.ascontiguousarray(bot_arr[trim_top:, :])
+            dy = top_arr.shape[0] - (actual_overlap - trim_top)
+
+    out = stitch_fixed(
+        [top_arr, bot_arr],
+        dx=dx,
+        dy=dy,
+        curve=curve,
+        blend_width=blend_width,
+        low_band_width=low_band_width,
+        gain_match=gain_match,
+        gain_mode=gain_mode,
+        axis="vertical",
+    )
+    return out, (dy, dx)
+
+
 __all__ = [
+    "align_halves",
     "align_horizontal_sectors",
     "align_sad",
     "align_vertical_sectors",
     "equalize_seam_ramp",
+    "estimate_halves_tilt",
+    "flip_180",
     "stitch_fixed",
     "stitch_fixed_to_png",
     "stitch_fixed_to_raw",
+    "stitch_halves",
     "stitch_placed",
     "stitch_sad",
     "stitch_sad_with_report",

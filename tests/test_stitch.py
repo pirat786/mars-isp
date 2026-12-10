@@ -56,3 +56,22 @@ def test_stitch_vertical_seam():
     out = stitch.stitch_vertical_seam(top, bot, dy=20, feather_radius=2, gain_match=False)
     assert out.shape == (60, 32, 3)
     assert out[30, 16, 0] < 150
+
+
+def test_align_and_stitch_halves():
+    y, x = np.mgrid[0:120, 0:60]
+    full = np.stack([(x * 5 + y * 3) % 256, (x * 2 + y * 7) % 256, (x ^ y) % 256], axis=-1).astype(np.uint8)
+    top = np.ascontiguousarray(full[:80])
+    bot_raw = stitch.flip_180(full[40:])
+
+    dy, dx, conf = stitch.align_halves(top, bot_raw, rotate_bottom_180=True, min_overlap=20, max_overlap=60, max_drift_x=5)
+    assert dy == 40
+    assert dx == 0
+    assert conf > 0.95
+
+    out, (s_dy, s_dx) = stitch.stitch_halves(
+        top, bot_raw, rotate_bottom_180=True, min_overlap=20, max_overlap=60, max_drift_x=5
+    )
+    assert s_dy == 40
+    assert s_dx == 0
+    assert out.shape == (120, 60, 3)
