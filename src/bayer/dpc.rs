@@ -28,6 +28,21 @@ fn dpc_pixel_u16(
 
 
 #[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::__m256;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn defect_mask(center: __m256, mn: __m256, mx: __m256, abs: __m256, rel: __m256) -> __m256 {
+    use core::arch::x86_64::*;
+    let hi = _mm256_add_ps(mx, _mm256_max_ps(abs, _mm256_mul_ps(rel, mx)));
+    let lo = _mm256_sub_ps(mn, _mm256_max_ps(abs, _mm256_mul_ps(rel, mn)));
+    _mm256_or_ps(
+        _mm256_cmp_ps(center, hi, _CMP_GT_OQ),
+        _mm256_cmp_ps(center, lo, _CMP_LT_OQ),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dpc_row_f32_avx2(
     r_top: &[f32],
@@ -70,11 +85,8 @@ unsafe fn dpc_row_f32_avx2(
             let mx78 = _mm256_max_ps(n7, n8);
             let mx = _mm256_max_ps(_mm256_max_ps(mx01, mx23), _mm256_max_ps(mx56, mx78));
 
-            let thr_hi = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mx));
-            let thr_lo = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mn));
-            let hi_mask = _mm256_cmp_ps(center, _mm256_add_ps(mx, thr_hi), _CMP_GT_OQ);
-            let lo_mask = _mm256_cmp_ps(center, _mm256_sub_ps(mn, thr_lo), _CMP_LT_OQ);
-            let bad = _mm256_movemask_ps(_mm256_or_ps(hi_mask, lo_mask));
+            let mask = defect_mask(center, mn, mx, abs_v, rel_v);
+            let bad = _mm256_movemask_ps(mask);
 
             if bad == 0 {
                 _mm256_storeu_ps(out_row.as_mut_ptr().add(x), center);
@@ -145,30 +157,22 @@ unsafe fn dpc_row_u16_avx2(
                 _mm256_max_ps(_mm256_max_ps(n5, n6), _mm256_max_ps(n7, n8)),
             );
 
-            let thr_hi = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mx));
-            let thr_lo = _mm256_max_ps(abs_v, _mm256_mul_ps(rel_v, mn));
-            let hi_mask = _mm256_cmp_ps(center, _mm256_add_ps(mx, thr_hi), _CMP_GT_OQ);
-            let lo_mask = _mm256_cmp_ps(center, _mm256_sub_ps(mn, thr_lo), _CMP_LT_OQ);
-            let bad = _mm256_movemask_ps(_mm256_or_ps(hi_mask, lo_mask));
+            let mask = defect_mask(center, mn, mx, abs_v, rel_v);
+            let bad = _mm256_movemask_ps(mask);
 
-            if bad == 0 {
-                _mm256_storeu_ps(out_row.as_mut_ptr().add(x), center);
+            let result = if bad == 0 {
+                center
             } else {
-                for k in 0..8 {
-                    let xi = x + k;
-                    let c = f32::from(r_mid[xi]);
-                    if (bad & (1 << k)) != 0 {
-                        out_row[xi] = median9([
-                            f32::from(r_top[xi - 2]), f32::from(r_top[xi]), f32::from(r_top[xi + 2]),
-                            f32::from(r_mid[xi - 2]), c,                    f32::from(r_mid[xi + 2]),
-                            f32::from(r_bot[xi - 2]), f32::from(r_bot[xi]), f32::from(r_bot[xi + 2]),
-                        ]);
-                        fixed += 1;
-                    } else {
-                        out_row[xi] = c;
-                    }
-                }
-            }
+                fixed += bad.count_ones() as usize;
+                // All inputs are exactly representable u16 values.
+                let med = crate::median9_by(
+                    [n0, n1, n2, n3, center, n5, n6, n7, n8],
+                    |a, b| _mm256_min_ps(a, b),
+                    |a, b| _mm256_max_ps(a, b),
+                );
+                _mm256_blendv_ps(center, med, mask)
+            };
+            _mm256_storeu_ps(out_row.as_mut_ptr().add(x), result);
         }
         x += 8;
     }
@@ -219,7 +223,8 @@ fn dpc_rows_impl<S: Copy, D: Copy>(
         let out_row = &mut dst_rows[dy_local * width..(dy_local + 1) * width];
 
         let left_end = width.min(2);
-        for x in 0..left_end {
+        let inner_end = width.saturating_sub(2);
+        for x in (0..left_end).chain(inner_end.max(left_end)..width) {
             let px = x % 2;
             let cx = x / 2;
             let ch_w = (width - px).div_ceil(2);
@@ -234,7 +239,6 @@ fn dpc_rows_impl<S: Copy, D: Copy>(
             fixed += usize::from(hit);
         }
 
-        let inner_end = width.saturating_sub(2);
         let mut x = 2usize;
         if inner_end > 2 {
             let (next_x, simd_fixed) = simd_row(r_top, r_mid, r_bot, out_row);
@@ -250,21 +254,6 @@ fn dpc_rows_impl<S: Copy, D: Copy>(
             out_row[x] = val;
             fixed += usize::from(hit);
             x += 1;
-        }
-
-        for x in inner_end.max(left_end)..width {
-            let px = x % 2;
-            let cx = x / 2;
-            let ch_w = (width - px).div_ceil(2);
-            let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
-            let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
-            let (val, hit) = scalar_px(
-                r_top[rx_m1], r_top[x], r_top[rx_p1],
-                r_mid[rx_m1], r_mid[x], r_mid[rx_p1],
-                r_bot[rx_m1], r_bot[x], r_bot[rx_p1],
-            );
-            out_row[x] = val;
-            fixed += usize::from(hit);
         }
     }
     fixed
@@ -516,26 +505,33 @@ unsafe fn dpc_row_u16_to_u16_avx2(
             let lo_bad = _mm256_subs_epu16(lo_bound, center);
             let any = _mm256_or_si256(hi_bad, lo_bad);
 
-            if _mm256_testz_si256(any, any) != 0 {
-                _mm256_storeu_si256(out_row.as_mut_ptr().add(x).cast(), center);
+            let result = if _mm256_testz_si256(any, any) != 0 {
+                center
             } else {
-                _mm256_storeu_si256(out_row.as_mut_ptr().add(x).cast(), center);
-                let mut lanes = [0u16; 16];
-                _mm256_storeu_si256(lanes.as_mut_ptr().cast(), any);
-                for (k, &flag) in lanes.iter().enumerate() {
-                    if flag != 0 {
-                        let xi = x + k;
-                        let (val, hit) = dpc_pixel_u16(
-                            r_top[xi - 2], r_top[xi], r_top[xi + 2],
-                            r_mid[xi - 2], r_mid[xi], r_mid[xi + 2],
-                            r_bot[xi - 2], r_bot[xi], r_bot[xi + 2],
-                            abs_thr, rel_thr,
-                        );
-                        out_row[xi] = val;
-                        fixed += usize::from(hit);
-                    }
-                }
-            }
+                // Q16 is only a prefilter. Recheck both halves in f32 to
+                // preserve the scalar thresholds even near rounding boundaries.
+                let widen = |v| _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v));
+                let low = |v| widen(_mm256_castsi256_si128(v));
+                let high = |v| widen(_mm256_extracti128_si256::<1>(v));
+                let abs = _mm256_set1_ps(abs_thr);
+                let rel = _mm256_set1_ps(rel_thr);
+                let check = |c, lo, hi| _mm256_castps_si256(defect_mask(c, lo, hi, abs, rel));
+                let lower = check(low(center), low(mn), low(mx));
+                let upper = check(high(center), high(mn), high(mx));
+                // packs_epi32 interleaves 128-bit halves. Restore sample order.
+                let mask = _mm256_permute4x64_epi64::<0xd8>(_mm256_packs_epi32(lower, upper));
+                let mask = _mm256_andnot_si256(
+                    _mm256_cmpeq_epi16(any, _mm256_setzero_si256()), mask,
+                );
+                fixed += _mm256_movemask_epi8(mask).count_ones() as usize / 2;
+                let med = crate::median9_by(
+                    [n0, n1, n2, n3, center, n5, n6, n7, n8],
+                    |a, b| _mm256_min_epu16(a, b),
+                    |a, b| _mm256_max_epu16(a, b),
+                );
+                _mm256_blendv_epi8(center, med, mask)
+            };
+            _mm256_storeu_si256(out_row.as_mut_ptr().add(x).cast(), result);
         }
         x += 16;
     }
@@ -608,10 +604,8 @@ unsafe fn dpc_row_u16_to_u16_neon(
             let lo_bad = vqsubq_u16(lo_bound, center);
             let any = vorrq_u16(hi_bad, lo_bad);
 
-            if vmaxvq_u16(any) == 0 {
-                vst1q_u16(out_row.as_mut_ptr().add(x), center);
-            } else {
-                vst1q_u16(out_row.as_mut_ptr().add(x), center);
+            vst1q_u16(out_row.as_mut_ptr().add(x), center);
+            if vmaxvq_u16(any) != 0 {
                 let mut lanes = [0u16; 8];
                 vst1q_u16(lanes.as_mut_ptr(), any);
                 for (k, &flag) in lanes.iter().enumerate() {

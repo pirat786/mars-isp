@@ -785,7 +785,8 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
 
     let pad = 8usize;
     let stride = width * 3;
-    let band_rows = (height / crate::resolve_max_threads().max(1)).clamp(64, 512);
+    let threads = crate::parallel_threads(height, pixels, 131_072);
+    let band_rows = height.div_ceil(threads).clamp(64, 512);
     let band_bytes = band_rows * stride;
     let num_bands = height.div_ceil(band_rows);
     let max_bw = (DEFRINGE_TILE_W + 2 * pad).min(width);
@@ -853,12 +854,11 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
         }
     };
 
-    if num_bands > 1 && pixels >= 131_072 {
+    if num_bands > 1 && threads > 1 {
         let chunk_slots: Vec<std::sync::Mutex<Option<&mut [u8]>>> = d
             .chunks_mut(band_bytes)
             .map(|c| std::sync::Mutex::new(Some(c)))
             .collect();
-        let threads = crate::parallel_threads(height, pixels, 131_072);
         crate::parallel_for(num_bands, threads, |b_idx| {
             let Ok(mut guard) = chunk_slots[b_idx].lock() else { return; };
             let Some(chunk) = guard.take() else { return; };

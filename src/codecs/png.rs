@@ -57,7 +57,7 @@ unsafe fn adler32_avx2(adler: u32, data: &[u8]) -> u32 {
         s1 %= MOD;
         s2 %= MOD;
     }
-    (((s2 as u32) << 16) | (s1 as u32))
+    ((s2 as u32) << 16) | (s1 as u32)
 }
 
 #[inline]

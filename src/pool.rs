@@ -1,9 +1,26 @@
+// Flat buffers use synthetic rows to partition work on aligned boundaries.
 #[cfg(not(target_os = "android"))]
-pub(crate) fn parallel_threads(rows: usize, pixels: usize, min_pixels: usize) -> usize {
-    if rows < 128 || pixels < min_pixels {
+pub(crate) const ARRAY_CHUNK: usize = 4096;
+
+/// Each kernel supplies the workload at which two participants pay off.
+/// Scale with work, without allocating more workers than independent rows.
+/// A row can represent a tile, strip, or array chunk, not just a scanline.
+#[cfg(not(target_os = "android"))]
+fn work_limit(rows: usize, pixels: usize, min_pixels: usize) -> usize {
+    if rows < 2 || pixels < min_pixels {
         return 1;
     }
-    crate::resolve_max_threads().min(rows)
+    let per_thread = (min_pixels / 2).max(1);
+    rows.min(pixels / per_thread).max(1)
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn parallel_threads(rows: usize, pixels: usize, min_pixels: usize) -> usize {
+    let useful = work_limit(rows, pixels, min_pixels);
+    if useful == 1 {
+        return 1;
+    }
+    crate::resolve_max_threads().min(useful)
 }
 
 #[cfg(target_os = "android")]
@@ -202,7 +219,15 @@ mod worker_pool {
             guard.active_workers = 0;
             guard.fn_ptr = fn_ptr;
             guard.ctx_ptr = ctx_ptr;
-            pool.cv_worker.notify_all();
+            // The pool can retain more workers than this operation needs.
+            // Avoid waking the entire pool for a small job.
+            if target_workers >= current_spawned {
+                pool.cv_worker.notify_all();
+            } else {
+                for _ in 0..target_workers {
+                    pool.cv_worker.notify_one();
+                }
+            }
         }
 
         let _wait_guard = WaitWorkersGuard { pool };
@@ -334,5 +359,34 @@ pub(crate) fn parallel_zip2_mut<D1: Send, D2: Send, F: Fn(usize, &mut [D1], &mut
         });
     } else {
         f(0, dst1, dst2);
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workload_scales_with_kernel_cost_and_independent_rows() {
+        assert_eq!(work_limit(0, 0, 0), 1);
+        assert_eq!(work_limit(1, 1_000_000, 1), 1);
+        assert_eq!(work_limit(480, 65_535, 65_536), 1);
+        assert_eq!(work_limit(480, 65_536, 65_536), 2);
+        assert_eq!(work_limit(480, 131_072, 65_536), 4);
+        assert_eq!(work_limit(480, 131_072, 16_384), 16);
+        assert_eq!(work_limit(3, 10_000_000, 1), 3);
+        assert_eq!(work_limit(100, usize::MAX, 1), 100);
+    }
+
+    #[test]
+    fn varying_team_sizes_process_every_task_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for threads in [4, 2, 1, 3, 2, 4] {
+            let hits = [const { AtomicUsize::new(0) }; 97];
+            parallel_for(hits.len(), threads, |i| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(hits.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+        }
     }
 }

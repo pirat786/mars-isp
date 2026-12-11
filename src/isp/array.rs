@@ -1,7 +1,79 @@
 //! Parallel array compute primitives replacing slow single-threaded NumPy operations on large frames.
 use crate::{ffi_slice, ffi_slice_mut, parallel_for, parallel_threads, parallel_zip_rows};
 
-const CHUNK: usize = 65_536;
+use crate::pool::ARRAY_CHUNK as CHUNK;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn weighted_integer_avx2<T>(
+    a: &[T], b: &[T], dst: &mut [T], weights: [f32; 3],
+) -> usize {
+    use core::arch::x86_64::*;
+    let [alpha, beta, gamma] = weights.map(|v| _mm256_set1_ps(v));
+    let limit = _mm256_set1_ps(if size_of::<T>() == 1 { 255.0 } else { 65535.0 });
+    let mut i = 0;
+    // Called only for u8/u16 slices of equal length.
+    while i + 8 <= dst.len() {
+        unsafe {
+            let load = |p: *const T| {
+                let v = if size_of::<T>() == 1 {
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.add(i).cast()))
+                } else {
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(p.add(i).cast()))
+                };
+                _mm256_cvtepi32_ps(v)
+            };
+            let x = _mm256_mul_ps(load(a.as_ptr()), alpha);
+            let y = _mm256_mul_ps(load(b.as_ptr()), beta);
+            let v = _mm256_add_ps(_mm256_add_ps(x, y), gamma);
+            let clamped = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), limit);
+            let rounded = crate::round_samples(clamped);
+            let packed = _mm_packus_epi32(
+                _mm256_castsi256_si128(rounded), _mm256_extracti128_si256::<1>(rounded),
+            );
+            let out = dst.as_mut_ptr().add(i);
+            if size_of::<T>() == 1 {
+                _mm_storel_epi64(out.cast(), _mm_packus_epi16(packed, packed));
+            } else {
+                _mm_storeu_si128(out.cast(), packed);
+            }
+        }
+        i += 8;
+    }
+    i
+}
+
+unsafe fn binary_op<T: Copy + Send + Sync>(
+    a: *const u8,
+    b: *const u8,
+    dst: *mut u8,
+    len: usize,
+    weights: Option<[f32; 3]>,
+    op: impl Fn(T, T) -> T + Sync,
+) -> i32 {
+    let (Some(sa), Some(sb), Some(d)) = (
+        unsafe { ffi_slice(a.cast::<T>(), len) },
+        unsafe { ffi_slice(b.cast::<T>(), len) },
+        unsafe { ffi_slice_mut(dst.cast::<T>(), len) },
+    ) else {
+        return -1;
+    };
+    let rows = len.div_ceil(CHUNK);
+    parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
+        let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
+        let first = match weights {
+            Some(_weights) if size_of::<T>() <= 2 => crate::simd_dispatch!(
+                avx2 => unsafe { weighted_integer_avx2(ca, cb, cd, _weights) },
+                fallback => 0,
+            ),
+            _ => 0,
+        };
+        for ((&va, &vb), out) in ca[first..].iter().zip(&cb[first..]).zip(&mut cd[first..]) {
+            *out = op(va, vb);
+        }
+    });
+    0
+}
 
 /// Element-wise `|a - b|` for `u8`, `u16`, or `f32` buffers in parallel.
 ///
@@ -18,34 +90,10 @@ pub unsafe extern "C" fn mars_isp_absdiff_v1(
     if len == 0 {
         return -1;
     }
-    let rows = len.div_ceil(CHUNK);
-    unsafe fn absdiff_typed<T: Copy + Send + Sync>(
-        a: *const u8,
-        b: *const u8,
-        dst: *mut u8,
-        len: usize,
-        rows: usize,
-        op: fn(T, T) -> T,
-    ) -> i32 {
-        let (Some(sa), Some(sb), Some(d)) = (
-            unsafe { ffi_slice(a.cast::<T>(), len) },
-            unsafe { ffi_slice(b.cast::<T>(), len) },
-            unsafe { ffi_slice_mut(dst.cast::<T>(), len) },
-        ) else {
-            return -1;
-        };
-        parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-            let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
-            for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
-                *out = op(va, vb);
-            }
-        });
-        0
-    }
     match sample_bytes {
-        1 => unsafe { absdiff_typed::<u8>(a, b, dst, len, rows, u8::abs_diff) },
-        2 => unsafe { absdiff_typed::<u16>(a, b, dst, len, rows, u16::abs_diff) },
-        4 => unsafe { absdiff_typed::<f32>(a, b, dst, len, rows, |x, y| (x - y).abs()) },
+        1 => unsafe { binary_op::<u8>(a, b, dst, len, None, u8::abs_diff) },
+        2 => unsafe { binary_op::<u16>(a, b, dst, len, None, u16::abs_diff) },
+        4 => unsafe { binary_op::<f32>(a, b, dst, len, None, |x, y| (x - y).abs()) },
         _ => -1,
     }
 }
@@ -68,59 +116,15 @@ pub unsafe extern "C" fn mars_isp_add_weighted_v1(
     if len == 0 {
         return -1;
     }
-    let rows = len.div_ceil(CHUNK);
-    match sample_bytes {
-        1 => {
-            let (Some(sa), Some(sb), Some(d)) = (
-                unsafe { ffi_slice(a, len) },
-                unsafe { ffi_slice(b, len) },
-                unsafe { ffi_slice_mut(dst, len) },
-            ) else {
-                return -1;
-            };
-            parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-                let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
-                for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
-                    let v = f32::from(va) * alpha + f32::from(vb) * beta + gamma;
-                    *out = v.round().clamp(0.0, 255.0) as u8;
-                }
-            });
-            0
+    let weights = Some([alpha, beta, gamma]);
+    let weighted = |x: f32, y: f32| x * alpha + y * beta + gamma;
+    unsafe {
+        match sample_bytes {
+            1 => binary_op::<u8>(a, b, dst, len, weights, |x, y| weighted(x.into(), y.into()).round() as u8),
+            2 => binary_op::<u16>(a, b, dst, len, weights, |x, y| weighted(x.into(), y.into()).round() as u16),
+            4 => binary_op::<f32>(a, b, dst, len, None, weighted),
+            _ => -1,
         }
-        2 => {
-            let (Some(sa), Some(sb), Some(d)) = (
-                unsafe { ffi_slice(a.cast::<u16>(), len) },
-                unsafe { ffi_slice(b.cast::<u16>(), len) },
-                unsafe { ffi_slice_mut(dst.cast::<u16>(), len) },
-            ) else {
-                return -1;
-            };
-            parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-                let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
-                for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
-                    let v = f32::from(va) * alpha + f32::from(vb) * beta + gamma;
-                    *out = v.round().clamp(0.0, 65535.0) as u16;
-                }
-            });
-            0
-        }
-        4 => {
-            let (Some(sa), Some(sb), Some(d)) = (
-                unsafe { ffi_slice(a.cast::<f32>(), len) },
-                unsafe { ffi_slice(b.cast::<f32>(), len) },
-                unsafe { ffi_slice_mut(dst.cast::<f32>(), len) },
-            ) else {
-                return -1;
-            };
-            parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-                let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
-                for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
-                    *out = va * alpha + vb * beta + gamma;
-                }
-            });
-            0
-        }
-        _ => -1,
     }
 }
 
@@ -259,45 +263,31 @@ pub unsafe extern "C" fn mars_isp_apply_lut_v1(
     if len == 0 {
         return -1;
     }
-    let rows = len.div_ceil(CHUNK);
+    unsafe fn apply<S: Copy + Into<usize> + Sync, D: Copy + Send + Sync, const BINS: usize>(
+        src: *const u8, dst: *mut u8, len: usize, lut: *const u8,
+    ) -> i32 {
+        let (Some(s), Some(d), Some(table)) = (unsafe {
+            (ffi_slice(src.cast::<S>(), len), ffi_slice_mut(dst.cast::<D>(), len),
+             ffi_slice(lut.cast::<D>(), BINS))
+        }) else { return -1; };
+        let table: &[D; BINS] = table.try_into().unwrap();
+        let rows = len.div_ceil(CHUNK);
+        parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
+            for (&v, out) in sc.iter().zip(dc) {
+                *out = table[v.into()];
+            }
+        });
+        0
+    }
     unsafe {
         match (src_bytes, dst_bytes) {
-            (1, 1) if lut_len >= 256 => {
-                let (Some(s), Some(d), Some(l)) = (ffi_slice(src, len), ffi_slice_mut(dst, len), ffi_slice(lut, 256)) else { return -1; };
-                parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
-                    for (&v, out) in sc.iter().zip(dc.iter_mut()) {
-                        *out = l[usize::from(v)];
-                    }
-                });
-            }
-            (1, 2) if lut_len >= 256 => {
-                let (Some(s), Some(d), Some(l)) = (ffi_slice(src, len), ffi_slice_mut(dst.cast::<u16>(), len), ffi_slice(lut.cast::<u16>(), 256)) else { return -1; };
-                parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
-                    for (&v, out) in sc.iter().zip(dc.iter_mut()) {
-                        *out = l[usize::from(v)];
-                    }
-                });
-            }
-            (2, 1) if lut_len >= 65_536 => {
-                let (Some(s), Some(d), Some(l)) = (ffi_slice(src.cast::<u16>(), len), ffi_slice_mut(dst, len), ffi_slice(lut, 65_536)) else { return -1; };
-                parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
-                    for (&v, out) in sc.iter().zip(dc.iter_mut()) {
-                        *out = l[usize::from(v)];
-                    }
-                });
-            }
-            (2, 2) if lut_len >= 65_536 => {
-                let (Some(s), Some(d), Some(l)) = (ffi_slice(src.cast::<u16>(), len), ffi_slice_mut(dst.cast::<u16>(), len), ffi_slice(lut.cast::<u16>(), 65_536)) else { return -1; };
-                parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
-                    for (&v, out) in sc.iter().zip(dc.iter_mut()) {
-                        *out = l[usize::from(v)];
-                    }
-                });
-            }
-            _ => return -1,
+            (1, 1) if lut_len >= 256 => apply::<u8, u8, 256>(src, dst, len, lut),
+            (1, 2) if lut_len >= 256 => apply::<u8, u16, 256>(src, dst, len, lut),
+            (2, 1) if lut_len >= 65_536 => apply::<u16, u8, 65_536>(src, dst, len, lut),
+            (2, 2) if lut_len >= 65_536 => apply::<u16, u16, 65_536>(src, dst, len, lut),
+            _ => -1,
         }
     }
-    0
 }
 
 /// Compute `median` and `MAD` (`median(|x - median|)`) of a `f32` array via `select_nth_unstable`.
@@ -435,39 +425,26 @@ pub unsafe extern "C" fn mars_isp_split_channels_v1(
     let Some(ptrs) = (unsafe { ffi_slice(planes, channels) }) else {
         return -1;
     };
+    unsafe fn run<T: Copy + Send + Sync>(
+        src: *const u8, ptrs: &[*mut u8], pixels: usize, total: usize,
+    ) -> i32 {
+        let Some(image) = (unsafe { ffi_slice(src.cast::<T>(), total) }) else { return -1; };
+        let mut planes = Vec::with_capacity(ptrs.len());
+        for &ptr in ptrs {
+            let Some(plane) = (unsafe { ffi_slice_mut(ptr.cast::<T>(), pixels) }) else { return -1; };
+            planes.push(plane);
+        }
+        split_typed(image, &mut planes, pixels, ptrs.len());
+        0
+    }
     unsafe {
         match sample_bytes {
-            1 => {
-                let Some(s) = ffi_slice(src, total) else { return -1; };
-                let mut pl = Vec::with_capacity(channels);
-                for &p in ptrs {
-                    let Some(sl) = ffi_slice_mut(p, pixels) else { return -1; };
-                    pl.push(sl);
-                }
-                split_typed(s, &mut pl, pixels, channels);
-            }
-            2 => {
-                let Some(s) = ffi_slice(src.cast::<u16>(), total) else { return -1; };
-                let mut pl = Vec::with_capacity(channels);
-                for &p in ptrs {
-                    let Some(sl) = ffi_slice_mut(p.cast::<u16>(), pixels) else { return -1; };
-                    pl.push(sl);
-                }
-                split_typed(s, &mut pl, pixels, channels);
-            }
-            4 => {
-                let Some(s) = ffi_slice(src.cast::<u32>(), total) else { return -1; };
-                let mut pl = Vec::with_capacity(channels);
-                for &p in ptrs {
-                    let Some(sl) = ffi_slice_mut(p.cast::<u32>(), pixels) else { return -1; };
-                    pl.push(sl);
-                }
-                split_typed(s, &mut pl, pixels, channels);
-            }
-            _ => return -1,
+            1 => run::<u8>(src, ptrs, pixels, total),
+            2 => run::<u16>(src, ptrs, pixels, total),
+            4 => run::<u32>(src, ptrs, pixels, total),
+            _ => -1,
         }
     }
-    0
 }
 
 /// Interleave `3` or `4` contiguous `H x W` planes into `H x W x (3|4)` (`u8`/`u16`/`f32`).
@@ -491,39 +468,26 @@ pub unsafe extern "C" fn mars_isp_merge_channels_v1(
     let Some(ptrs) = (unsafe { ffi_slice(planes, channels) }) else {
         return -1;
     };
+    unsafe fn run<T: Copy + Send + Sync>(
+        dst: *mut u8, ptrs: &[*const u8], pixels: usize, total: usize,
+    ) -> i32 {
+        let Some(image) = (unsafe { ffi_slice_mut(dst.cast::<T>(), total) }) else { return -1; };
+        let mut planes = Vec::with_capacity(ptrs.len());
+        for &ptr in ptrs {
+            let Some(plane) = (unsafe { ffi_slice(ptr.cast::<T>(), pixels) }) else { return -1; };
+            planes.push(plane);
+        }
+        merge_typed(&planes, image, pixels, ptrs.len());
+        0
+    }
     unsafe {
         match sample_bytes {
-            1 => {
-                let Some(d) = ffi_slice_mut(dst, total) else { return -1; };
-                let mut pl = Vec::with_capacity(channels);
-                for &p in ptrs {
-                    let Some(sl) = ffi_slice(p, pixels) else { return -1; };
-                    pl.push(sl);
-                }
-                merge_typed(&pl, d, pixels, channels);
-            }
-            2 => {
-                let Some(d) = ffi_slice_mut(dst.cast::<u16>(), total) else { return -1; };
-                let mut pl = Vec::with_capacity(channels);
-                for &p in ptrs {
-                    let Some(sl) = ffi_slice(p.cast::<u16>(), pixels) else { return -1; };
-                    pl.push(sl);
-                }
-                merge_typed(&pl, d, pixels, channels);
-            }
-            4 => {
-                let Some(d) = ffi_slice_mut(dst.cast::<u32>(), total) else { return -1; };
-                let mut pl = Vec::with_capacity(channels);
-                for &p in ptrs {
-                    let Some(sl) = ffi_slice(p.cast::<u32>(), pixels) else { return -1; };
-                    pl.push(sl);
-                }
-                merge_typed(&pl, d, pixels, channels);
-            }
-            _ => return -1,
+            1 => run::<u8>(dst, ptrs, pixels, total),
+            2 => run::<u16>(dst, ptrs, pixels, total),
+            4 => run::<u32>(dst, ptrs, pixels, total),
+            _ => -1,
         }
     }
-    0
 }
 
 /// Compute global `(min, max)` of a `u8`, `u16`, or `f32` buffer in parallel.
@@ -588,6 +552,56 @@ pub unsafe extern "C" fn mars_isp_minmax_v1(
     0
 }
 
+pub(crate) fn histogram<T: Copy + Into<usize> + Sync>(src: &[T], bins: &mut [u32]) {
+    let len = src.len();
+    // Bound the cost of zeroing and merging the larger 16-bit tables.
+    let threads = parallel_threads(len.div_ceil(CHUNK), len, 131_072)
+        .min((len / (4 * bins.len())).max(1));
+    let count = |samples: &[T], hist: &mut [u32]| {
+        // Independent counters break the dependency chain on flat images.
+        if size_of::<T>() == 1 && samples.len() >= 4096 {
+            let mut aux = [[0u32; 256]; 3];
+            let mut groups = samples.chunks_exact(4);
+            for group in &mut groups {
+                hist[group[0].into()] += 1;
+                aux[0][group[1].into()] += 1;
+                aux[1][group[2].into()] += 1;
+                aux[2][group[3].into()] += 1;
+            }
+            for &v in groups.remainder() {
+                hist[v.into()] += 1;
+            }
+            for i in 0..256 {
+                hist[i] += aux[0][i] + aux[1][i] + aux[2][i];
+            }
+            return;
+        }
+        for &v in samples {
+            hist[v.into()] += 1;
+        }
+    };
+    if threads == 1 {
+        count(src, bins);
+        return;
+    }
+    let per = len.div_ceil(threads);
+    let locals: Vec<_> = (0..threads).map(|_| std::sync::OnceLock::new()).collect();
+    parallel_for(threads, threads, |i| {
+        locals[i].get_or_init(|| {
+            let mut local = vec![0u32; bins.len()];
+            let start = i * per;
+            count(&src[start..(start + per).min(len)], &mut local);
+            local
+        });
+    });
+    for local in locals {
+        let local = local.into_inner().expect("completed histogram task");
+        for (sum, &value) in bins.iter_mut().zip(&local) {
+            *sum += value;
+        }
+    }
+}
+
 /// Compute `u8` (256 bins) or `u16` (65536 bins) histogram in parallel.
 ///
 /// # Safety
@@ -607,40 +621,16 @@ pub unsafe extern "C" fn mars_isp_histogram_v1(
         return -1;
     };
     bins.fill(0);
-    let threads = parallel_threads(len.div_ceil(CHUNK), len, 131_072);
-    let per = len.div_ceil(threads);
     match sample_bytes {
         1 if n_bins >= 256 => {
             let Some(s) = (unsafe { ffi_slice(src, len) }) else { return -1; };
-            let locals: Vec<std::sync::Mutex<Vec<u32>>> = (0..threads).map(|_| std::sync::Mutex::new(vec![0u32; 256])).collect();
-            parallel_for(threads, threads, |t| {
-                let st = t * per;
-                if st >= len { return; }
-                let en = (st + per).min(len);
-                let mut h = [0u32; 256];
-                for &v in &s[st..en] {
-                    h[usize::from(v)] += 1;
-                }
-                if let Ok(mut g) = locals[t].lock() {
-                    g.copy_from_slice(&h);
-                }
-            });
-            for loc in locals {
-                if let Ok(g) = loc.lock() {
-                    for (dst, &cnt) in bins[..256].iter_mut().zip(g.iter()) {
-                        *dst += cnt;
-                    }
-                }
-            }
-            0
+            histogram(s, &mut bins[..256]);
         }
         2 if n_bins >= 65_536 => {
             let Some(s) = (unsafe { ffi_slice(src.cast::<u16>(), len) }) else { return -1; };
-            for &v in s {
-                bins[usize::from(v)] += 1;
-            }
-            0
+            histogram(s, &mut bins[..65_536]);
         }
-        _ => -1,
+        _ => return -1,
     }
+    0
 }

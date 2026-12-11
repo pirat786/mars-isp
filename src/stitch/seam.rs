@@ -72,8 +72,6 @@ pub fn stitch_vertical_dp_seam(
     let band_h = y_hi - y_lo + 1;
 
     let mut costs = vec![0.0f32; w * band_h];
-    let threads = crate::parallel_threads(band_h, w * band_h, 32_768).min(w);
-    let cols_per = w.div_ceil(threads);
     crate::parallel_rows_mut(&mut costs, band_h, w, w * band_h, 32_768, |x0, c_chunk| {
         for (dx, col_costs) in c_chunk.chunks_exact_mut(band_h).enumerate() {
             let x = x0 + dx;
@@ -99,7 +97,6 @@ pub fn stitch_vertical_dp_seam(
             }
         }
     });
-    let _ = cols_per;
 
     let mut prev_cost = vec![0.0f32; band_h];
     prev_cost.copy_from_slice(&costs[..band_h]);

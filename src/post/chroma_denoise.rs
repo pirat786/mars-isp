@@ -367,95 +367,48 @@ impl ChromaSample for u16 {
     fn from_f32(v: f32) -> Self { (v + 0.5) as u16 }
 }
 
-use crate::median9_f32;
-
-fn median_and_blur_plane(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let n = w * h;
-    let mut med = vec![0.0f32; n];
-    crate::parallel_rows_mut(&mut med, w, h, n, 16_384, |y0, chunk| {
-        for (dy, out_m) in chunk.chunks_exact_mut(w).enumerate() {
-            let y = y0 + dy;
-            let ym = clamp_idx(y as isize - 1, h);
-            let yp = clamp_idx(y as isize + 1, h);
-            let r_m = &src[ym * w..(ym + 1) * w];
-            let r_0 = &src[y * w..(y + 1) * w];
-            let r_p = &src[yp * w..(yp + 1) * w];
-            if w > 2 {
-                out_m[0] = median9_f32([
-                    r_m[0], r_m[0], r_m[1],
-                    r_0[0], r_0[0], r_0[1],
-                    r_p[0], r_p[0], r_p[1],
-                ]);
-                for x in 1..w - 1 {
-                    out_m[x] = median9_f32([
-                        r_m[x - 1], r_m[x], r_m[x + 1],
-                        r_0[x - 1], r_0[x], r_0[x + 1],
-                        r_p[x - 1], r_p[x], r_p[x + 1],
-                    ]);
-                }
-                let lx = w - 1;
-                out_m[lx] = median9_f32([
-                    r_m[lx - 1], r_m[lx], r_m[lx],
-                    r_0[lx - 1], r_0[lx], r_0[lx],
-                    r_p[lx - 1], r_p[lx], r_p[lx],
-                ]);
-            } else {
-                for x in 0..w {
-                    let xm = clamp_idx(x as isize - 1, w);
-                    let xp = clamp_idx(x as isize + 1, w);
-                    out_m[x] = median9_f32([
-                        r_m[xm], r_m[x], r_m[xp],
-                        r_0[xm], r_0[x], r_0[xp],
-                        r_p[xm], r_p[x], r_p[xp],
-                    ]);
-                }
-            }
-        }
-    });
-    // Separable Gaussian sigma=1.0 (radius 3)
+fn median_and_blur_plane(plane: &mut [f32], tmp: &mut [f32], w: usize, h: usize) {
     const GK: [f32; 7] = [0.004433, 0.054006, 0.242036, 0.399050, 0.242036, 0.054006, 0.004433];
-    let mut tmp = vec![0.0f32; n];
-    crate::parallel_rows_mut(&mut tmp, w, h, n, 16_384, |y0, chunk| {
-        for (dy, t_row) in chunk.chunks_exact_mut(w).enumerate() {
+    let n = w * h;
+    let row = |y: usize| &plane[y * w..][..w];
+    // Keep just one median row per worker. Consume it before moving to the
+    // next row, then write the vertical pass back over the original plane.
+    crate::parallel_rows_mut(tmp, w, h, n, 16_384, |y0, chunk| {
+        let mut med = vec![0.0; w];
+        for (dy, out) in chunk.chunks_exact_mut(w).enumerate() {
             let y = y0 + dy;
-            let m_row = &med[y * w..(y + 1) * w];
-            if w > 6 {
-                for x in 0..3 {
-                    let mut acc = 0.0f32;
-                    for (ki, &kw) in GK.iter().enumerate() {
-                        acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
-                    }
-                    t_row[x] = acc;
+            let rows = [row(y.saturating_sub(1)), row(y), row((y + 1).min(h - 1))];
+            // Chroma samples come from finite integer RGB, with no NaNs.
+            let start = crate::simd_dispatch!(
+                avx2 => unsafe { crate::median::median_f32_avx2(rows, &mut med, 1) },
+                neon => unsafe { crate::median::median_f32_neon(rows, &mut med, 1) },
+                fallback => 1,
+            );
+            let [a, b, c] = rows;
+            for x in (0..1).chain(start..w) {
+                let l = x.saturating_sub(1);
+                let r = (x + 1).min(w - 1);
+                med[x] = crate::median9_by(
+                    [a[l], a[x], a[r], b[l], b[x], b[r], c[l], c[x], c[r]],
+                    f32::min, f32::max,
+                );
+            }
+            let end = w.saturating_sub(3);
+            for x in (0..w.min(3)).chain(end.max(3)..w) {
+                let mut acc = 0.0;
+                for (i, &weight) in GK.iter().enumerate() {
+                    acc += med[clamp_idx((x + i) as isize - 3, w)] * weight;
                 }
-                for x in 3..w - 3 {
-                    t_row[x] = m_row[x - 3] * GK[0]
-                        + m_row[x - 2] * GK[1]
-                        + m_row[x - 1] * GK[2]
-                        + m_row[x] * GK[3]
-                        + m_row[x + 1] * GK[4]
-                        + m_row[x + 2] * GK[5]
-                        + m_row[x + 3] * GK[6];
-                }
-                for x in w - 3..w {
-                    let mut acc = 0.0f32;
-                    for (ki, &kw) in GK.iter().enumerate() {
-                        acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
-                    }
-                    t_row[x] = acc;
-                }
-            } else {
-                for x in 0..w {
-                    let mut acc = 0.0f32;
-                    for (ki, &kw) in GK.iter().enumerate() {
-                        acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
-                    }
-                    t_row[x] = acc;
-                }
+                out[x] = acc;
+            }
+            for x in 3..end {
+                out[x] = med[x - 3] * GK[0] + med[x - 2] * GK[1]
+                    + med[x - 1] * GK[2] + med[x] * GK[3]
+                    + med[x + 1] * GK[4] + med[x + 2] * GK[5] + med[x + 3] * GK[6];
             }
         }
     });
-    // Reuse `med` as output buffer to avoid a 3rd full-plane allocation
-    crate::parallel_rows_mut(&mut med, w, h, n, 16_384, |y0, chunk| {
+    crate::parallel_rows_mut(plane, w, h, n, 16_384, |y0, chunk| {
         for (dy, o_row) in chunk.chunks_exact_mut(w).enumerate() {
             let y = y0 + dy;
             let ym3 = clamp_idx(y as isize - 3, h);
@@ -482,7 +435,6 @@ fn median_and_blur_plane(src: &[f32], w: usize, h: usize) -> Vec<f32> {
             }
         }
     });
-    med
 }
 
 /// Configurable parameters for `mars_isp_denoise_chroma_v3`.
@@ -545,9 +497,10 @@ pub(crate) struct ChromaRowScratch {
 
 impl ChromaRowScratch {
     pub(crate) fn new(sw: usize, width: usize) -> Self {
+        let intermediate = if sw == width { 0 } else { sw };
         Self {
-            cr_y: vec![0.0f32; sw],
-            cb_y: vec![0.0f32; sw],
+            cr_y: vec![0.0f32; intermediate],
+            cb_y: vec![0.0f32; intermediate],
             cr_row: vec![0.0f32; width],
             cb_row: vec![0.0f32; width],
         }
@@ -582,6 +535,20 @@ pub(crate) fn compute_chroma_planes<T: ChromaSample>(
 
     let fast_4x4 = width == sw * 4 && height == sh * 4;
     let downsample_chunk = |oy_start: usize, sy_c: &mut [f32], scr_c: &mut [f32], scb_c: &mut [f32]| {
+        if scale == 1 {
+            let start = oy_start * sw * 3;
+            let rgb = &src[start..start + sy_c.len() * 3];
+            for (i, px) in rgb.chunks_exact(3).enumerate() {
+                let r = px[0].to_f32();
+                let g = px[1].to_f32();
+                let b = px[2].to_f32();
+                let y = crate::rgb_to_y_bt601(r, g, b);
+                sy_c[i] = y;
+                scr_c[i] = (r - y) * 0.713 + mid;
+                scb_c[i] = (b - y) * 0.564 + mid;
+            }
+            return;
+        }
         let rows_in_chunk = sy_c.len() / sw;
         let mut row_r = vec![0u32; sw];
         let mut row_g = vec![0u32; sw];
@@ -650,19 +617,14 @@ pub(crate) fn compute_chroma_planes<T: ChromaSample>(
         }
     };
 
-    let threads = crate::resolve_max_threads();
-
-    if sh >= 64 && width * height >= 131_072 && threads > 1 {
-        let ds_threads = threads.min(sh);
+    let ds_threads = crate::parallel_threads(sh, width * height, 131_072);
+    if ds_threads > 1 {
         let rows_per = sh.div_ceil(ds_threads);
         let n_chunks = sh.div_ceil(rows_per);
-        let mut sy_chunks: Vec<&mut [f32]> = sy_buf.chunks_mut(rows_per * sw).collect();
-        let mut cr_chunks: Vec<&mut [f32]> = scr_buf.chunks_mut(rows_per * sw).collect();
-        let mut cb_chunks: Vec<&mut [f32]> = scb_buf.chunks_mut(rows_per * sw).collect();
-        let slots: Vec<std::sync::Mutex<Option<(&mut [f32], &mut [f32], &mut [f32])>>> = sy_chunks
-            .drain(..)
-            .zip(cr_chunks.drain(..))
-            .zip(cb_chunks.drain(..))
+        let chunk = rows_per * sw;
+        let slots: Vec<_> = sy_buf.chunks_mut(chunk)
+            .zip(scr_buf.chunks_mut(chunk))
+            .zip(scb_buf.chunks_mut(chunk))
             .map(|((a, b), c)| std::sync::Mutex::new(Some((a, b, c))))
             .collect();
         crate::parallel_for(n_chunks, ds_threads, |t_idx| {
@@ -676,26 +638,16 @@ pub(crate) fn compute_chroma_planes<T: ChromaSample>(
         downsample_chunk(0, &mut sy_buf, &mut scr_buf, &mut scb_buf);
     }
 
-    let mut cr_clean = median_and_blur_plane(&scr_buf, sw, sh);
-    let mut cb_clean = median_and_blur_plane(&scb_buf, sw, sh);
+    let mut tmp = vec![0.0; sn];
+    median_and_blur_plane(&mut scr_buf, &mut tmp, sw, sh);
+    median_and_blur_plane(&mut scb_buf, &mut tmp, sw, sh);
 
     if cfg.gray_floor != 0 {
         let y_lo = cfg.gray_y_lo * k_scale;
         let inv_y_span = 1.0 / (cfg.gray_y_span * k_scale).max(1e-3);
-        let threads = crate::parallel_threads(sh, sn, 16_384);
-        let rows_per = sh.div_ceil(threads);
-        let n_chunks = sh.div_ceil(rows_per);
-        let cr_addr = cr_clean.as_mut_ptr() as usize;
-        let cb_addr = cb_clean.as_mut_ptr() as usize;
-        crate::parallel_for(n_chunks, threads, |t| {
-            let y0 = t * rows_per;
-            let y1 = (y0 + rows_per).min(sh);
-            let st = y0 * sw;
-            let len = (y1 - y0) * sw;
-            let sy_s = &sy_buf[st..st + len];
-            let cr_s = unsafe { core::slice::from_raw_parts_mut((cr_addr as *mut f32).add(st), len) };
-            let cb_s = unsafe { core::slice::from_raw_parts_mut((cb_addr as *mut f32).add(st), len) };
-            for i in 0..len {
+        crate::parallel_zip2_mut(&mut scr_buf, &mut scb_buf, sw, sh, sn, 16_384, |y0, cr_s, cb_s| {
+            let sy_s = &sy_buf[y0 * sw..][..cr_s.len()];
+            for i in 0..cr_s.len() {
                 let t_val = ((sy_s[i] - y_lo) * inv_y_span).clamp(0.0, 1.0);
                 let smooth = t_val * t_val * (3.0 - 2.0 * t_val);
                 cr_s[i] = mid + (cr_s[i] - mid) * smooth;
@@ -716,8 +668,8 @@ pub(crate) fn compute_chroma_planes<T: ChromaSample>(
 
     let fast_upsample_4x = width == sw * 4 && sw >= 2;
     ChromaPlanes {
-        cr: cr_clean,
-        cb: cb_clean,
+        cr: scr_buf,
+        cb: scb_buf,
         sw,
         sh,
         mid,
@@ -767,10 +719,6 @@ unsafe fn chroma_lerp_and_upsample_4x_avx2(
     }
 
     if fast_4x {
-        cr_row[0] = cr_y[0];
-        cr_row[1] = cr_y[0];
-        cb_row[0] = cb_y[0];
-        cb_row[1] = cb_y[0];
         let w4 = _mm_setr_ps(0.125, 0.375, 0.625, 0.875);
         let mut x = 0usize;
         unsafe {
@@ -798,29 +746,49 @@ unsafe fn chroma_lerp_and_upsample_4x_avx2(
                 x += 4;
             }
         }
-        while x + 1 < sw {
-            let base = x * 4 + 2;
-            let cr0 = cr_y[x];
-            let dcr = cr_y[x + 1] - cr0;
-            cr_row[base] = cr0 + dcr * 0.125;
-            cr_row[base + 1] = cr0 + dcr * 0.375;
-            cr_row[base + 2] = cr0 + dcr * 0.625;
-            cr_row[base + 3] = cr0 + dcr * 0.875;
-
-            let cb0 = cb_y[x];
-            let dcb = cb_y[x + 1] - cb0;
-            cb_row[base] = cb0 + dcb * 0.125;
-            cb_row[base + 1] = cb0 + dcb * 0.375;
-            cb_row[base + 2] = cb0 + dcb * 0.625;
-            cb_row[base + 3] = cb0 + dcb * 0.875;
-            x += 1;
-        }
-        let w = cr_row.len();
-        cr_row[w - 2] = cr_y[sw - 1];
-        cr_row[w - 1] = cr_y[sw - 1];
-        cb_row[w - 2] = cb_y[sw - 1];
-        cb_row[w - 1] = cb_y[sw - 1];
+        finish_upsample(cr_y, cr_row, x);
+        finish_upsample(cb_y, cb_row, x);
     }
+}
+
+// One interval between neighbouring samples expands to four pixels.
+// The outermost two pixels on each side replicate the edge sample.
+fn finish_upsample(src: &[f32], dst: &mut [f32], start: usize) {
+    let end = dst.len() - 2;
+    dst[..2].fill(src[0]);
+    dst[end..].fill(src[src.len() - 1]);
+    for (pair, out) in src[start..].windows(2).zip(dst[2 + 4 * start..end].chunks_exact_mut(4)) {
+        let delta = pair[1] - pair[0];
+        for (v, weight) in out.iter_mut().zip([0.125, 0.375, 0.625, 0.875]) {
+            *v = pair[0] + delta * weight;
+        }
+    }
+}
+
+fn upsample_4x(src: &[f32], dst: &mut [f32]) {
+    assert_eq!(dst.len(), src.len() * 4);
+    #[cfg(not(target_arch = "aarch64"))]
+    let x = 0;
+    #[cfg(target_arch = "aarch64")]
+    let x = {
+        use core::arch::aarch64::*;
+        let mut x = 0;
+        // Four adjacent intervals per iteration. Interleave phases on
+        // store, keeping the scalar multiply/add order on Cortex-A76.
+        while x + 4 < src.len() {
+            unsafe {
+                let left = vld1q_f32(src.as_ptr().add(x));
+                let right = vld1q_f32(src.as_ptr().add(x + 1));
+                let delta = vsubq_f32(right, left);
+                let phase = |weight| vaddq_f32(left, vmulq_n_f32(delta, weight));
+                let block = float32x4x4_t(phase(0.125), phase(0.375), phase(0.625), phase(0.875));
+                vst4q_f32(dst.as_mut_ptr().add(2 + 4 * x), block);
+            }
+            x += 4;
+        }
+        x
+    };
+    finish_upsample(src, dst, x);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -845,54 +813,35 @@ pub(crate) fn apply_chroma_row<T: ChromaSample>(
     let cr_r1 = &planes.cr[y1 * sw..(y1 + 1) * sw];
     let cb_r0 = &planes.cb[y0 * sw..(y0 + 1) * sw];
     let cb_r1 = &planes.cb[y1 * sw..(y1 + 1) * sw];
-    let mut handled_upsample = false;
-    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    if use_avx2 && sw >= 8 {
-        unsafe {
-            chroma_lerp_and_upsample_4x_avx2(
-                cr_r0, cr_r1, cb_r0, cb_r1, wy, mid,
-                &mut sc.cr_y, &mut sc.cb_y, &mut sc.cr_row, &mut sc.cb_row,
-                planes.fast_upsample_4x,
-            );
+    let handled_upsample = if sw == width {
+        for x in 0..width {
+            sc.cr_row[x] = (cr_r0[x] + (cr_r1[x] - cr_r0[x]) * wy) - mid;
+            sc.cb_row[x] = (cb_r0[x] + (cb_r1[x] - cb_r0[x]) * wy) - mid;
         }
-        handled_upsample = planes.fast_upsample_4x;
+        true
     } else {
-        for ox in 0..sw {
-            sc.cr_y[ox] = (cr_r0[ox] + (cr_r1[ox] - cr_r0[ox]) * wy) - mid;
-            sc.cb_y[ox] = (cb_r0[ox] + (cb_r1[ox] - cb_r0[ox]) * wy) - mid;
-        }
-    }
-    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
-    for ox in 0..sw {
-        sc.cr_y[ox] = (cr_r0[ox] + (cr_r1[ox] - cr_r0[ox]) * wy) - mid;
-        sc.cb_y[ox] = (cb_r0[ox] + (cb_r1[ox] - cb_r0[ox]) * wy) - mid;
-    }
+        crate::simd_dispatch!(use_avx2 && sw >= 8;
+            avx2 => unsafe {
+                chroma_lerp_and_upsample_4x_avx2(
+                    cr_r0, cr_r1, cb_r0, cb_r1, wy, mid,
+                    &mut sc.cr_y, &mut sc.cb_y, &mut sc.cr_row, &mut sc.cb_row,
+                    planes.fast_upsample_4x,
+                );
+                planes.fast_upsample_4x
+            },
+            fallback => {
+                for ox in 0..sw {
+                    sc.cr_y[ox] = (cr_r0[ox] + (cr_r1[ox] - cr_r0[ox]) * wy) - mid;
+                    sc.cb_y[ox] = (cb_r0[ox] + (cb_r1[ox] - cb_r0[ox]) * wy) - mid;
+                }
+                false
+            },
+        )
+    };
     if !handled_upsample {
         if planes.fast_upsample_4x {
-            sc.cr_row[0] = sc.cr_y[0];
-            sc.cr_row[1] = sc.cr_y[0];
-            sc.cb_row[0] = sc.cb_y[0];
-            sc.cb_row[1] = sc.cb_y[0];
-            for ox in 0..sw - 1 {
-                let base = ox * 4 + 2;
-                let cr0 = sc.cr_y[ox];
-                let dcr = sc.cr_y[ox + 1] - cr0;
-                sc.cr_row[base] = cr0 + dcr * 0.125;
-                sc.cr_row[base + 1] = cr0 + dcr * 0.375;
-                sc.cr_row[base + 2] = cr0 + dcr * 0.625;
-                sc.cr_row[base + 3] = cr0 + dcr * 0.875;
-
-                let cb0 = sc.cb_y[ox];
-                let dcb = sc.cb_y[ox + 1] - cb0;
-                sc.cb_row[base] = cb0 + dcb * 0.125;
-                sc.cb_row[base + 1] = cb0 + dcb * 0.375;
-                sc.cb_row[base + 2] = cb0 + dcb * 0.625;
-                sc.cb_row[base + 3] = cb0 + dcb * 0.875;
-            }
-            sc.cr_row[width - 2] = sc.cr_y[sw - 1];
-            sc.cr_row[width - 1] = sc.cr_y[sw - 1];
-            sc.cb_row[width - 2] = sc.cb_y[sw - 1];
-            sc.cb_row[width - 1] = sc.cb_y[sw - 1];
+            upsample_4x(&sc.cr_y, &mut sc.cr_row);
+            upsample_4x(&sc.cb_y, &mut sc.cb_row);
         } else {
             for (x, &(x0, x1, wx)) in planes.x_sample.iter().enumerate() {
                 sc.cr_row[x] = sc.cr_y[x0] + (sc.cr_y[x1] - sc.cr_y[x0]) * wx;
@@ -1020,3 +969,34 @@ pub unsafe extern "C" fn mars_isp_denoise_chroma_v1(
     unsafe { mars_isp_denoise_chroma_v2(src, dst, width, height, strength, 1, sample_bytes) }
 }
 
+#[test]
+fn chroma_preserves_neutral_planes_at_every_scale() {
+    for w in [1, 2, 5, 6, 8, 11, 33, 68] {
+        let h = 9;
+        let src = vec![128u8; w * h * 3];
+        let mut dst = vec![0u8; src.len()];
+        for scale in [1, 2, 3, 4] {
+            unsafe {
+                assert_eq!(mars_isp_denoise_chroma_v1(
+                    src.as_ptr(), dst.as_mut_ptr(), w, h, scale, 1,
+                ), 0);
+            }
+            assert_eq!(dst, src);
+        }
+    }
+}
+
+#[test]
+fn upsample_matches_linear_interpolation_at_block_edges() {
+    for width in 2..35 {
+        let src: Vec<_> = (0..width).map(|i| (i * i % 23) as f32 - 11.0).collect();
+        let mut dst = vec![0.0; width * 4];
+        upsample_4x(&src, &mut dst);
+        for (x, &value) in dst.iter().enumerate() {
+            let pos = ((x as f32 + 0.5) * 0.25 - 0.5).clamp(0.0, (width - 1) as f32);
+            let i = pos as usize;
+            let right = src[(i + 1).min(width - 1)];
+            assert_eq!(value, src[i] + (right - src[i]) * (pos - i as f32));
+        }
+    }
+}

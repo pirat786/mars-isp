@@ -57,6 +57,8 @@ mod raw;
 #[cfg(not(target_os = "android"))]
 mod cv;
 #[cfg(not(target_os = "android"))]
+mod median;
+#[cfg(not(target_os = "android"))]
 pub use cv::{
     mars_isp_clahe_v1, mars_isp_copy_masked_v1, mars_isp_filter2d_v1, mars_isp_gaussian_blur_v1,
     mars_isp_in_range_v1, mars_isp_integral_v1, mars_isp_laplacian_v1, mars_isp_match_template_v1,
@@ -100,13 +102,34 @@ pub(crate) fn resolve_max_threads() -> usize {
     if let Some(n) = env_val {
         return n;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    #[cfg(windows)]
+    if let Some(limit) = windows_affinity_limit() {
+        return available.min(limit);
+    }
+    available
 }
 
-/// Set the maximum number of worker threads (`0` resets to auto/env). Returns the effective limit.
+// On Windows, available_parallelism can report all logical CPUs even for
+// a restricted process. An unrestricted group must not cap a multi-group host.
+#[cfg(windows)]
+fn windows_affinity_limit() -> Option<usize> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessAffinityMask(
+            process: *mut core::ffi::c_void,
+            process_mask: *mut usize,
+            system_mask: *mut usize,
+        ) -> i32;
+    }
+    let (mut process, mut system) = (0, 0);
+    // The pseudo-handle is borrowed, and both masks live through the call.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    (ok != 0 && process != 0 && process != system).then(|| process.count_ones() as usize)
+}
+
+/// Set the maximum parallelism including the calling thread (`0` resets to auto/env). Returns the effective limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn mars_isp_set_num_threads_v1(n: usize) -> usize {
     #[cfg(target_os = "android")]
@@ -121,7 +144,7 @@ pub extern "C" fn mars_isp_set_num_threads_v1(n: usize) -> usize {
     }
 }
 
-/// Return the effective maximum number of worker threads.
+/// Return the effective maximum parallelism including the calling thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn mars_isp_get_num_threads_v1() -> usize {
     #[cfg(target_os = "android")]
@@ -145,6 +168,18 @@ pub(crate) fn has_avx2() -> bool {
     {
         false
     }
+}
+
+/// Round nonnegative, bounded samples exactly like f32::round, including
+/// the representable value immediately below each half-integer.
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+pub(crate) fn round_samples(v: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    let whole = _mm256_cvttps_epi32(v);
+    let frac = _mm256_sub_ps(v, _mm256_cvtepi32_ps(whole));
+    let up = _mm256_cmp_ps(frac, _mm256_set1_ps(0.5), _CMP_GE_OQ);
+    _mm256_sub_epi32(whole, _mm256_castps_si256(up))
 }
 
 /// Unified compile-time + runtime SIMD dispatch across AVX2, NEON, and scalar fallback.
@@ -300,6 +335,30 @@ pub(crate) unsafe fn ffi_slice_mut<'a, T>(ptr: *mut T, len: usize) -> Option<&'a
     Some(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
 }
 
+// Sort each row, then take the median of the largest minimum,
+// the middle median and the smallest maximum. Works lane-wise for SIMD too.
+#[inline(always)]
+pub(crate) fn median9_by<T: Copy>(
+    [a, b, c, d, e, f, g, h, i]: [T; 9],
+    min: impl Fn(T, T) -> T,
+    max: impl Fn(T, T) -> T,
+) -> T {
+    let sort3 = |a, b, c| {
+        let lo = min(a, b);
+        let hi = max(a, b);
+        (min(lo, c), max(lo, min(hi, c)), max(hi, c))
+    };
+    let (a, b, c) = sort3(a, b, c);
+    let (d, e, f) = sort3(d, e, f);
+    let (g, h, i) = sort3(g, h, i);
+    sort3(max(max(a, d), g), sort3(b, e, h).1, min(min(c, f), i)).1
+}
+
+#[inline(always)]
+pub(crate) fn median9_u16(v: [u16; 9]) -> u16 {
+    median9_by(v, u16::min, u16::max)
+}
+
 macro_rules! median9_network {
     ($v:expr, $cs:ident) => {{
         $cs(&mut $v, 0, 1); $cs(&mut $v, 3, 4); $cs(&mut $v, 6, 7);
@@ -318,18 +377,6 @@ macro_rules! median9_network {
 pub(crate) fn median9_f32(mut v: [f32; 9]) -> f32 {
     #[inline(always)]
     fn cs(v: &mut [f32; 9], a: usize, b: usize) {
-        let lo = v[a].min(v[b]);
-        let hi = v[a].max(v[b]);
-        v[a] = lo;
-        v[b] = hi;
-    }
-    median9_network!(v, cs)
-}
-
-#[inline(always)]
-pub(crate) fn median9_u16(mut v: [u16; 9]) -> u16 {
-    #[inline(always)]
-    fn cs(v: &mut [u16; 9], a: usize, b: usize) {
         let lo = v[a].min(v[b]);
         let hi = v[a].max(v[b]);
         v[a] = lo;

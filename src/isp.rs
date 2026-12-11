@@ -10,6 +10,8 @@ pub use stream::{call_camera_isp_apply_v1, mars_isp_apply_flipped_v1};
 #[cfg(not(target_os = "android"))]
 mod array;
 #[cfg(not(target_os = "android"))]
+pub(crate) use array::histogram;
+#[cfg(not(target_os = "android"))]
 mod color;
 #[cfg(not(target_os = "android"))]
 mod pixel;

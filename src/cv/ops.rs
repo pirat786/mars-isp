@@ -1,8 +1,8 @@
 //! Classical computer-vision operations: CLAHE, median blur, threshold/Otsu,
 //! in-range/masked copy, Laplacian/focus score, filter2D, integral image, and template matching.
+use crate::pool::ARRAY_CHUNK as CHUNK;
 use crate::{
-    checked_samples, ffi_slice, ffi_slice_mut, parallel_for, parallel_rows_mut,
-    parallel_threads, parallel_zip_rows,
+    checked_samples, ffi_slice, ffi_slice_mut, parallel_rows_mut, parallel_zip_rows,
 };
 
 // ============================================================================
@@ -64,7 +64,7 @@ fn clahe_plane_u8(
 ) {
     let n_tiles = gx * gy;
     let mut flat_luts = vec![0u8; n_tiles * 256 + 4];
-    parallel_rows_mut(&mut flat_luts[..n_tiles * 256], 256, n_tiles, n_tiles * 256, 1, |t0, chunk| {
+    parallel_rows_mut(&mut flat_luts[..n_tiles * 256], 256, n_tiles, w * h, 131_072, |t0, chunk| {
         for (dt, lut_out) in chunk.chunks_exact_mut(256).enumerate() {
             let t_id = t0 + dt;
             let ty = t_id / gx;
@@ -421,7 +421,6 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
     if len == 0 || !(0..=5).contains(&mode) {
         return -1;
     }
-    const CHUNK: usize = 65_536;
     let rows = len.div_ceil(CHUNK);
     match sample_bytes {
         1 => {
@@ -429,42 +428,8 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
                 return -1;
             };
             let thr_val = if mode == 5 {
-                let threads = parallel_threads(rows, len, 131_072);
-                let per = len.div_ceil(threads);
-                let locals: Vec<std::sync::Mutex<[u32; 256]>> = (0..threads).map(|_| std::sync::Mutex::new([0u32; 256])).collect();
-                parallel_for(threads, threads, |t| {
-                    let st = t * per;
-                    if st >= len { return; }
-                    let en = (st + per).min(len);
-                    let mut h0 = [0u32; 256];
-                    let mut h1 = [0u32; 256];
-                    let mut h2 = [0u32; 256];
-                    let mut h3 = [0u32; 256];
-                    let mut chunks = s[st..en].chunks_exact(4);
-                    for c4 in &mut chunks {
-                        h0[usize::from(c4[0])] += 1;
-                        h1[usize::from(c4[1])] += 1;
-                        h2[usize::from(c4[2])] += 1;
-                        h3[usize::from(c4[3])] += 1;
-                    }
-                    for &v in chunks.remainder() {
-                        h0[usize::from(v)] += 1;
-                    }
-                    for i in 0..256 {
-                        h0[i] += h1[i] + h2[i] + h3[i];
-                    }
-                    if let Ok(mut g) = locals[t].lock() {
-                        *g = h0;
-                    }
-                });
                 let mut hist = [0u32; 256];
-                for loc in locals {
-                    if let Ok(g) = loc.lock() {
-                        for (dst_c, &c) in hist.iter_mut().zip(g.iter()) {
-                            *dst_c += c;
-                        }
-                    }
-                }
+                crate::isp::histogram(s, &mut hist);
                 otsu_threshold(&hist, len) as u8
             } else {
                 thresh.round().clamp(0.0, 255.0) as u8
@@ -472,8 +437,9 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
             let mv = maxval.round().clamp(0.0, 255.0) as u8;
             let eff_mode = if mode == 5 { 0 } else { mode };
             #[allow(unused_variables)]
-    let use_avx2 = crate::has_avx2();
+            let use_avx2 = crate::has_avx2();
             parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
+                #[allow(unused_mut)]
                 let mut i = 0usize;
                 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
                 if eff_mode == 0 && use_avx2 {
@@ -518,9 +484,7 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
             };
             let thr_val = if mode == 5 {
                 let mut hist = vec![0u32; 65_536];
-                for &v in s {
-                    hist[usize::from(v)] += 1;
-                }
+                crate::isp::histogram(s, &mut hist);
                 otsu_threshold(&hist, len) as u16
             } else {
                 thresh.round().clamp(0.0, 65535.0) as u16
@@ -544,6 +508,36 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
             0
         }
         _ => -1,
+    }
+}
+
+// Specialize the interleaved layout once per call. Evaluating every
+// comparison lets LLVM vectorize even when mask values are unpredictable.
+fn range_mask<T: Copy + PartialOrd + Sync>(
+    src: &[T], dst: &mut [u8], lo: &[T], hi: &[T], channels: usize,
+) {
+    fn apply<T: Copy + PartialOrd + Sync, const C: usize>(
+        src: &[T], dst: &mut [u8], lo: &[T], hi: &[T],
+    ) {
+        let lower: [T; C] = lo[..C].try_into().unwrap();
+        let upper: [T; C] = hi[..C].try_into().unwrap();
+        let n = dst.len();
+        let rows = n.div_ceil(CHUNK);
+        parallel_zip_rows(src, dst, CHUNK * C, CHUNK, rows, n, 65_536, |_, sc, dc| {
+            for (px, out) in sc.chunks_exact(C).zip(dc) {
+                let mut ok = true;
+                for c in 0..C {
+                    ok &= (px[c] >= lower[c]) & (px[c] <= upper[c]);
+                }
+                *out = u8::from(ok).wrapping_neg();
+            }
+        });
+    }
+    match channels {
+        1 => apply::<_, 1>(src, dst, lo, hi),
+        3 => apply::<_, 3>(src, dst, lo, hi),
+        4 => apply::<_, 4>(src, dst, lo, hi),
+        _ => unreachable!(),
     }
 }
 
@@ -573,8 +567,6 @@ pub unsafe extern "C" fn mars_isp_in_range_v1(
     let Some(d) = (unsafe { ffi_slice_mut(dst, pixels) }) else {
         return -1;
     };
-    const CHUNK: usize = 65_536;
-    let rows = pixels.div_ceil(CHUNK);
     match sample_bytes {
         1 => {
             let Some(s) = (unsafe { ffi_slice(src, total) }) else { return -1; };
@@ -584,12 +576,7 @@ pub unsafe extern "C" fn mars_isp_in_range_v1(
                 l8[c] = lo[c].ceil().clamp(0.0, 255.0) as u8;
                 h8[c] = hi[c].floor().clamp(0.0, 255.0) as u8;
             }
-            parallel_zip_rows(s, d, CHUNK * channels, CHUNK, rows, pixels, 65_536, |_, sc, dc| {
-                for (px, out) in sc.chunks_exact(channels).zip(dc.iter_mut()) {
-                    let ok = (0..channels).all(|c| px[c] >= l8[c] && px[c] <= h8[c]);
-                    *out = if ok { 255 } else { 0 };
-                }
-            });
+            range_mask(s, d, &l8, &h8, channels);
             0
         }
         2 => {
@@ -600,22 +587,12 @@ pub unsafe extern "C" fn mars_isp_in_range_v1(
                 l16[c] = lo[c].ceil().clamp(0.0, 65535.0) as u16;
                 h16[c] = hi[c].floor().clamp(0.0, 65535.0) as u16;
             }
-            parallel_zip_rows(s, d, CHUNK * channels, CHUNK, rows, pixels, 65_536, |_, sc, dc| {
-                for (px, out) in sc.chunks_exact(channels).zip(dc.iter_mut()) {
-                    let ok = (0..channels).all(|c| px[c] >= l16[c] && px[c] <= h16[c]);
-                    *out = if ok { 255 } else { 0 };
-                }
-            });
+            range_mask(s, d, &l16, &h16, channels);
             0
         }
         4 => {
             let Some(s) = (unsafe { ffi_slice(src.cast::<f32>(), total) }) else { return -1; };
-            parallel_zip_rows(s, d, CHUNK * channels, CHUNK, rows, pixels, 65_536, |_, sc, dc| {
-                for (px, out) in sc.chunks_exact(channels).zip(dc.iter_mut()) {
-                    let ok = (0..channels).all(|c| px[c] >= lo[c] && px[c] <= hi[c]);
-                    *out = if ok { 255 } else { 0 };
-                }
-            });
+            range_mask(s, d, lo, hi, channels);
             0
         }
         _ => -1,
@@ -669,48 +646,18 @@ unsafe fn copy_masked_u8_avx2(ss: &[u8], ms: &[u8], dc: &mut [u8], cnt: usize, c
     i
 }
 
-fn copy_masked_u8(src: &[u8], mask: &[u8], dst: &mut [u8], pixels: usize, ch: usize) {
-    const CHUNK: usize = 65_536;
-    let rows = pixels.div_ceil(CHUNK);
-    #[allow(unused_variables)]
-    let use_avx2 = crate::has_avx2();
-    parallel_rows_mut(dst, CHUNK * ch, rows, pixels, 65_536, |r0, dc| {
-        let start = r0 * CHUNK;
-        let cnt = dc.len() / ch;
-        let ms = &mask[start..start + cnt];
-        let ss = &src[start * ch..(start + cnt) * ch];
-        #[allow(unused_mut)]
-        let mut i = 0usize;
-        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if use_avx2 && (ch == 1 || ch == 3) {
-            i = unsafe { copy_masked_u8_avx2(ss, ms, dc, cnt, ch) };
-        }
-        for (k, &m) in ms[i..].iter().enumerate() {
-            let idx = i + k;
-            if m != 0 {
-                dc[idx * ch..(idx + 1) * ch].copy_from_slice(&ss[idx * ch..(idx + 1) * ch]);
-            }
-        }
-    });
-}
-
 fn copy_masked_typed<T: Copy + Send + Sync>(
-    src: &[T],
-    mask: &[u8],
-    dst: &mut [T],
-    pixels: usize,
-    ch: usize,
+    src: &[T], mask: &[u8], dst: &mut [T], pixels: usize, ch: usize,
+    prefix: impl Fn(&[T], &[u8], &mut [T]) -> usize + Sync,
 ) {
-    const CHUNK: usize = 65_536;
     let rows = pixels.div_ceil(CHUNK);
-    parallel_rows_mut(dst, CHUNK * ch, rows, pixels, 65_536, |r0, dc| {
+    parallel_zip_rows(src, dst, CHUNK * ch, CHUNK * ch, rows, pixels, 65_536, |r0, sc, dc| {
         let start = r0 * CHUNK;
-        let cnt = dc.len() / ch;
-        let ms = &mask[start..start + cnt];
-        let ss = &src[start * ch..(start + cnt) * ch];
-        for (i, &m) in ms.iter().enumerate() {
+        let ms = &mask[start..start + dc.len() / ch];
+        let first = prefix(sc, ms, dc);
+        for (i, &m) in ms.iter().enumerate().skip(first) {
             if m != 0 {
-                dc[i * ch..(i + 1) * ch].copy_from_slice(&ss[i * ch..(i + 1) * ch]);
+                dc[i * ch..(i + 1) * ch].copy_from_slice(&sc[i * ch..(i + 1) * ch]);
             }
         }
     });
@@ -741,17 +688,22 @@ pub unsafe extern "C" fn mars_isp_copy_masked_v1(
     match sample_bytes {
         1 => {
             let (Some(s), Some(d)) = (unsafe { ffi_slice(src, total) }, unsafe { ffi_slice_mut(dst, total) }) else { return -1; };
-            copy_masked_u8(s, m, d, pixels, channels);
+            copy_masked_typed(s, m, d, pixels, channels, |sc, ms, dc| {
+                crate::simd_dispatch!(
+                    avx2 => unsafe { copy_masked_u8_avx2(sc, ms, dc, ms.len(), channels) },
+                    fallback => { let _ = (sc, ms, dc); 0 },
+                )
+            });
             0
         }
         2 => {
             let (Some(s), Some(d)) = (unsafe { ffi_slice(src.cast::<u16>(), total) }, unsafe { ffi_slice_mut(dst.cast::<u16>(), total) }) else { return -1; };
-            copy_masked_typed(s, m, d, pixels, channels);
+            copy_masked_typed(s, m, d, pixels, channels, |_, _, _| 0);
             0
         }
         4 => {
             let (Some(s), Some(d)) = (unsafe { ffi_slice(src.cast::<u32>(), total) }, unsafe { ffi_slice_mut(dst.cast::<u32>(), total) }) else { return -1; };
-            copy_masked_typed(s, m, d, pixels, channels);
+            copy_masked_typed(s, m, d, pixels, channels, |_, _, _| 0);
             0
         }
         _ => -1,

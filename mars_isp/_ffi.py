@@ -216,7 +216,7 @@ def _check_bayer_out(raw, out, shape) -> None:
 
 
 def set_num_threads(n: int) -> int:
-    """Set the maximum number of Rust worker threads (0 resets to auto/MARS_ISP_THREADS)."""
+    """Set the Rust thread limit including the caller. Zero restores MARS_ISP_THREADS or OS detection."""
     fn = _isp_function("mars_isp_set_num_threads_v1", (_C_SIZE,), _C_SIZE)
     if fn is None:
         return 1
@@ -224,7 +224,7 @@ def set_num_threads(n: int) -> int:
 
 
 def get_num_threads() -> int:
-    """Return the effective maximum number of Rust worker threads."""
+    """Return the thread limit including the caller. Small jobs may use fewer threads."""
     fn = _isp_function("mars_isp_get_num_threads_v1", (), _C_SIZE)
     if fn is None:
         return 1

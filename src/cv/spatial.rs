@@ -10,130 +10,7 @@ use crate::median9_u16;
 // 2. Median Blur (3x3 and 5x5)
 // ============================================================================
 
-#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-#[target_feature(enable = "avx2")]
-unsafe fn median3x3_u8_row_avx2(r0: &[u8], r1: &[u8], r2: &[u8], dst: &mut [u8], w: usize) -> usize {
-    use core::arch::x86_64::*;
-    #[inline(always)]
-    unsafe fn cs(a: &mut __m256i, b: &mut __m256i) {
-        let lo = _mm256_min_epu8(*a, *b);
-        let hi = _mm256_max_epu8(*a, *b);
-        *a = lo;
-        *b = hi;
-    }
-    let mut x = 1usize;
-    unsafe {
-        let p0 = r0.as_ptr();
-        let p1 = r1.as_ptr();
-        let p2 = r2.as_ptr();
-        let dp = dst.as_mut_ptr();
-        while x + 32 < w {
-            let mut v0 = _mm256_loadu_si256(p0.add(x - 1).cast());
-            let mut v1 = _mm256_loadu_si256(p0.add(x).cast());
-            let mut v2 = _mm256_loadu_si256(p0.add(x + 1).cast());
-            let mut v3 = _mm256_loadu_si256(p1.add(x - 1).cast());
-            let mut v4 = _mm256_loadu_si256(p1.add(x).cast());
-            let mut v5 = _mm256_loadu_si256(p1.add(x + 1).cast());
-            let mut v6 = _mm256_loadu_si256(p2.add(x - 1).cast());
-            let mut v7 = _mm256_loadu_si256(p2.add(x).cast());
-            let mut v8 = _mm256_loadu_si256(p2.add(x + 1).cast());
-            cs(&mut v0, &mut v1); cs(&mut v3, &mut v4); cs(&mut v6, &mut v7);
-            cs(&mut v1, &mut v2); cs(&mut v4, &mut v5); cs(&mut v7, &mut v8);
-            cs(&mut v0, &mut v1); cs(&mut v3, &mut v4); cs(&mut v6, &mut v7);
-            cs(&mut v0, &mut v3); cs(&mut v3, &mut v6); cs(&mut v0, &mut v3);
-            cs(&mut v1, &mut v4); cs(&mut v4, &mut v7); cs(&mut v1, &mut v4);
-            cs(&mut v2, &mut v5); cs(&mut v5, &mut v8); cs(&mut v2, &mut v5);
-            cs(&mut v1, &mut v3); cs(&mut v5, &mut v7);
-            cs(&mut v2, &mut v6); cs(&mut v4, &mut v6); cs(&mut v2, &mut v4);
-            _mm256_storeu_si256(dp.add(x).cast(), v4);
-            x += 32;
-        }
-    }
-    x
-}
-
-#[cfg(target_arch = "aarch64")]
-unsafe fn median3x3_u8_row_neon(r0: &[u8], r1: &[u8], r2: &[u8], dst: &mut [u8], w: usize) -> usize {
-    use core::arch::aarch64::*;
-    #[inline(always)]
-    unsafe fn cs(a: &mut uint8x16_t, b: &mut uint8x16_t) {
-        let lo = unsafe { vminq_u8(*a, *b) };
-        let hi = unsafe { vmaxq_u8(*a, *b) };
-        *a = lo;
-        *b = hi;
-    }
-    let mut x = 1usize;
-    unsafe {
-        let p0 = r0.as_ptr();
-        let p1 = r1.as_ptr();
-        let p2 = r2.as_ptr();
-        let dp = dst.as_mut_ptr();
-        while x + 16 < w {
-            let mut v0 = vld1q_u8(p0.add(x - 1));
-            let mut v1 = vld1q_u8(p0.add(x));
-            let mut v2 = vld1q_u8(p0.add(x + 1));
-            let mut v3 = vld1q_u8(p1.add(x - 1));
-            let mut v4 = vld1q_u8(p1.add(x));
-            let mut v5 = vld1q_u8(p1.add(x + 1));
-            let mut v6 = vld1q_u8(p2.add(x - 1));
-            let mut v7 = vld1q_u8(p2.add(x));
-            let mut v8 = vld1q_u8(p2.add(x + 1));
-            cs(&mut v0, &mut v1); cs(&mut v3, &mut v4); cs(&mut v6, &mut v7);
-            cs(&mut v1, &mut v2); cs(&mut v4, &mut v5); cs(&mut v7, &mut v8);
-            cs(&mut v0, &mut v1); cs(&mut v3, &mut v4); cs(&mut v6, &mut v7);
-            cs(&mut v0, &mut v3); cs(&mut v3, &mut v6); cs(&mut v0, &mut v3);
-            cs(&mut v1, &mut v4); cs(&mut v4, &mut v7); cs(&mut v1, &mut v4);
-            cs(&mut v2, &mut v5); cs(&mut v5, &mut v8); cs(&mut v2, &mut v5);
-            cs(&mut v1, &mut v3); cs(&mut v5, &mut v7);
-            cs(&mut v2, &mut v6); cs(&mut v4, &mut v6); cs(&mut v2, &mut v4);
-            vst1q_u8(dp.add(x), v4);
-            x += 16;
-        }
-    }
-    x
-}
-
-fn median_blur_u8_3x3(src: &[u8], dst: &mut [u8], w: usize, h: usize, ch: usize) {
-    let row_elems = w * ch;
-    let use_avx2 = crate::has_avx2();
-    parallel_rows_mut(dst, row_elems, h, w * h, 16_384, |y0, d_chunk| {
-        for (dy, d_row) in d_chunk.chunks_exact_mut(row_elems).enumerate() {
-            let y = y0 + dy;
-            let r0 = &src[clamp_idx(y as isize - 1, h) * row_elems..][..row_elems];
-            let r1 = &src[y * row_elems..][..row_elems];
-            let r2 = &src[clamp_idx(y as isize + 1, h) * row_elems..][..row_elems];
-            let mut x_start = 0usize;
-            if ch == 1 && w >= 3 {
-                let xm1 = 0;
-                let xp1 = 1.min(w - 1);
-                d_row[0] = median9_u16([
-                    u16::from(r0[xm1]), u16::from(r0[0]), u16::from(r0[xp1]),
-                    u16::from(r1[xm1]), u16::from(r1[0]), u16::from(r1[xp1]),
-                    u16::from(r2[xm1]), u16::from(r2[0]), u16::from(r2[xp1]),
-                ]) as u8;
-                x_start = crate::simd_dispatch!(use_avx2;
-                    avx2 => unsafe { median3x3_u8_row_avx2(r0, r1, r2, d_row, w) },
-                    neon => unsafe { median3x3_u8_row_neon(r0, r1, r2, d_row, w) },
-                    fallback => 1,
-                );
-            }
-            for x in x_start..w {
-                let xm1 = clamp_idx(x as isize - 1, w) * ch;
-                let x0i = x * ch;
-                let xp1 = clamp_idx(x as isize + 1, w) * ch;
-                for c in 0..ch {
-                    d_row[x0i + c] = median9_u16([
-                        u16::from(r0[xm1 + c]), u16::from(r0[x0i + c]), u16::from(r0[xp1 + c]),
-                        u16::from(r1[xm1 + c]), u16::from(r1[x0i + c]), u16::from(r1[xp1 + c]),
-                        u16::from(r2[xm1 + c]), u16::from(r2[x0i + c]), u16::from(r2[xp1 + c]),
-                    ]) as u8;
-                }
-            }
-        }
-    });
-}
-
-fn median_blur_typed<T: Copy + Ord + Into<u16> + From<u8> + Send + Sync>(
+fn median_blur_typed<T: Copy + Ord + Into<u16> + Send + Sync>(
     src: &[T],
     dst: &mut [T],
     w: usize,
@@ -141,56 +18,54 @@ fn median_blur_typed<T: Copy + Ord + Into<u16> + From<u8> + Send + Sync>(
     ch: usize,
     ksize: usize,
     from_u16: fn(u16) -> T,
+    simd: impl Fn([&[T]; 3], &mut [T]) -> usize + Sync,
 ) {
     let row_elems = w * ch;
+    let row = |y: usize| &src[y * row_elems..][..row_elems];
     parallel_rows_mut(dst, row_elems, h, w * h, 16_384, |y0, d_chunk| {
         for (dy, d_row) in d_chunk.chunks_exact_mut(row_elems).enumerate() {
             let y = y0 + dy;
             if ksize == 3 {
-                let ym1 = clamp_idx(y as isize - 1, h) * row_elems;
-                let y0i = y * row_elems;
-                let yp1 = clamp_idx(y as isize + 1, h) * row_elems;
-                for x in 0..w {
-                    let xm1 = clamp_idx(x as isize - 1, w) * ch;
-                    let x0i = x * ch;
-                    let xp1 = clamp_idx(x as isize + 1, w) * ch;
-                    for c in 0..ch {
-                        let win = [
-                            src[ym1 + xm1 + c].into(), src[ym1 + x0i + c].into(), src[ym1 + xp1 + c].into(),
-                            src[y0i + xm1 + c].into(), src[y0i + x0i + c].into(), src[y0i + xp1 + c].into(),
-                            src[yp1 + xm1 + c].into(), src[yp1 + x0i + c].into(), src[yp1 + xp1 + c].into(),
-                        ];
-                        d_row[x0i + c] = from_u16(median9_u16(win));
-                    }
+                let rows = [row(y.saturating_sub(1)), row(y), row((y + 1).min(h - 1))];
+                let [a, b, c] = rows;
+                let start = simd(rows, d_row);
+                for i in (0..ch).chain(start..row_elems) {
+                    let l = i.checked_sub(ch).unwrap_or(i);
+                    let r = if i + ch < row_elems { i + ch } else { i };
+                    d_row[i] = from_u16(median9_u16([
+                        a[l].into(), a[i].into(), a[r].into(),
+                        b[l].into(), b[i].into(), b[r].into(),
+                        c[l].into(), c[i].into(), c[r].into(),
+                    ]));
                 }
-            } else {
-                let ys = [
-                    clamp_idx(y as isize - 2, h) * row_elems,
-                    clamp_idx(y as isize - 1, h) * row_elems,
-                    y * row_elems,
-                    clamp_idx(y as isize + 1, h) * row_elems,
-                    clamp_idx(y as isize + 2, h) * row_elems,
+                continue;
+            }
+            let ys = [
+                clamp_idx(y as isize - 2, h) * row_elems,
+                clamp_idx(y as isize - 1, h) * row_elems,
+                y * row_elems,
+                clamp_idx(y as isize + 1, h) * row_elems,
+                clamp_idx(y as isize + 2, h) * row_elems,
+            ];
+            let mut win = [src[0]; 25];
+            for x in 0..w {
+                let xs = [
+                    clamp_idx(x as isize - 2, w) * ch,
+                    clamp_idx(x as isize - 1, w) * ch,
+                    x * ch,
+                    clamp_idx(x as isize + 1, w) * ch,
+                    clamp_idx(x as isize + 2, w) * ch,
                 ];
-                let mut win = [src[0]; 25];
-                for x in 0..w {
-                    let xs = [
-                        clamp_idx(x as isize - 2, w) * ch,
-                        clamp_idx(x as isize - 1, w) * ch,
-                        x * ch,
-                        clamp_idx(x as isize + 1, w) * ch,
-                        clamp_idx(x as isize + 2, w) * ch,
-                    ];
-                    for c in 0..ch {
-                        let mut k = 0;
-                        for &ry in &ys {
-                            for &rx in &xs {
-                                win[k] = src[ry + rx + c];
-                                k += 1;
-                            }
+                for c in 0..ch {
+                    let mut k = 0;
+                    for &ry in &ys {
+                        for &rx in &xs {
+                            win[k] = src[ry + rx + c];
+                            k += 1;
                         }
-                        let (_, &mut med, _) = win.select_nth_unstable(12);
-                        d_row[x * ch + c] = med;
                     }
+                    let (_, &mut med, _) = win.select_nth_unstable(12);
+                    d_row[x * ch + c] = med;
                 }
             }
         }
@@ -222,18 +97,26 @@ pub unsafe extern "C" fn mars_isp_median_blur_v1(
             let (Some(s), Some(d)) = (unsafe { ffi_slice(src, samples) }, unsafe { ffi_slice_mut(dst, samples) }) else {
                 return -1;
             };
-            if ksize == 3 {
-                median_blur_u8_3x3(s, d, width, height, channels);
-            } else {
-                median_blur_typed(s, d, width, height, channels, ksize, |v| v as u8);
-            }
+            median_blur_typed(s, d, width, height, channels, ksize, |v| v as u8, |rows, dst| {
+                crate::simd_dispatch!(
+                    avx2 => unsafe { crate::median::median8_avx2(rows, dst, channels) },
+                    neon => unsafe { crate::median::median8_neon(rows, dst, channels) },
+                    fallback => channels,
+                )
+            });
             0
         }
         2 => {
             let (Some(s), Some(d)) = (unsafe { ffi_slice(src.cast::<u16>(), samples) }, unsafe { ffi_slice_mut(dst.cast::<u16>(), samples) }) else {
                 return -1;
             };
-            median_blur_typed(s, d, width, height, channels, ksize, |v| v);
+            median_blur_typed(s, d, width, height, channels, ksize, |v| v, |rows, dst| {
+                crate::simd_dispatch!(
+                    avx2 => unsafe { crate::median::median16_avx2(rows, dst, channels) },
+                    neon => unsafe { crate::median::median16_neon(rows, dst, channels) },
+                    fallback => channels,
+                )
+            });
             0
         }
         _ => -1,
@@ -314,6 +197,7 @@ fn laplacian_u8(src: &[u8], dst: Option<&mut [f32]>, w: usize, h: usize) -> f64 
     let per = h.div_ceil(threads);
     let stats: Vec<std::sync::Mutex<(f64, f64)>> = (0..threads).map(|_| std::sync::Mutex::new((0.0, 0.0))).collect();
     let dst_addr = dst.as_ref().map_or(0usize, |d| d.as_ptr() as usize);
+    #[cfg(target_arch = "x86_64")]
     let use_avx2 = crate::has_avx2();
 
     parallel_for(threads, threads, |t| {
@@ -489,9 +373,9 @@ pub unsafe extern "C" fn mars_isp_laplacian_v1(
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 #[target_feature(enable = "avx2")]
-unsafe fn filter2d_3x3_u8_row_avx2(r0: &[u8], r1: &[u8], r2: &[u8], dst: &mut [u8], w: usize, k: &[f32; 9]) -> usize {
+unsafe fn filter2d_3x3_u8_row_avx2(r0: &[u8], r1: &[u8], r2: &[u8], dst: &mut [u8], ch: usize, k: &[f32; 9]) -> usize {
     use core::arch::x86_64::*;
-    let mut x = 1usize;
+    let mut x = ch;
     unsafe {
         let k0 = _mm256_set1_ps(k[0]);
         let k1 = _mm256_set1_ps(k[1]);
@@ -512,18 +396,24 @@ unsafe fn filter2d_3x3_u8_row_avx2(r0: &[u8], r1: &[u8], r2: &[u8], dst: &mut [u
             let v64 = _mm_loadl_epi64(ptr.cast());
             _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v64))
         };
-        while x + 8 < w {
-            let mut acc = _mm256_mul_ps(load8(p0.add(x - 1)), k0);
+        while x + 8 + ch <= dst.len() {
+            let mut acc = _mm256_mul_ps(load8(p0.add(x - ch)), k0);
             acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p0.add(x)), k1));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p0.add(x + 1)), k2));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p1.add(x - 1)), k3));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p0.add(x + ch)), k2));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p1.add(x - ch)), k3));
             acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p1.add(x)), k4));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p1.add(x + 1)), k5));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p2.add(x - 1)), k6));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p1.add(x + ch)), k5));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p2.add(x - ch)), k6));
             acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p2.add(x)), k7));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p2.add(x + 1)), k8));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(load8(p2.add(x + ch)), k8));
             let clamped = _mm256_min_ps(_mm256_max_ps(acc, zero), max_v);
-            let i32v = _mm256_cvtps_epi32(clamped);
+            // Preserve the existing grayscale rounding. RGB(A) previously
+            // used f32::round, including exact half steps and their neighbours.
+            let i32v = if ch == 1 {
+                _mm256_cvtps_epi32(clamped)
+            } else {
+                crate::round_samples(clamped)
+            };
             let lo128 = _mm256_castsi256_si128(i32v);
             let hi128 = _mm256_extracti128_si256::<1>(i32v);
             let i16v = _mm_packs_epi32(lo128, hi128);
@@ -545,7 +435,7 @@ fn filter2d_u8_3x3(src: &[u8], dst: &mut [u8], w: usize, h: usize, ch: usize, ke
             let r0 = &src[clamp_idx(y as isize - 1, h) * row_elems..][..row_elems];
             let r1 = &src[y * row_elems..][..row_elems];
             let r2 = &src[clamp_idx(y as isize + 1, h) * row_elems..][..row_elems];
-            let mut x_start = 0usize;
+            let mut first_done = false;
             if ch == 1 && w >= 3 {
                 let mut acc = 0.0f32;
                 let xp1 = 1.min(w - 1);
@@ -553,12 +443,14 @@ fn filter2d_u8_3x3(src: &[u8], dst: &mut [u8], w: usize, h: usize, ch: usize, ke
                     acc += f32::from(rk[0]) * (k[kw_off] + k[kw_off + 1]) + f32::from(rk[xp1]) * k[kw_off + 2];
                 }
                 d_row[0] = acc.round().clamp(0.0, 255.0) as u8;
-                x_start = crate::simd_dispatch!(use_avx2;
-                    avx2 => unsafe { filter2d_3x3_u8_row_avx2(r0, r1, r2, d_row, w, &k) },
-                    fallback => 1,
-                );
+                first_done = true;
             }
-            for x in x_start..w {
+            let start = crate::simd_dispatch!(use_avx2;
+                avx2 => unsafe { filter2d_3x3_u8_row_avx2(r0, r1, r2, d_row, ch, &k) },
+                fallback => ch,
+            );
+            // An RGB vector can stop mid-pixel. Recompute that pixel in full.
+            for x in (usize::from(first_done)..1).chain(start / ch..w) {
                 let xm1 = clamp_idx(x as isize - 1, w) * ch;
                 let x0i = x * ch;
                 let xp1 = clamp_idx(x as isize + 1, w) * ch;
@@ -740,7 +632,10 @@ fn integral_u64_parallel<S: Copy + Sync>(
     }
     let band_h = height.div_ceil(threads);
     let n_bands = height.div_ceil(band_h);
+    #[cfg(target_arch = "x86_64")]
     let use_avx2 = crate::has_avx2();
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = is_u8;
 
     // Pass 1: compute band column sums (reading only src, skipping last band)
     let mut offsets = vec![0u64; n_bands * width];

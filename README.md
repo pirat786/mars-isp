@@ -117,6 +117,8 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 
 ### Tests & Benchmarks
 
+- [Native before/after timings and reproduction commands](BENCHMARKS.md) for 1080p and 20 MP. Run `python tests/bench_native.py --help` for options. No NumPy required.
+
 - **Rust unit tests:** `cargo test --lib` (**36 passed, 0 failed**)
 - **Python test suite:** `python -m pytest -q` (**32 passed, 1 skipped** on Windows; Aravis capture tests run on Linux with `MARS_ISP_TEST_FAKE_ARAVIS=1`):
   - `tests/test_pipeline.py` — demosaicing (`ea`, `malvar5x5`, `rcd`, `ahd`), Bayer filters, `finish_still_rgb`, `IspPipeline`, `IspWorkspace`, PNG/JPEG/DNG encoding, `RawStacker`
@@ -466,7 +468,8 @@ with backend.Camera.new(backend.get_device_id(0)) as camera:
 
 Любой этап можно вызывать отдельно или собрать в единый настраиваемый конвейер через `IspPipeline` (включая готовые пресеты `IspPipeline.standard()` для обычной оптики и `IspPipeline.fisheye()` для кругового fisheye):
 
-- `set_num_threads(n)` / `get_num_threads()` (или переменная окружения `MARS_ISP_THREADS`) — управление числом рабочих потоков Rust (`0` сбрасывает на авто).
+- `set_num_threads(n)` задаёт верхнюю границу вместе с вызывающим потоком. `get_num_threads()` возвращает лимит, а не число одновременно занятых ядер. При `n=0` действует положительное значение `MARS_ISP_THREADS` (читается один раз), иначе используется доступный процессу параллелизм ОС без потолка в 8 потоков. Для небольших задач число участников уменьшается с учётом объёма работы и числа независимых блоков. Ручная настройка имеет приоритет и может превысить число доступных процессоров.
+- Для Raspberry Pi 5 под Linux задайте `MARS_ISP_THREADS=2 python app.py`, чтобы ограничить библиотеку двумя потоками. Для привязки всего процесса к двум разрешённым CPU при запуске используйте `taskset -c 0,1 python app.py`. Для проверки масштабирования на собственном фото выполните `python tests/bench_threads.py target/release/libcall_camera_isp.so photo.png`.
 - `auto_wb_lift(rgb, matrix, white_level, ...)` — расчёт автобаланса белого (по кольцу fisheye или всему кадру при `ring=(0.0, 1.0)`) и усиления тёмных кадров с настраиваемыми `wb_floor`, `wb_ceil`, `gain_min`, `gain_max`, `lift_max`, `lift_deadband`.
 - `neutralize_clipped(rgb, white_level, gains, green_frac=0.98)` — нейтрализация пересвеченных пикселей матрицы.
 - `flip_rgb(frame, hflip=False, vflip=False, out=None)`, `denoise_chroma(..., out=None)`, `correct_defect_pixels(..., out=None)` — поддерживают переиспользование выходного буфера без аллокаций.
@@ -475,7 +478,7 @@ with backend.Camera.new(backend.get_device_id(0)) as camera:
 import mars_isp
 from mars_isp import IspPipeline, IspWorkspace
 
-mars_isp.set_num_threads(8)
+mars_isp.set_num_threads(0)  # auto
 ws = IspWorkspace()
 
 pipe = IspPipeline.standard(
