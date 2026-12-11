@@ -240,7 +240,7 @@ fn resize_u8_fast(
                                     + (i32::from(*p10.add(c)) - i32::from(*p00.add(c))) * tx_i;
                                 let b = (i32::from(*p01.add(c)) << 8)
                                     + (i32::from(*p11.add(c)) - i32::from(*p01.add(c))) * tx_i;
-                                *dp.add(c) = ((a + ((b - a) * ty >> 8) + 128) >> 8) as u8;
+                                *dp.add(c) = ((a + (((b - a) * ty) >> 8) + 128) >> 8) as u8;
                             }
                         }
                     } else {
@@ -253,7 +253,7 @@ fn resize_u8_fast(
                                 + (i32::from(*p0_base.add(xo1)) - i32::from(*p0_base.add(xo0))) * tx_i;
                             let b = (i32::from(*p1_base.add(xo0)) << 8)
                                 + (i32::from(*p1_base.add(xo1)) - i32::from(*p1_base.add(xo0))) * tx_i;
-                            *dp_base.add(x) = ((a + ((b - a) * ty >> 8) + 128) >> 8) as u8;
+                            *dp_base.add(x) = ((a + (((b - a) * ty) >> 8) + 128) >> 8) as u8;
                         }
                     }
                 }
@@ -347,26 +347,20 @@ pub unsafe extern "C" fn mars_isp_resize_v1(
     sample_bytes: usize,
     mode: i32,
 ) -> i32 {
-    if src.is_null() || dst.is_null() || sw == 0 || sh == 0 || dw == 0 || dh == 0
-        || (channels != 1 && channels != 3 && channels != 4)
-    {
+    if channels != 1 && channels != 3 && channels != 4 {
         return -1;
     }
-    let Some(s_samples) = sw.checked_mul(sh).and_then(|p| p.checked_mul(channels)) else { return -1; };
-    let Some(d_samples) = dw.checked_mul(dh).and_then(|p| p.checked_mul(channels)) else { return -1; };
+    let Some(s_samples) = crate::checked_samples(sw, sh, channels) else { return -1; };
+    let Some(d_samples) = crate::checked_samples(dw, dh, channels) else { return -1; };
     let area = mode == 1;
     match sample_bytes {
-        1 if s_samples <= isize::MAX as usize && d_samples <= isize::MAX as usize => {
-            let s = unsafe { core::slice::from_raw_parts(src, s_samples) };
-            let d = unsafe { core::slice::from_raw_parts_mut(dst, d_samples) };
+        1 => {
+            let (Some(s), Some(d)) = (unsafe { crate::ffi_slice(src, s_samples) }, unsafe { crate::ffi_slice_mut(dst, d_samples) }) else { return -1; };
             resize_u8_fast(s, sw, sh, d, dw, dh, channels, area);
             0
         }
-        2 if s_samples <= isize::MAX as usize / 2 && d_samples <= isize::MAX as usize / 2
-            && src.cast::<u16>().is_aligned() && dst.cast::<u16>().is_aligned() =>
-        {
-            let s = unsafe { core::slice::from_raw_parts(src.cast::<u16>(), s_samples) };
-            let d = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u16>(), d_samples) };
+        2 => {
+            let (Some(s), Some(d)) = (unsafe { crate::ffi_slice(src.cast::<u16>(), s_samples) }, unsafe { crate::ffi_slice_mut(dst.cast::<u16>(), d_samples) }) else { return -1; };
             resize_typed(s, sw, sh, d, dw, dh, channels, area);
             0
         }
@@ -422,16 +416,12 @@ unsafe fn row_sad_neon(a: &[u8], b: &[u8], len: usize) -> u64 {
 
 #[inline(always)]
 fn row_sad_u8(a: &[u8], b: &[u8], len: usize, use_avx2: bool) -> u64 {
-    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    if use_avx2 && len >= 32 {
-        return unsafe { row_sad_avx2(a, b, len) };
-    }
-    #[cfg(target_arch = "aarch64")]
-    if len >= 16 {
-        let _ = use_avx2;
-        return unsafe { row_sad_neon(a, b, len) };
-    }
-    let _ = use_avx2;
+    crate::simd_dispatch!(
+        use_avx2;
+        avx2 => if len >= 32 { return unsafe { row_sad_avx2(a, b, len) }; },
+        neon => if len >= 16 { return unsafe { row_sad_neon(a, b, len) }; },
+        fallback => {},
+    );
     let mut sum = 0u64;
     for k in 0..len {
         sum += u64::from(a[k].abs_diff(b[k]));
@@ -461,21 +451,28 @@ pub unsafe extern "C" fn mars_isp_align_sad_v1(
     out_dy: *mut i32,
     out_conf: *mut f32,
 ) -> i32 {
-    if a.is_null() || b.is_null() || out_dx.is_null() || out_dy.is_null() || out_conf.is_null()
-        || aw == 0 || ah == 0 || bw == 0 || bh == 0 || (channels != 1 && channels != 3)
+    if out_dx.is_null() || out_dy.is_null() || out_conf.is_null()
+        || (channels != 1 && channels != 3)
     {
         return -1;
     }
-    let a_slice = unsafe { core::slice::from_raw_parts(a, aw * ah * channels) };
-    let b_slice = unsafe { core::slice::from_raw_parts(b, bw * bh * channels) };
+    let Some(a_len) = crate::checked_samples(aw, ah, channels) else {
+        return -1;
+    };
+    let Some(b_len) = crate::checked_samples(bw, bh, channels) else {
+        return -1;
+    };
+    let Some(a_slice) = (unsafe { crate::ffi_slice(a, a_len) }) else {
+        return -1;
+    };
+    let Some(b_slice) = (unsafe { crate::ffi_slice(b, b_len) }) else {
+        return -1;
+    };
     let max_ov = max_overlap_x.min(aw).min(bw);
     let min_ov = min_overlap_x.max(1).min(max_ov);
     let step = stride_step.max(1);
     let dy_lim = max_dy.max(0);
-    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
-    let use_avx2 = false;
+    let use_avx2 = crate::has_avx2();
 
     let eval_sad = |ov: usize, dy: i32| -> f32 {
         let ax0 = aw - ov;
@@ -537,11 +534,10 @@ pub unsafe extern "C" fn mars_isp_align_sad_v1(
                         b_idx = base + i;
                     }
                 }
-                if let Ok(mut best) = best_slot.lock() {
-                    if b_sad < best.3 || (b_sad == best.3 && b_idx < best.0) {
+                if let Ok(mut best) = best_slot.lock()
+                    && (b_sad < best.3 || (b_sad == best.3 && b_idx < best.0)) {
                         *best = (b_idx, b_ov, b_dy, b_sad);
                     }
-                }
             });
             let best = best_slot.into_inner().unwrap_or((usize::MAX, min_ov, 0, f32::INFINITY));
             (best.1, best.2, best.3)
@@ -609,15 +605,27 @@ pub unsafe extern "C" fn mars_isp_blend_feather_v1(
     channels: usize,
     cosine: i32,
 ) -> i32 {
-    if left.is_null() || right.is_null() || dst.is_null()
-        || lw == 0 || lh == 0 || rw == 0 || rh == 0 || dw == 0 || dh == 0
-        || (channels != 1 && channels != 3)
-    {
+    if channels != 1 && channels != 3 {
         return -1;
     }
-    let l_slice = unsafe { core::slice::from_raw_parts(left, lw * lh * channels) };
-    let r_slice = unsafe { core::slice::from_raw_parts(right, rw * rh * channels) };
-    let d_slice = unsafe { core::slice::from_raw_parts_mut(dst, dw * dh * channels) };
+    let Some(l_len) = crate::checked_samples(lw, lh, channels) else {
+        return -1;
+    };
+    let Some(r_len) = crate::checked_samples(rw, rh, channels) else {
+        return -1;
+    };
+    let Some(d_len) = crate::checked_samples(dw, dh, channels) else {
+        return -1;
+    };
+    let Some(l_slice) = (unsafe { crate::ffi_slice(left, l_len) }) else {
+        return -1;
+    };
+    let Some(r_slice) = (unsafe { crate::ffi_slice(right, r_len) }) else {
+        return -1;
+    };
+    let Some(d_slice) = (unsafe { crate::ffi_slice_mut(dst, d_len) }) else {
+        return -1;
+    };
 
     let overlap = lw.saturating_sub(dx).min(rw);
     let mut weights_q12: Vec<u16> = Vec::with_capacity(overlap);

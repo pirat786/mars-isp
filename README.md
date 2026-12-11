@@ -91,14 +91,34 @@ Measured on `5472×3648` (`19.96 MP`) and `3840×2160` (`4K`), ABI v4 (`python t
 | **`remap` (`20 MP u8`, fast Q8)** | **30.73 ms** | **79.60 ms** | **93.13 ms** | Fixed-point Q8 bilinear warp |
 | **`polar_unwrap` (`4096×1400 u8`, Q8)** | **15.56 ms** | **33.39 ms** | **141.38 ms** | Borehole 360° fisheye unwrap |
 | **`resize` (`20 MP → 1080p u8`, Q12 `area`)** | **6.25 ms** | **21.06 ms** | **23.28 ms** | Exact fractional Q12 `INTER_AREA` |
-| **`encode_png` (`4K realistic`, `lvl=1` / `lvl=9`)** | **9.65 / 24.90 ms** | **20.16 / 70.72 ms** | **37.66 / 57.88 ms** | Adaptive `lvl=9` shrinks `2.42 MB → 0.04 MB` |
-| **`encode_png` (`4K noise`, `lvl=1` / `lvl=9`)** | **55.38 / 95.01 ms** | **107.29 / 212.03 ms** | **151.20 / 252.62 ms** | Multi-IDAT parallel deflate |
-| **`encode_jpeg` (`4K noise`, `q=85`)** | **23.54 ms** | **50.08 ms** | **59.42 ms** | Parallel DRI/RST baseline JPEG |
+| **`encode_png` (`4K realistic`, `lvl=1` / `lvl=9`)** | **12.28 / 17.14 ms** | **20.16 / 70.72 ms** | **37.66 / 57.88 ms** | Adaptive AVX2 `lvl=9` shrinks `2.42 MB → 0.04 MB` |
+| **`encode_png` (`4K noise`, `lvl=1` / `lvl=9`)** | **31.24 / 30.31 ms** | **107.29 / 212.03 ms** | **151.20 / 252.62 ms** | Multi-IDAT + stored-block fast path for incompressible noise |
+| **`encode_png` (`12.3 MP real camera`, `lvl=9`)** | **326.71 ms** | — | — | `zlib-rs` tuned (`max_chain=256`); **21.6× faster** than Pillow (`7066.5 ms`) |
+| **`compress_strip_bgr` (`4K noise`, `lvl=1`)** | **15.48 ms** | — | — | Fused AVX2 BGR→RGB Sub + parallel deflate |
+| **`encode_jpeg` (`4K noise`, `q=85`)** | **19.86 ms** | **50.08 ms** | **59.42 ms** | 2D AVX2 AAN DCT + SWAR BitWriter + DRI/RST |
+
+#### 4. Classical CV (`mars_isp` vs OpenCV `cv2` / Pillow / NumPy, `Windows x86_64` AVX2)
+
+Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_mars_isp.py`:
+
+| Operation | `mars_isp` | `cv2` (OpenCV) | `Pillow` / `NumPy` | Speedup vs `cv2` |
+| :--- | ---: | ---: | ---: | ---: |
+| **`clahe` (`20 MP gray u8`, `8×8`)** | **17.63 ms** | 18.58 ms | — | **1.05×** |
+| **`median_blur` (`20 MP gray u8`, `k=3`)** | **2.97 ms** | 7.67 ms | 1903.91 ms *(Pillow)* | **2.58×** *(~641× vs Pillow)* |
+| **`threshold` (`20 MP gray u8`, Otsu)** | **4.90 ms** | 11.24 ms | — | **2.29×** |
+| **`in_range` (`20 MP rgb u8`)** | **22.06 ms** | 24.12 ms | 626.67 ms *(NumPy)* | **1.09×** *(28.4× vs NumPy)* |
+| **`copy_masked` (`20 MP rgb u8`)** | **7.51 ms** | 8.90 ms | — | **1.19×** |
+| **`laplacian` (`20 MP gray u8`)** | **10.67 ms** | 11.21 ms | — | **1.05×** |
+| **`filter2d` (`20 MP gray u8`, `3×3`)** | **4.76 ms** | 9.14 ms | — | **1.92×** |
+| **`integral` (`20 MP gray u8`, `u64` out)** | **21.26 ms** | 23.53 ms | 467.50 ms *(NumPy)* | **1.11×** *(22.0× vs NumPy)* |
+| **`match_template` (`1080p` vs `128×128`)** | **37.35 ms** | 51.18 ms | — | **1.37×** |
+| **`gaussian_blur` (`20 MP gray u8`, `σ=1.5`)** | **18.68 ms** | — | 395.53 ms *(Pillow)* | *(21.2× vs Pillow)* |
+| **`erode` / `dilate` (`20 MP gray u8`, `k=3`)** | **2.20 / 2.25 ms** | — | — | Single-pass AVX2 3×3 min/max |
 
 ### Tests & Benchmarks
 
-- **Rust unit tests:** `cargo test --locked` (**35 passed, 0 failed**)
-- **Python test suite:** `python -m pytest tests -q` (**30 passed, 1 skipped** on Windows; Aravis capture tests run on Linux with `MARS_ISP_TEST_FAKE_ARAVIS=1`):
+- **Rust unit tests:** `cargo test --lib` (**36 passed, 0 failed**)
+- **Python test suite:** `python -m pytest -q` (**32 passed, 1 skipped** on Windows; Aravis capture tests run on Linux with `MARS_ISP_TEST_FAKE_ARAVIS=1`):
   - `tests/test_pipeline.py` — demosaicing (`ea`, `malvar5x5`, `rcd`, `ahd`), Bayer filters, `finish_still_rgb`, `IspPipeline`, `IspWorkspace`, PNG/JPEG/DNG encoding, `RawStacker`
   - `tests/test_optics.py` — `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`, fisheye & borehole 360° map builders
   - `tests/test_extensions.py` — `defringe`, `denoise_chroma`, `auto_wb_lift`, `neutralize_clipped`, `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`
@@ -190,14 +210,147 @@ Measured on `5472×3648` (`19.96 MP`) and `3840×2160` (`4K`), ABI v4 (`python t
 | **`remap` (`20 Мп u8`, fast Q8)** | **30.73 мс** | **79.60 мс** | **93.13 мс** | Билинейный warp Q8 |
 | **`polar_unwrap` (`4096×1400 u8`, Q8)** | **15.56 мс** | **33.39 мс** | **141.38 мс** | Скважинная развёртка fisheye 360° |
 | **`resize` (`20 Мп → 1080p u8`, Q12 `area`)** | **6.25 мс** | **21.06 мс** | **23.28 мс** | Точный дробный Q12 `INTER_AREA` |
-| **`encode_png` (`4K реалист.`, `lvl=1` / `lvl=9`)** | **9.65 / 24.90 мс** | **20.16 / 70.72 мс** | **37.66 / 57.88 мс** | Адаптивный `lvl=9` сжимает `2.42 МБ → 0.04 МБ` |
-| **`encode_png` (`4K шум`, `lvl=1` / `lvl=9`)** | **55.38 / 95.01 мс** | **107.29 / 212.03 мс** | **151.20 / 252.62 мс** | Полосный параллельный deflate |
-| **`encode_jpeg` (`4K шум`, `q=85`)** | **23.54 мс** | **50.08 мс** | **59.42 мс** | Параллельный JPEG с DRI/RST |
+| **`encode_png` (`4K реалист.`, `lvl=1` / `lvl=9`)** | **12.28 / 17.14 мс** | **20.16 / 70.72 мс** | **37.66 / 57.88 мс** | Адаптивный AVX2 `lvl=9` сжимает `2.42 МБ → 0.04 МБ` |
+| **`encode_png` (`4K шум`, `lvl=1` / `lvl=9`)** | **31.24 / 30.31 мс** | **107.29 / 212.03 мс** | **151.20 / 252.62 мс** | Multi-IDAT + stored-блоки для несжимаемого шума |
+| **`encode_png` (`12.3 Мп реальный кадр`, `lvl=9`)** | **326.71 мс** | — | — | `zlib-rs` tune (`max_chain=256`); **21.6× быстрее** Pillow (`7066.5 мс`) |
+| **`compress_strip_bgr` (`4K шум`, `lvl=1`)** | **15.48 мс** | — | — | Fused AVX2 BGR→RGB Sub + параллельный deflate |
+| **`encode_jpeg` (`4K шум`, `q=85`)** | **19.86 мс** | **50.08 мс** | **59.42 мс** | 2D AVX2 AAN DCT + SWAR BitWriter + DRI/RST |
+
+#### 4. Замена операций Pillow и NumPy (ПК `Windows x86_64` AVX2 + `WorkerPool`, 4K / 20 Мп `5472×3648`)
+
+| Операция | Pillow / NumPy | `mars_isp` (Rust + MT) | Ускорение |
+| :--- | ---: | ---: | ---: |
+| **`rot90` 90° / 180° / 270° (`20 Мп RGB u8`, `out=`)** | 124.5 / 91.1 / 115.1 мс *(NumPy `ascontiguousarray`)* | **18.7 / 11.1 / 17.2 мс** | **6.7× / 8.2× / 6.7×** |
+| **`decode_jpeg` (`4K RGB`)** | 77.9 мс *(Pillow)* | **45.8 мс** | **1.7×** *(без PIL)* |
+| **`decode_png` (`4K RGB`)** | 98.48 мс *(Pillow)* | **55.11 мс** | **1.79×** *(без PIL, AVX2 unfilter)* |
+| **`convert` `rgb_to_bgr` (`20 Мп RGB u8`, `out=`)** | 98.9 мс *(NumPy)* | **6.16 мс** | **16.0×** |
+| **`convert` `rgba_to_rgb` (`20 Мп RGBA u8`, `out=`)** | 127.3 мс *(NumPy)* | **6.90 мс** | **18.5×** |
+| **`convert` `rgb_to_gray` (`20 Мп RGB u8`, `out=`)** | 311.2 мс *(NumPy)* | **14.69 мс** | **21.2×** |
+| **`flip` H+V (`20 Мп RGB u8`, `out=`)** | 132.2 мс *(NumPy)* | **15.43 мс** | **8.6×** |
+| **`transpose` (`20 Мп RGB u8`, `out=`)** | 186.1 мс *(NumPy)* | **24.35 мс** | **7.6×** |
+| **`crop` (`3000×2000 RGB u8`, `out=`)** | 4.71 мс *(NumPy)* | **1.31 мс** | **3.6×** |
+| **`pad` `reflect` 16px (`20 Мп RGB u8`, `out=`)** | 17.83 мс *(NumPy)* | **6.23 мс** | **2.9×** |
+| **`invert` (`20 Мп RGB u8`, `out=`)** | 50.06 мс *(NumPy)* | **5.77 мс** | **8.7×** |
+| **`autocontrast` (`20 Мп RGB u8`, `out=`)** | 150.7 мс *(Pillow `ImageOps`)* | **68.45 мс** | **2.2×** |
+| **`equalize` (`20 Мп RGB u8`, `out=`)** | 133.7 мс *(Pillow `ImageOps`)* | **49.60 мс** | **2.7×** |
+| **`absdiff` (`20 Мп RGB u8`, `out=`)** | 230.3 мс *(NumPy)* | **8.29 мс** | **27.8×** |
+| **`add_weighted` (`20 Мп RGB u8`, `out=`)** | 986.6 мс *(NumPy)* | **37.56 мс** | **26.3×** |
+| **`scale_clamp` `f32→u8` (`20 Мп`, `out=`)** | 120.7 мс *(NumPy)* | **18.60 мс** | **6.5×** |
+| **`apply_lut` `u8` (`20 Мп RGB`, `out=`)** | 298.6 мс *(NumPy)* | **9.31 мс** | **32.1×** |
+| **`median_mad` `f32` (`20 Мп`)** | 827.1 мс *(NumPy)* | **181.96 мс** | **4.5×** |
+| **`split_channels` (`20 Мп RGB u8`)** | 44.07 мс *(NumPy)* | **13.16 мс** | **3.3×** |
+| **`merge_channels` (`20 Мп RGB u8`, `out=`)** | 69.39 мс *(NumPy)* | **6.96 мс** | **10.0×** |
+| **`minmax` `f32` (`20 Мп`)** | 13.51 мс *(NumPy)* | **2.96 мс** | **4.6×** |
+| **`histogram` `u8` (`20 Мп RGB`)** | 303.91 мс *(NumPy `bincount`)* | **5.85 мс** | **52.0×** |
+| **`median_blur` `k=3` (`20 Мп Gray u8`)** | 1903.91 мс *(Pillow)* | **2.97 мс** | **~641×** |
+| **`gaussian_blur` `σ=1.5` (`20 Мп Gray u8`)** | 395.53 мс *(Pillow)* | **18.68 мс** | **21.2×** |
+| **`erode` / `dilate` `k=3` (`20 Мп Gray u8`)** | — | **2.20 / 2.25 мс** | AVX2 3×3 min/max |
+| **`resize` `20 Мп → 1080p` (`RGB u8`)** | 124.63 мс *(Pillow)* | **13.87 мс** | **9.0×** |
+
+#### 5. Классическое CV: `mars_isp` против OpenCV `cv2` (ПК `Windows x86_64` AVX2, `20 Мп` / `1080p`)
+
+| Операция | `mars_isp` (Rust + AVX2) | `cv2` (OpenCV) | `NumPy` | Ускорение vs `cv2` |
+| :--- | ---: | ---: | ---: | ---: |
+| **`clahe` (`20 Мп Gray u8`, `8×8`)** | **17.63 мс** | 18.58 мс | — | **1.05×** |
+| **`median_blur` (`20 Мп Gray u8`, `k=3`)** | **2.97 мс** | 7.67 мс | — | **2.58×** |
+| **`threshold` (`20 Мп Gray u8`, Otsu)** | **4.90 мс** | 11.24 мс | — | **2.29×** |
+| **`in_range` (`20 Мп RGB u8`)** | **22.06 мс** | 24.12 мс | 626.67 мс | **1.09×** *(28.4× vs NumPy)* |
+| **`copy_masked` (`20 Мп RGB u8`)** | **7.51 мс** | 8.90 мс | — | **1.19×** |
+| **`laplacian` (`20 Мп Gray u8`)** | **10.67 мс** | 11.21 мс | — | **1.05×** |
+| **`filter2d` (`20 Мп Gray u8`, `3×3`)** | **4.76 мс** | 9.14 мс | — | **1.92×** |
+| **`integral` (`20 Мп Gray u8`, выход `u64`)** | **21.26 мс** | 23.53 мс | 467.50 мс | **1.11×** *(22.0× vs NumPy)* |
+| **`match_template` (`1080p` vs `128×128`)** | **37.35 мс** | 51.18 мс | — | **1.37×** |
+
+---
+
+### Полный справочник функций `mars_isp`
+
+#### 1. RAW и демозаика Bayer
+- `unpack_mono10(data, width, height, padding=0)` — распаковка упакованного 10-битного формата (`Mono10p` / Bayer10p) в `uint16`.
+- `estimate_cfa_black(raw, pattern, white_level, ...)` — поканальная оценка уровня чёрного по внешнему кольцу или всему кадру.
+- `black_level(raw, black_pct, white_level=1023.0)` — вычитание уровня чёрного (`uint8`/`uint16`).
+- `hotpix_cfa(raw, sigma=6.0)` — удаление одиночных горячих пикселей на сыром Bayer-кадре.
+- `correct_defect_pixels(raw, white_level, ..., out=None)` — коррекция горячих/битых пикселей (`u16→f32` и `u16→u16`) с поддержкой статических карт дефектов.
+- `build_defect_map(dark_plane, white_level=1023.0, ...)` / `load_defect_map(path)` — построение/загрузка карты битых пикселей `(N, 2)` по темновому кадру.
+- `denoise_bayer(raw, strength=1.0, white_level=1023.0)` — шумоподавление в сыром Bayer (преобразование Анскомба + 5×5 билатеральный фильтр).
+- `demosaic(raw, pattern, *, out=None, method="ea")` — демозаика Bayer → RGB (`"ea"`, `"malvar5x5"`, `"rcd"`, `"ahd"`; `uint8`/`uint16`).
+- `bayer_cells(raw, pattern, cell_step=1, *, out=None)` — быстрый даунсэмплинг 2×2 ячеек Bayer в превью RGB.
+- `lsc_mesh(buf, mesh)` — 2D-коррекция виньетирования по билинейной сетке усиления (Bayer 4ch / RGB 3ch).
+- `frame_stats(buf, white_level=1023.0, ...)` — однопроходный расчёт статистики кадра (`mean`, `min`, `max`, `clipped_pct`, `p99`).
+
+#### 2. Цвет, тональная коррекция и гистограмма
+- `auto_wb_lift(rgb, matrix, white_level, ...)` — автобаланс белого и подъём яркости тёмных кадров (`float32`/`uint16`).
+- `neutralize_clipped(rgb, white_level, gains, green_frac=0.98)` — нейтрализация пересвеченных (клипнутых) пикселей.
+- `finish_still_rgb(rgb, gains, matrix, ...)` — единый fused-проход: WB, CCM 3×3, радиальный шейдинг, lift/gamma/shoulder и sRGB LUT (`float32`/`uint16 → uint8/uint16`).
+- `srgb_lut(gamma=2.2, shoulder=0.0, bits=8)` / `preview_tables(...)` / `apply_preview(...)` / `try_apply(...)` / `bayer8_stream_color(...)` — построение и быстрое потоковое применение LUT и CCM.
+- `sharpen_y(rgb, amount=0.5, spike_thresh=0.1)` — подавление спайков + повышение резкости по яркости.
+- `defringe(rgb, strength=0.6, ..., out=None)` — подавление фиолетовой/цветной каймы на контрастных границах.
+- `denoise_chroma(rgb, strength=4, ..., out=None)` — подавление цветового шума с сохранением яркости.
+- `radial_shade(rgb, ...)` / `mask_ring(rgb, ...)` — радиальный шейдинг и мягкая/жёсткая круговая маска (для fisheye).
+- `convert(src, mode, *, out=None, strict=False)` — конвертация форматов (`"rgb_to_bgr"`, `"bgr_to_rgb"`, `"swap_rb"`, `"rgba_to_rgb"`, `"rgb_to_rgba"`, `"rgb_to_gray"`, `"gray_to_rgb"`, `"u16_to_u8"`, `"u8_to_u16"`).
+- `invert(src, *, out=None, strict=False)` — побитовая инверсия (`max_val - x`) для `uint8`/`uint16`.
+- `autocontrast(src, cutoff=0.0, *, out=None, strict=False)` — поканальное растяжение контраста по квантилям гистограммы (альфа сохраняется).
+- `equalize(src, *, out=None, strict=False)` — поканальная эквализация гистограммы (альфа сохраняется).
+- `flip_rgb(frame, *, hflip=False, vflip=False, out=None)` — быстрое отражение `RGB8`/`RGB16`.
+
+#### 3. Кодеки (PNG, JPEG, DNG)
+- `encode_jpeg(frame, quality=70, *, bgr=False, full_chroma=False, dpi=None, strict=False)` / `save_jpeg(path, frame, ...)` — параллельный JPEG-кодировщик.
+- `decode_jpeg(data, *, strict=False)` — декодирование JPEG (`baseline`/`progressive`, `RGB8`/`Gray8`) в `np.ndarray` без Pillow.
+- `encode_png(frame, level=1, *, dpi=None, px_per_meter=None, strict=False)` / `save_png(path, frame, ...)` / `encode_png16_gray(raw, level=3)` / `compress_strip_bgr(bgr, adler_in=1, level=1)` — параллельный PNG-кодировщик и потоковый компрессор полос.
+- `decode_png(data, *, strict=False)` — декодирование PNG (`8/16-бит`, `Gray`/`RGB`/`RGBA`/`GA`/Palette) в `np.ndarray` без Pillow.
+- `write_dng(path, plane, kind="rggb", ...)` — запись 16-битного Bayer DNG с метаданными.
+
+#### 4. Параллельные операции над массивами (замена NumPy)
+- `absdiff(a, b, *, out=None, strict=False)` — попиксельный модуль разности `|a - b|` (`uint8`/`uint16`/`float32`).
+- `add_weighted(a, alpha, b, beta, gamma=0.0, *, out=None, strict=False)` — взвешенное смешение `a*alpha + b*beta + gamma`.
+- `scale_clamp(src, gain=1.0, bias=0.0, lo=0.0, hi=255.0, *, dtype=None, out=None, strict=False)` — fused `clamp(src * gain + bias, lo, hi)` с опциональной сменой dtype.
+- `apply_lut(src, lut, *, out=None, strict=False)` — применение 1D LUT (`256` или `65536` значений) в один проход.
+- `median_mad(src, *, strict=False)` — быстрый расчёт `(median, MAD)` для `float32` через `select_nth_unstable`.
+- `split_channels(src, *, strict=False)` / `merge_channels(planes, *, out=None, strict=False)` — разбиение `(H, W, 3|4)` на отдельные плоскости и сборка обратно.
+- `minmax(src, *, strict=False)` — глобальный `(min, max)` для `uint8`/`uint16`/`float32`.
+- `histogram(src, *, strict=False)` — параллельная гистограмма `uint32` (256 бинов для `uint8`, 65536 для `uint16`).
+
+#### 5. Геометрия и оптика
+- `rot90(src, k=1, *, out=None, strict=False)` — ортогональный поворот на `0° / 90° / 180° / 270°` (`1/3/4` канала, `uint8`/`uint16`/`float32`).
+- `flip(src, *, hflip=False, vflip=False, out=None, strict=False)` — отражение по горизонтали/вертикали (`1/3/4` канала, `uint8`/`uint16`/`float32`).
+- `transpose(src, *, transverse=False, out=None, strict=False)` — диагональное (`transpose`) и антидиагональное (`transverse`) отражение.
+- `crop(src, x0, y0, width, height, *, out=None, strict=False)` — быстрая вырезка области в C-contiguous буфер.
+- `pad(src, padding, *, mode="constant", value=0.0, out=None, strict=False)` — добавление полей (`constant`, `reflect`, `edge`).
+- `resize(src, width, height, *, interpolation="bilinear", out=None, strict=False)` — изменение размера (`area` Q12 / `bilinear`, `1/3/4` канала).
+- `rotate(src, angle_deg, ..., out=None, strict=False)` — поворот на произвольный угол с билинейной интерполяцией.
+- `remap(src, map_x, map_y, *, interpolation="bilinear", border_mode="constant", ...)` — ремаппинг по 2D-картам координат.
+- `polar_unwrap(src, ...)` — полярная развёртка круговой области.
+- `align_sad(a, b, ...)` / `blend_feather(left, right, ...)` — быстрое выравнивание полос и плавное смешивание.
+- `rho_per_focal`, `theta_from_rho_per_focal`, `build_fisheye_undistort_maps`, `build_borehole_unwrap_maps`, `build_borehole_wall_maps` — расчёт оптических моделей и карт развёртки 360°.
+
+#### 6. Пространственные и временные фильтры
+- `gaussian_blur(src, sigma, *, out=None)` — сепарабельный 1D+1D фильтр Гаусса (`1/3` канала, `u8`/`u16`/`f32`).
+- `sobel(src, *, out_gx=None, out_gy=None)` — градиенты Собеля 3×3 (`gx`, `gy` в `float32`).
+- `erode(src, ksize=3, *, out=None)` / `dilate(src, ksize=3, *, out=None)` — быстрая боксовая морфология.
+- `richardson_lucy(src, sigma, iterations, *, out=None)` — деконволюция Ричардсона–Люси (`float32`).
+- `noise_sigma(src)` — быстрая оценка уровня шума (Immerkaer 3×3).
+- `temporal_denoise_bgra(cur, prev, *, alpha=..., motion_threshold=..., out=None)` — временное шумоподавление для BGRA-потока.
+
+#### 7. Сшивка полос и панорам (`mars_isp.stitch`)
+- `stitch_fixed`, `stitch_fixed_to_png`, `stitch_fixed_to_raw` — сшивка с фиксированным смещением (в память или напрямую в PNG/RAW без удержания всего холста).
+- `align_sad`, `stitch_sad`, `stitch_sad_with_report`, `stitch_placed` — авто-выравнивание (`sad`/`zmsad`/`zncc`) и сшивка с отчётом и компенсацией яркости/цвета.
+- `equalize_seam_ramp`, `align_vertical_sectors`, `align_horizontal_sectors`, `stitch_vertical_seam` — секторное выравнивание, выравнивание рампы яркости и параллельный DP-шов минимальной ошибки.
+- `flip_180`, `align_halves`, `estimate_halves_tilt`, `stitch_halves`, `stitch_halves_with_report` — сшивка двух половин керна с авто-поворотом и оценкой микронаклона.
+
+#### 8. Конвейер, стекинг, стриминг и камеры
+- `IspPipeline` (`IspPipeline.standard()`, `IspPipeline.fisheye()`), `IspWorkspace`, `apply_step`, `available_steps`, `RAW_STEPS`, `POST_STEPS`, `DEMOSAIC_METHODS` — декларативный zero-alloc ISP-конвейер.
+- `RawStacker` — накопление/стекинг RAW-кадров (trimmed-mean).
+- `PlanePool`, `LatestFramePipeline`, `acquire_stream_plane`, `copy_stream_plane`, `release_stream_plane`, `parse_stream_roi`, `flip_roi_norm`, `crop_roi`, `crop_roi_with_norm`, `embed_jpeg_roi_tag`, `extract_jpeg_roi_tag` — пул буферов, потоковый пайплайн последнего кадра и работа с ROI-тегами в JPEG.
+- `AravisBackend`, `AravisCamera`, `AravisStream`, `AravisFrame`, `AravisError`, `NativeBayerStream`, `discover` — захват камер на Linux через `libaravis-0.8`.
+- `GentlAravis`, `GentlCamera`, `GentlStream`, `GentlBuffer`, `discover_cti_files`, `prefer_usb_cti`, `register_cti_dirs`, `set_gentl_log_fn` — захват камер на Windows через GenTL / Harvesters.
+
+#### 9. Рантайм и диагностика
+- `available()`, `abi_version()`, `info()`, `simd_caps()`, `set_num_threads(n)`, `get_num_threads()`, `NativeUnavailableError`, `__version__`.
 
 ### Тесты и бенчмарки
 
-- **Unit-тесты Rust:** `cargo test --locked` (**35 passed, 0 failed**)
-- **Тесты Python:** `python -m pytest tests -q` (**30 passed, 1 skipped** на Windows; тесты Aravis на Linux запускаются с `MARS_ISP_TEST_FAKE_ARAVIS=1`):
+- **Unit-тесты Rust:** `cargo test --lib` (**36 passed, 0 failed**)
+- **Тесты Python:** `python -m pytest -q` (**32 passed, 1 skipped** на Windows; тесты Aravis на Linux запускаются с `MARS_ISP_TEST_FAKE_ARAVIS=1`):
   - `tests/test_pipeline.py` — демозаика (`ea`, `malvar5x5`, `rcd`, `ahd`), фильтры Bayer, `finish_still_rgb`, `IspPipeline`, `IspWorkspace`, кодирование PNG/JPEG/DNG, `RawStacker`
   - `tests/test_optics.py` — `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`, построители карт fisheye и развёртки 360°
   - `tests/test_extensions.py` — `defringe`, `denoise_chroma`, `auto_wb_lift`, `neutralize_clipped`, `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`

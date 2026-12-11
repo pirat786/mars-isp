@@ -133,6 +133,7 @@ impl<'a> ImageView<'a> {
 #[derive(Debug)]
 pub struct ImageMut<'a> {
     pub width: usize,
+    #[allow(dead_code)]
     pub height: usize,
     pub stride: usize,
     pub format: PixelFormat,
@@ -141,6 +142,7 @@ pub struct ImageMut<'a> {
 
 impl<'a> ImageMut<'a> {
     /// Creates a tightly packed mutable image view.
+    #[allow(dead_code)]
     pub fn new(
         width: usize,
         height: usize,
@@ -208,6 +210,7 @@ impl ImageBuf {
     }
 
     /// Creates an `ImageBuf` from an existing byte vector.
+    #[allow(dead_code)]
     pub fn from_vec(
         width: usize,
         height: usize,

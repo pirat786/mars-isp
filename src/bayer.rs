@@ -61,9 +61,9 @@ impl Sample for u8 {
         }
         #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
         {
-            return unsafe {
+            unsafe {
                 ea_demosaic::demosaic_row_u8_avx2(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
-            };
+            }
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -125,9 +125,9 @@ impl Sample for u16 {
         }
         #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
         {
-            return unsafe {
+            unsafe {
                 ea_demosaic::demosaic_row_u16_avx2(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
-            };
+            }
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -165,10 +165,60 @@ impl Sample for u16 {
 }
 
 
+pub(super) unsafe fn demosaic_ffi_common(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    pattern: usize,
+    sample_bytes: usize,
+    run_u8: fn(&[u8], &mut [u8], usize, usize, [usize; 4]),
+    run_u16: fn(&[u16], &mut [u16], usize, usize, [usize; 4]),
+) -> i32 {
+    let Some(colors) = bayer_colors(pattern) else {
+        return -1;
+    };
+    let Some(pixels) = crate::checked_samples(width, height, 1) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    match sample_bytes {
+        1 => {
+            let (Some(s), Some(d)) = (unsafe { crate::ffi_slice(src, pixels) }, unsafe { crate::ffi_slice_mut(dst, samples) }) else {
+                return -1;
+            };
+            run_u8(s, d, width, height, colors);
+            0
+        }
+        2 => {
+            let (Some(s), Some(d)) = (unsafe { crate::ffi_slice(src.cast::<u16>(), pixels) }, unsafe { crate::ffi_slice_mut(dst.cast::<u16>(), samples) }) else {
+                return -1;
+            };
+            run_u16(s, d, width, height, colors);
+            0
+        }
+        _ => -1,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod ahd;
+mod dpc;
 mod ea_demosaic;
+#[cfg(not(target_os = "android"))]
+mod hq;
 mod malvar_demosaic;
 mod raw_pack;
+#[cfg(not(target_os = "android"))]
+mod rcd;
 
+#[cfg(not(target_os = "android"))]
+pub use hq::{mars_isp_demosaic_ahd_v1, mars_isp_demosaic_rcd_v1};
+
+#[allow(unused_imports)]
+pub use dpc::{mars_isp_dpc_u16_to_f32_v1, mars_isp_dpc_u16_v1, mars_isp_dpc_v1};
 #[allow(unused_imports)]
 pub use ea_demosaic::mars_isp_demosaic_v1;
 pub(crate) use ea_demosaic::demosaic_u8_single_row;
@@ -176,7 +226,4 @@ pub(crate) use ea_demosaic::demosaic_u8_single_row;
 pub use malvar_demosaic::mars_isp_demosaic_malvar_v1;
 pub(crate) use malvar_demosaic::reflect_cfa;
 #[allow(unused_imports)]
-pub use raw_pack::{
-    mars_isp_bayer_cells_v1, mars_isp_dpc_u16_to_f32_v1, mars_isp_dpc_u16_v1, mars_isp_dpc_v1,
-    mars_isp_unpack_mono10_v1,
-};
+pub use raw_pack::{mars_isp_bayer_cells_v1, mars_isp_unpack_mono10_v1};

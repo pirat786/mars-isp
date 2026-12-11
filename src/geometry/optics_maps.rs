@@ -55,9 +55,16 @@ pub unsafe extern "C" fn mars_isp_fisheye_maps_v1(
         sin_lon[i] = lon.sin() as f32;
     }
 
-    let mx_slice = unsafe { slice::from_raw_parts_mut(map_x, total) };
-    let my_slice = unsafe { slice::from_raw_parts_mut(map_y, total) };
+    let Some(mx_slice) = (unsafe { crate::ffi_slice_mut(map_x, total) }) else {
+        return -1;
+    };
+    let Some(my_slice) = (unsafe { crate::ffi_slice_mut(map_y, total) }) else {
+        return -1;
+    };
     let has_delta = !dx_out.is_null() && !dy_out.is_null();
+    if has_delta && (!dx_out.is_aligned() || !dy_out.is_aligned()) {
+        return -1;
+    }
     let dx_addr = dx_out as usize;
     let dy_addr = dy_out as usize;
 
@@ -174,7 +181,12 @@ pub unsafe extern "C" fn mars_isp_polar_maps_v1(
         return -1;
     }
 
-    let rhos = unsafe { slice::from_raw_parts(rho_values, n_rows) };
+    let Some(rhos) = (unsafe { crate::ffi_slice(rho_values, n_rows) }) else {
+        return -1;
+    };
+    if !map_x.is_aligned() || !map_y.is_aligned() {
+        return -1;
+    }
     let mut cos_a = vec![0.0f32; n_cols];
     let mut sin_a = vec![0.0f32; n_cols];
     let step = (2.0 * PI) / (n_cols as f64);

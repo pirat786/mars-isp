@@ -257,8 +257,26 @@ pub unsafe extern "C" fn mars_isp_stitch_fixed_v1(
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mars_isp_stitch_fixed_to_png_v1(
+trait FileFrameSink: FrameSink + Sized {
+    fn create_file(path: &str) -> Result<Self, image::StitchError>;
+    fn finish_file(&mut self) -> Result<(), image::StitchError>;
+    fn dims(&self) -> (usize, usize, Option<PixelFormat>);
+}
+
+impl FileFrameSink for StreamingPngSink {
+    fn create_file(path: &str) -> Result<Self, image::StitchError> { Self::create(path) }
+    fn finish_file(&mut self) -> Result<(), image::StitchError> { self.flush() }
+    fn dims(&self) -> (usize, usize, Option<PixelFormat>) { self.dimensions() }
+}
+
+impl FileFrameSink for StreamingRawSink {
+    fn create_file(path: &str) -> Result<Self, image::StitchError> { Self::create(path) }
+    fn finish_file(&mut self) -> Result<(), image::StitchError> { self.flush() }
+    fn dims(&self) -> (usize, usize, Option<PixelFormat>) { self.dimensions() }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn stitch_fixed_to_file_common<S: FileFrameSink>(
     frames: *const MarsStitchFrame,
     frame_count: usize,
     out_path: *const c_char,
@@ -283,17 +301,17 @@ pub unsafe extern "C" fn mars_isp_stitch_fixed_to_png_v1(
     let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
     let (cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
 
-    let mut sink = match StreamingPngSink::create(path_str) {
+    let mut sink = match S::create_file(path_str) {
         Ok(s) => s,
         Err(_) => return -6,
     };
     if dispatch_stitch_into(&views, FixedStepAligner::new(dx, dy), &mut sink, curve, bw, lbw, cfg).is_err() {
         return -5;
     }
-    if sink.flush().is_err() {
+    if sink.finish_file().is_err() {
         return -6;
     }
-    let (w, h, fmt) = sink.dimensions();
+    let (w, h, fmt) = sink.dims();
     let ch = fmt.map(|f| f.channels()).unwrap_or(0);
     unsafe {
         if !out_w.is_null() { *out_w = w; }
@@ -301,6 +319,25 @@ pub unsafe extern "C" fn mars_isp_stitch_fixed_to_png_v1(
         if !out_ch.is_null() { *out_ch = ch; }
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_stitch_fixed_to_png_v1(
+    frames: *const MarsStitchFrame,
+    frame_count: usize,
+    out_path: *const c_char,
+    dx: isize,
+    dy: isize,
+    cfg_ptr: *const MarsStitchConfig,
+    out_w: *mut usize,
+    out_h: *mut usize,
+    out_ch: *mut usize,
+) -> i32 {
+    unsafe {
+        stitch_fixed_to_file_common::<StreamingPngSink>(
+            frames, frame_count, out_path, dx, dy, cfg_ptr, out_w, out_h, out_ch,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -315,38 +352,11 @@ pub unsafe extern "C" fn mars_isp_stitch_fixed_to_raw_v1(
     out_h: *mut usize,
     out_ch: *mut usize,
 ) -> i32 {
-    if out_path.is_null() {
-        return -1;
-    }
-    let path_str = match unsafe { CStr::from_ptr(out_path) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return -2,
-    };
-    let views = match unsafe { collect_views(frames, frame_count) } {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
-    let (cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
-
-    let mut sink = match StreamingRawSink::create(path_str) {
-        Ok(s) => s,
-        Err(_) => return -6,
-    };
-    if dispatch_stitch_into(&views, FixedStepAligner::new(dx, dy), &mut sink, curve, bw, lbw, cfg).is_err() {
-        return -5;
-    }
-    if sink.flush().is_err() {
-        return -6;
-    }
-    let (w, h, fmt) = sink.dimensions();
-    let ch = fmt.map(|f| f.channels()).unwrap_or(0);
     unsafe {
-        if !out_w.is_null() { *out_w = w; }
-        if !out_h.is_null() { *out_h = h; }
-        if !out_ch.is_null() { *out_ch = ch; }
+        stitch_fixed_to_file_common::<StreamingRawSink>(
+            frames, frame_count, out_path, dx, dy, cfg_ptr, out_w, out_h, out_ch,
+        )
     }
-    0
 }
 
 #[unsafe(no_mangle)]
@@ -438,7 +448,7 @@ pub unsafe extern "C" fn mars_isp_stitch_placed_v1(
         Err(code) => return MarsStitchResult::error(code),
     };
     let coords_raw = unsafe { slice::from_raw_parts(placements_xy, frame_count * 2) };
-    let placements: Vec<(isize, isize)> = coords_raw.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+    let placements: Vec<(isize, isize)> = coords_raw.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
     let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
     let (_cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
     let ramp = if curve == "linear" { RampCurve::Linear } else { RampCurve::Cosine };
@@ -557,6 +567,37 @@ pub unsafe extern "C" fn mars_isp_stitch_equalize_ramp_v1(
     MarsStitchResult::from_image(out)
 }
 
+unsafe fn align_sectors_ffi_common(
+    a: *const f32,
+    rows: usize,
+    cols: usize,
+    b: *const f32,
+    sectors: usize,
+    out_a: *mut f32,
+    out_b: *mut f32,
+    run: impl FnOnce(&[f32], &[f32]) -> (Vec<f32>, Vec<f32>),
+) -> i32 {
+    if sectors == 0 {
+        return -1;
+    }
+    let Some(len) = crate::checked_samples(rows, cols, 1) else {
+        return -1;
+    };
+    let (Some(a_s), Some(b_s), Some(oa), Some(ob)) = (
+        unsafe { crate::ffi_slice(a, len) },
+        unsafe { crate::ffi_slice(b, len) },
+        unsafe { crate::ffi_slice_mut(out_a, sectors) },
+        unsafe { crate::ffi_slice_mut(out_b, sectors) },
+    ) else {
+        return -1;
+    };
+    let (va, vb) = run(a_s, b_s);
+    let n = va.len().min(sectors);
+    oa[..n].copy_from_slice(&va[..n]);
+    ob[..n].copy_from_slice(&vb[..n]);
+    0
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mars_isp_stitch_align_vertical_sectors_v1(
     top: *const f32,
@@ -569,18 +610,11 @@ pub unsafe extern "C" fn mars_isp_stitch_align_vertical_sectors_v1(
     out_shifts: *mut f32,
     out_nccs: *mut f32,
 ) -> i32 {
-    if top.is_null() || bottom.is_null() || out_shifts.is_null() || out_nccs.is_null() || sectors == 0 {
-        return -1;
-    }
-    let top_s = unsafe { slice::from_raw_parts(top, rows * cols) };
-    let bot_s = unsafe { slice::from_raw_parts(bottom, rows * cols) };
-    let (shifts, nccs) = align_vertical_sectors_ncc(top_s, bot_s, rows, cols, sectors, start_row, end_row);
-    let n = shifts.len().min(sectors);
     unsafe {
-        slice::from_raw_parts_mut(out_shifts, n).copy_from_slice(&shifts[..n]);
-        slice::from_raw_parts_mut(out_nccs, n).copy_from_slice(&nccs[..n]);
+        align_sectors_ffi_common(top, rows, cols, bottom, sectors, out_shifts, out_nccs, |t, b| {
+            align_vertical_sectors_ncc(t, b, rows, cols, sectors, start_row, end_row)
+        })
     }
-    0
 }
 
 #[unsafe(no_mangle)]
@@ -594,18 +628,11 @@ pub unsafe extern "C" fn mars_isp_stitch_align_horizontal_sectors_v1(
     out_dxs: *mut f32,
     out_nccs: *mut f32,
 ) -> i32 {
-    if sa.is_null() || sb.is_null() || out_dxs.is_null() || out_nccs.is_null() || sectors == 0 {
-        return -1;
-    }
-    let sa_s = unsafe { slice::from_raw_parts(sa, band * cols) };
-    let sb_s = unsafe { slice::from_raw_parts(sb, band * cols) };
-    let (dxs, nccs) = align_horizontal_sectors_ncc(sa_s, sb_s, band, cols, sectors, limit);
-    let n = dxs.len().min(sectors);
     unsafe {
-        slice::from_raw_parts_mut(out_dxs, n).copy_from_slice(&dxs[..n]);
-        slice::from_raw_parts_mut(out_nccs, n).copy_from_slice(&nccs[..n]);
+        align_sectors_ffi_common(sa, band, cols, sb, sectors, out_dxs, out_nccs, |a, b| {
+            align_horizontal_sectors_ncc(a, b, band, cols, sectors, limit)
+        })
     }
-    0
 }
 
 #[unsafe(no_mangle)]

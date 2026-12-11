@@ -323,11 +323,10 @@ fn search_sad_parallel(
                         }
                     }
                 }
-        if let Ok(mut g) = global_best.lock() {
-            if best_sad < g.2 {
+        if let Ok(mut g) = global_best.lock()
+            && best_sad < g.2 {
                 *g = (best_ov, best_dy, best_sad);
             }
-        }
     });
     global_best.into_inner().unwrap_or((min_ov, 0, u64::MAX))
 }
@@ -480,11 +479,131 @@ fn subpixel_peak_1d(scores: &[f32], idx: usize) -> f32 {
     idx as f32
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let va0 = _mm256_loadu_ps(a.as_ptr().add(i));
+            let vb0 = _mm256_loadu_ps(b.as_ptr().add(i));
+            let va1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+            let vb1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(va0, vb0));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(va1, vb1));
+        }
+        i += 16;
+    }
+    let mut sum_v = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= len {
+        unsafe {
+            let va = _mm256_loadu_ps(a.as_ptr().add(i));
+            let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+            sum_v = _mm256_add_ps(sum_v, _mm256_mul_ps(va, vb));
+        }
+        i += 8;
+    }
+    let mut tmp = [0.0f32; 8];
+    unsafe { _mm256_storeu_ps(tmp.as_mut_ptr(), sum_v); }
+    let mut sum = tmp.iter().sum::<f32>();
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let len = a.len().min(b.len());
+    unsafe {
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let va0 = vld1q_f32(a.as_ptr().add(i));
+            let vb0 = vld1q_f32(b.as_ptr().add(i));
+            let va1 = vld1q_f32(a.as_ptr().add(i + 4));
+            let vb1 = vld1q_f32(b.as_ptr().add(i + 4));
+            acc0 = vfmaq_f32(acc0, va0, vb0);
+            acc1 = vfmaq_f32(acc1, va1, vb1);
+            i += 8;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < len {
+            sum += a[i] * b[i];
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[inline(always)]
+fn dot_f32_slice(a: &[f32], b: &[f32], use_avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && a.len() >= 16 {
+        return unsafe { dot_f32_avx2(a, b) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = use_avx2;
+        if a.len() >= 8 {
+            return unsafe { dot_f32_neon(a, b) };
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = use_avx2;
+    let mut s = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        s += x * y;
+    }
+    s
+}
+
 /// Computes normalized cross-correlation (TM_CCOEFF_NORMED) across `sectors` vertical strips
 /// in parallel for vertical shifts `s in start_row..=end_row`.
 ///
 /// `top` and `bottom` are row-major `f32` images of shape `(rows, cols)`.
 /// Returns `(best_shifts, best_nccs)` of length `sectors` with 3-point subpixel refinement.
+fn parallel_sector_ncc<F>(
+    out_shifts: &mut [f32],
+    out_nccs: &mut [f32],
+    n_shifts: usize,
+    eval_sector: F,
+) where
+    F: Fn(usize, &mut [f32]) -> (f32, f32) + Sync,
+{
+    let sectors = out_shifts.len();
+    let threads = crate::resolve_max_threads().min(sectors).max(1);
+    let chunk_sec = sectors.div_ceil(threads);
+    let slots: Vec<std::sync::Mutex<Option<(usize, &mut [f32], &mut [f32])>>> = out_shifts
+        .chunks_mut(chunk_sec)
+        .zip(out_nccs.chunks_mut(chunk_sec))
+        .enumerate()
+        .map(|(t_idx, (sh_chunk, ncc_chunk))| {
+            std::sync::Mutex::new(Some((t_idx * chunk_sec, sh_chunk, ncc_chunk)))
+        })
+        .collect();
+
+    crate::parallel_for(slots.len(), threads, |t_idx| {
+        let Some((q_base, sh_chunk, ncc_chunk)) = slots[t_idx].lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        let mut scores = vec![-1.0f32; n_shifts];
+        for local_q in 0..sh_chunk.len() {
+            let (shift, ncc) = eval_sector(q_base + local_q, &mut scores);
+            sh_chunk[local_q] = shift;
+            ncc_chunk[local_q] = ncc;
+        }
+    });
+}
+
 pub fn align_vertical_sectors_ncc(
     top: &[f32],
     bottom: &[f32],
@@ -508,96 +627,75 @@ pub fn align_vertical_sectors_ncc(
     let n_shifts = end_row - start_row + 1;
     let n_elem = (h_tpl * sector_w) as f64;
 
-    let threads = crate::resolve_max_threads().min(sectors).max(1);
-    let chunk_sec = sectors.div_ceil(threads);
-    let slots: Vec<std::sync::Mutex<Option<(usize, &mut [f32], &mut [f32])>>> = out_shifts
-        .chunks_mut(chunk_sec)
-        .zip(out_nccs.chunks_mut(chunk_sec))
-        .enumerate()
-        .map(|(t_idx, (sh_chunk, ncc_chunk))| {
-            std::sync::Mutex::new(Some((t_idx * chunk_sec, sh_chunk, ncc_chunk)))
-        })
-        .collect();
+    let use_avx2 = crate::has_avx2();
 
-    crate::parallel_for(slots.len(), threads, |t_idx| {
-        let Some((q_base, sh_chunk, ncc_chunk)) = slots[t_idx].lock().ok().and_then(|mut g| g.take()) else {
-            return;
-        };
-        let mut scores = vec![-1.0f32; n_shifts];
-                for local_q in 0..sh_chunk.len() {
-                    let q = q_base + local_q;
-                    let c0 = q * sector_w;
+    parallel_sector_ncc(&mut out_shifts, &mut out_nccs, n_shifts, |q, scores| {
+        let c0 = q * sector_w;
 
-                    // Precompute bottom template mean & variance for this sector.
-                    let mut sum_b = 0.0f64;
-                    let mut sum_bb = 0.0f64;
-                    for y in 0..h_tpl {
-                        let row = &bottom[y * cols + c0..y * cols + c0 + sector_w];
-                        for &v in row {
-                            let vf = v as f64;
-                            sum_b += vf;
-                            sum_bb += vf * vf;
-                        }
-                    }
-                    let var_b = (sum_bb - (sum_b * sum_b) / n_elem).max(0.0);
+        // Precompute bottom template mean & variance for this sector.
+        let mut sum_b = 0.0f64;
+        let mut sum_bb = 0.0f64;
+        for y in 0..h_tpl {
+            let row = &bottom[y * cols + c0..y * cols + c0 + sector_w];
+            for &v in row {
+                let vf = v as f64;
+                sum_b += vf;
+                sum_bb += vf * vf;
+            }
+        }
+        let var_b = (sum_bb - (sum_b * sum_b) / n_elem).max(0.0);
 
-                    // Precompute per-row sums & sum-of-squares for top[start_row..rows, c0..c1]
-                    // so we can slide the template in O(1) for mean/var per shift.
-                    let top_h = rows - start_row;
-                    let mut row_sum = vec![0.0f64; top_h];
-                    let mut row_sq = vec![0.0f64; top_h];
-                    for y in 0..top_h {
-                        let row = &top[(start_row + y) * cols + c0..(start_row + y) * cols + c0 + sector_w];
-                        let mut rs = 0.0f64;
-                        let mut rq = 0.0f64;
-                        for &v in row {
-                            let vf = v as f64;
-                            rs += vf;
-                            rq += vf * vf;
-                        }
-                        row_sum[y] = rs;
-                        row_sq[y] = rq;
-                    }
+        // Precompute per-row sums & sum-of-squares for top[start_row..rows, c0..c1]
+        // so we can slide the template in O(1) for mean/var per shift.
+        let top_h = rows - start_row;
+        let mut row_sum = vec![0.0f64; top_h];
+        let mut row_sq = vec![0.0f64; top_h];
+        for y in 0..top_h {
+            let row = &top[(start_row + y) * cols + c0..(start_row + y) * cols + c0 + sector_w];
+            let mut rs = 0.0f64;
+            let mut rq = 0.0f64;
+            for &v in row {
+                let vf = v as f64;
+                rs += vf;
+                rq += vf * vf;
+            }
+            row_sum[y] = rs;
+            row_sq[y] = rq;
+        }
 
-                    let mut win_sum = row_sum[..h_tpl].iter().sum::<f64>();
-                    let mut win_sq = row_sq[..h_tpl].iter().sum::<f64>();
+        let mut win_sum = row_sum[..h_tpl].iter().sum::<f64>();
+        let mut win_sq = row_sq[..h_tpl].iter().sum::<f64>();
 
-                    let mut best_idx = 0usize;
-                    let mut best_val = -1.0f32;
+        let mut best_idx = 0usize;
+        let mut best_val = -1.0f32;
 
-                    for s_idx in 0..n_shifts {
-                        if s_idx > 0 {
-                            win_sum += row_sum[s_idx + h_tpl - 1] - row_sum[s_idx - 1];
-                            win_sq += row_sq[s_idx + h_tpl - 1] - row_sq[s_idx - 1];
-                        }
-                        let var_a = (win_sq - (win_sum * win_sum) / n_elem).max(0.0);
-                        let denom = (var_a * var_b).sqrt();
-                        let ncc = if denom > 1e-9 {
-                            let mut dot = 0.0f64;
-                            for y in 0..h_tpl {
-                                let ta = &top[(start_row + s_idx + y) * cols + c0
-                                    ..(start_row + s_idx + y) * cols + c0 + sector_w];
-                                let tb = &bottom[y * cols + c0..y * cols + c0 + sector_w];
-                                let mut row_dot = 0.0f32;
-                                for x in 0..sector_w {
-                                    row_dot += ta[x] * tb[x];
-                                }
-                                dot += row_dot as f64;
-                            }
-                            ((dot - (win_sum * sum_b) / n_elem) / denom) as f32
-                        } else {
-                            0.0f32
-                        };
-                        scores[s_idx] = ncc;
-                        if ncc > best_val {
-                            best_val = ncc;
-                            best_idx = s_idx;
-                        }
-                    }
-
-                    ncc_chunk[local_q] = best_val;
-                    sh_chunk[local_q] = (start_row as f32) + subpixel_peak_1d(&scores, best_idx);
+        for s_idx in 0..n_shifts {
+            if s_idx > 0 {
+                win_sum += row_sum[s_idx + h_tpl - 1] - row_sum[s_idx - 1];
+                win_sq += row_sq[s_idx + h_tpl - 1] - row_sq[s_idx - 1];
+            }
+            let var_a = (win_sq - (win_sum * win_sum) / n_elem).max(0.0);
+            let denom = (var_a * var_b).sqrt();
+            let ncc = if denom > 1e-9 {
+                let mut dot = 0.0f64;
+                for y in 0..h_tpl {
+                    let ta = &top[(start_row + s_idx + y) * cols + c0
+                        ..(start_row + s_idx + y) * cols + c0 + sector_w];
+                    let tb = &bottom[y * cols + c0..y * cols + c0 + sector_w];
+                    dot += dot_f32_slice(ta, tb, use_avx2) as f64;
                 }
+                ((dot - (win_sum * sum_b) / n_elem) / denom) as f32
+            } else {
+                0.0f32
+            };
+            scores[s_idx] = ncc;
+            if ncc > best_val {
+                best_val = ncc;
+                best_idx = s_idx;
+            }
+        }
+
+        ((start_row as f32) + subpixel_peak_1d(scores, best_idx), best_val)
     });
 
     (out_shifts, out_nccs)
@@ -627,81 +725,73 @@ pub fn align_horizontal_sectors_ncc(
     let n_shifts = 2 * limit + 1;
     let n_elem = (band * sector_w) as f64;
 
-    let threads = crate::resolve_max_threads().min(sectors).max(1);
-    let chunk_sec = sectors.div_ceil(threads);
-    let slots: Vec<std::sync::Mutex<Option<(usize, &mut [f32], &mut [f32])>>> = out_dx
-        .chunks_mut(chunk_sec)
-        .zip(out_nccs.chunks_mut(chunk_sec))
-        .enumerate()
-        .map(|(t_idx, (dx_chunk, ncc_chunk))| {
-            std::sync::Mutex::new(Some((t_idx * chunk_sec, dx_chunk, ncc_chunk)))
-        })
-        .collect();
+    // Precompute column sums & prefix sums for `sb` so `sum_b`/`sum_bb` for any shift are O(1).
+    let mut col_sum = vec![0.0f64; cols];
+    let mut col_sq = vec![0.0f64; cols];
+    for y in 0..band {
+        let rb = &sb[y * cols..(y + 1) * cols];
+        for (x, &v) in rb.iter().enumerate() {
+            let vf = v as f64;
+            col_sum[x] += vf;
+            col_sq[x] += vf * vf;
+        }
+    }
+    let mut pref_sum = vec![0.0f64; cols + 1];
+    let mut pref_sq = vec![0.0f64; cols + 1];
+    for x in 0..cols {
+        pref_sum[x + 1] = pref_sum[x] + col_sum[x];
+        pref_sq[x + 1] = pref_sq[x] + col_sq[x];
+    }
 
-    crate::parallel_for(slots.len(), threads, |t_idx| {
-        let Some((q_base, dx_chunk, ncc_chunk)) = slots[t_idx].lock().ok().and_then(|mut g| g.take()) else {
-            return;
-        };
-        let mut scores = vec![-1.0f32; n_shifts];
-                for local_q in 0..dx_chunk.len() {
-                    let q = q_base + local_q;
-                    let c0 = q * sector_w;
+    let use_avx2 = crate::has_avx2();
 
-                    let mut sum_a = 0.0f64;
-                    let mut sum_aa = 0.0f64;
-                    for y in 0..band {
-                        let row = &sa[y * cols + c0..y * cols + c0 + sector_w];
-                        for &v in row {
-                            let vf = v as f64;
-                            sum_a += vf;
-                            sum_aa += vf * vf;
-                        }
-                    }
-                    let var_a = (sum_aa - (sum_a * sum_a) / n_elem).max(0.0);
+    parallel_sector_ncc(&mut out_dx, &mut out_nccs, n_shifts, |q, scores| {
+        let c0 = q * sector_w;
+
+        let mut sum_a = 0.0f64;
+        let mut sum_aa = 0.0f64;
+        for y in 0..band {
+            let row = &sa[y * cols + c0..y * cols + c0 + sector_w];
+            for &v in row {
+                let vf = v as f64;
+                sum_a += vf;
+                sum_aa += vf * vf;
+            }
+        }
+        let var_a = (sum_aa - (sum_a * sum_a) / n_elem).max(0.0);
 
                     let mut best_idx = limit;
                     let mut best_val = -1.0f32;
 
                     for (s_idx, d) in (-lim..=lim).enumerate() {
-                        let mut sum_b = 0.0f64;
-                        let mut sum_bb = 0.0f64;
-                        let mut dot = 0.0f64;
                         let shift_c = ((c0 as isize + d).rem_euclid(cols as isize)) as usize;
-                        for y in 0..band {
-                            let ra = &sa[y * cols + c0..y * cols + c0 + sector_w];
-                            let rb = &sb[y * cols..(y + 1) * cols];
-                            if shift_c + sector_w <= cols {
-                                let rbs = &rb[shift_c..shift_c + sector_w];
-                                for x in 0..sector_w {
-                                    let va = ra[x] as f64;
-                                    let vb = rbs[x] as f64;
-                                    sum_b += vb;
-                                    sum_bb += vb * vb;
-                                    dot += va * vb;
-                                }
-                            } else {
-                                let part1 = cols - shift_c;
-                                let rb1 = &rb[shift_c..cols];
-                                let rb2 = &rb[..sector_w - part1];
-                                for x in 0..part1 {
-                                    let va = ra[x] as f64;
-                                    let vb = rb1[x] as f64;
-                                    sum_b += vb;
-                                    sum_bb += vb * vb;
-                                    dot += va * vb;
-                                }
-                                for (x, &vb_raw) in rb2.iter().enumerate() {
-                                    let va = ra[part1 + x] as f64;
-                                    let vb = vb_raw as f64;
-                                    sum_b += vb;
-                                    sum_bb += vb * vb;
-                                    dot += va * vb;
-                                }
-                            }
-                        }
+                        let (sum_b, sum_bb) = if shift_c + sector_w <= cols {
+                            (
+                                pref_sum[shift_c + sector_w] - pref_sum[shift_c],
+                                pref_sq[shift_c + sector_w] - pref_sq[shift_c],
+                            )
+                        } else {
+                            let tail = shift_c + sector_w - cols;
+                            (
+                                (pref_sum[cols] - pref_sum[shift_c]) + pref_sum[tail],
+                                (pref_sq[cols] - pref_sq[shift_c]) + pref_sq[tail],
+                            )
+                        };
                         let var_b = (sum_bb - (sum_b * sum_b) / n_elem).max(0.0);
                         let denom = (var_a * var_b).sqrt();
                         let ncc = if denom > 1e-9 {
+                            let mut dot = 0.0f64;
+                            for y in 0..band {
+                                let ra = &sa[y * cols + c0..y * cols + c0 + sector_w];
+                                let rb = &sb[y * cols..(y + 1) * cols];
+                                if shift_c + sector_w <= cols {
+                                    dot += dot_f32_slice(ra, &rb[shift_c..shift_c + sector_w], use_avx2) as f64;
+                                } else {
+                                    let part1 = cols - shift_c;
+                                    dot += dot_f32_slice(&ra[..part1], &rb[shift_c..cols], use_avx2) as f64;
+                                    dot += dot_f32_slice(&ra[part1..], &rb[..sector_w - part1], use_avx2) as f64;
+                                }
+                            }
                             ((dot - (sum_a * sum_b) / n_elem) / denom) as f32
                         } else {
                             0.0f32
@@ -713,9 +803,7 @@ pub fn align_horizontal_sectors_ncc(
                         }
                     }
 
-                    ncc_chunk[local_q] = best_val;
-                    dx_chunk[local_q] = subpixel_peak_1d(&scores, best_idx) - (limit as f32);
-                }
+        (subpixel_peak_1d(scores, best_idx) - (limit as f32), best_val)
     });
 
     (out_dx, out_nccs)

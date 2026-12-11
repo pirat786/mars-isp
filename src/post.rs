@@ -109,4 +109,41 @@ mod tests {
         assert_eq!(&u_img[0..3], &[0, 0, 0]);
         assert_eq!(&u_img[(8 * w + 12) * 3..(8 * w + 12) * 3 + 3], &[200, 200, 200]);
     }
+
+    #[test]
+    fn chroma_defringe_matches_sequential() {
+        let (w, h) = (320, 180);
+        let mut src = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                src[i] = ((x * 3 + y) & 255) as u8;
+                src[i + 1] = ((x + y * 2) & 255) as u8;
+                src[i + 2] = (((x ^ y) * 5) & 255) as u8;
+            }
+        }
+        // Inject bright highlight + magenta fringe
+        for y in 60..72 {
+            for x in 100..120 {
+                let i = (y * w + x) * 3;
+                src[i] = 250;
+                src[i + 1] = if x < 110 { 250 } else { 150 };
+                src[i + 2] = 250;
+            }
+        }
+
+        let mut seq = vec![0u8; src.len()];
+        let mut fused = vec![0u8; src.len()];
+        unsafe {
+            assert_eq!(mars_isp_denoise_chroma_v3(src.as_ptr(), seq.as_mut_ptr(), w, h, 4, core::ptr::null(), 1), 0);
+            assert_eq!(mars_isp_defringe_v2(seq.as_mut_ptr(), w, h, 0.85, core::ptr::null(), 1), 0);
+            assert_eq!(
+                defringe::mars_isp_chroma_defringe_v1(
+                    src.as_ptr(), fused.as_mut_ptr(), w, h, 4, core::ptr::null(), 0.85, core::ptr::null(), 1,
+                ),
+                0
+            );
+        }
+        assert_eq!(fused, seq);
+    }
 }

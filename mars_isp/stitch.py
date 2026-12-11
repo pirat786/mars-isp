@@ -516,7 +516,11 @@ def stitch_vertical_seam(
 
 def flip_180(arr: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
     """Return a C-contiguous 180-degree rotated copy of a uint8 image array."""
-    return np.ascontiguousarray(arr[::-1, ::-1])
+    from mars_isp.ops.geo import rot90
+
+    out = rot90(np.ascontiguousarray(arr, dtype=np.uint8), 2, strict=True)
+    assert out is not None
+    return out
 
 
 def align_halves(
@@ -691,7 +695,7 @@ def stitch_halves_with_report(
         if auto_rotate:
             tilt = estimate_halves_tilt(top_arr, bot_arr, dy, dx)
             if 0.08 <= abs(tilt) <= 2.5:
-                from mars_isp.ops_geo import rotate as _geo_rotate
+                from mars_isp.ops.geo import rotate as _geo_rotate
                 rot_bot = _geo_rotate(bot_arr, -tilt)
                 if rot_bot is not None:
                     r_dy, r_dx, r_conf = align_halves(

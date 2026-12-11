@@ -197,6 +197,368 @@ int mars_aravis_apply_roi_v1(void *camera, const double roi[4], int out[4]);
 int mars_aravis_stream_v1(void *camera, unsigned int count, void **out_stream);
 int mars_aravis_pop_v1(void *stream, uint64_t timeout_us, int latest, MarsAravisFrameInfo *out);
 void mars_aravis_requeue_v1(void *stream, void *buffer);
+
+typedef struct MarsAravisControlsV2 {
+    const char *exposure_mode;
+    const char *test_image;
+    double values[7];
+    int8_t reverse_x;
+    int8_t reverse_y;
+} MarsAravisControlsV2;
+
+int mars_aravis_apply_controls_v2(void *camera, const MarsAravisControlsV2 *controls);
+int mars_aravis_pick_format_v2(void *camera, int prefer_bits, MarsAravisFrameFormat *result);
+
+/* --- Threading & SIMD --- */
+size_t mars_isp_set_num_threads_v1(size_t n);
+size_t mars_isp_get_num_threads_v1(void);
+uint32_t mars_isp_simd_caps_v1(void);
+
+/* --- Extended RAW, Color, Post, Geometry & Codecs --- */
+typedef struct MarsIspDefringeConfig {
+    float contrast_lo;
+    float contrast_hi;
+    float bright_lo;
+    float bright_span;
+    float sobel_gain;
+    float sat_base;
+    float sat_span;
+    float desat_factor;
+} MarsIspDefringeConfig;
+
+typedef struct MarsIspChromaDenoiseConfig {
+    int32_t gray_floor;
+    float gray_y_lo;
+    float gray_y_span;
+} MarsIspChromaDenoiseConfig;
+
+typedef struct MarsIspAutoWbConfig {
+    float ring_lo;
+    float ring_hi;
+    float chroma_max;
+    float target_med;
+    float min_luma;
+    float percentile_hi;
+    float gain_min;
+    float gain_max;
+    float lift_max;
+    float lift_deadband;
+    int32_t step;
+} MarsIspAutoWbConfig;
+
+int mars_isp_dpc_u16_to_f32_v1(
+    const uint16_t *src, float *dst, size_t width, size_t height,
+    float white_level, float abs_thr_10bit, float rel_thr,
+    const int32_t *defect_ys, const int32_t *defect_xs, size_t defect_count,
+    size_t *out_fixed);
+int mars_isp_dpc_u16_v1(
+    const uint16_t *src, uint16_t *dst, size_t width, size_t height,
+    float white_level, float abs_thr_10bit, float rel_thr,
+    const int32_t *defect_ys, const int32_t *defect_xs, size_t defect_count,
+    size_t *out_fixed);
+int mars_isp_black_level_v1(
+    uint8_t *buf, size_t width, size_t height,
+    float black_pct, float white_level, size_t sample_bytes);
+int mars_isp_stack_accum_u16_v1(
+    const uint16_t *plane, float *sum, uint16_t *mn, uint16_t *mx, size_t len);
+int mars_isp_estimate_cfa_black_v1(
+    const uint8_t *raw, size_t w, size_t h, uint32_t dtype_code, uint32_t pattern,
+    float white_level, float max_dn8, float skip_dn8, float *out_levels);
+
+int mars_isp_bayer8_stream_v1(
+    const uint8_t *bayer, uint8_t *dst, size_t width, size_t height,
+    size_t pattern, int32_t hflip, int32_t vflip,
+    const int16_t matrix[9], const uint8_t wb[3][256], const uint8_t tone[256]);
+int mars_isp_still_finish_u16_v1(
+    const uint16_t *src, uint8_t *dst, size_t width, size_t height,
+    const float gains[3], const float matrix[9], int32_t use_ccm,
+    float lift, float white_level, float highlight_threshold,
+    const float shade_params[7], const uint8_t *lut, size_t lut_len, size_t out_bytes);
+
+int mars_isp_flip_rgb_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    int32_t hflip, int32_t vflip, size_t sample_bytes);
+int mars_isp_frame_stats_v1(
+    const uint8_t *buf, size_t width, size_t height, size_t channels,
+    size_t sample_bytes, float white_level, float out_stats[5]);
+int mars_isp_frame_stats_v2(
+    const uint8_t *buf, size_t width, size_t height, size_t channels,
+    size_t sample_bytes, float white_level, float clip_frac, size_t step_in,
+    float out_stats[5]);
+int mars_isp_auto_wb_lift_v1(
+    const float *rgb, size_t width, size_t height, const float matrix[9],
+    int32_t use_ccm, float white_level, int32_t compute_wb,
+    float in_out_gains[3], float *out_lift);
+int mars_isp_auto_wb_lift_v2(
+    const float *rgb, size_t width, size_t height, const float matrix[9],
+    int32_t use_ccm, float white_level, int32_t compute_wb,
+    float ring_lo, float ring_hi, float chroma_max, float target_med,
+    float in_out_gains[3], float *out_lift);
+int mars_isp_auto_wb_lift_v3(
+    const float *rgb, size_t width, size_t height, const float matrix[9],
+    int32_t use_ccm, float white_level, int32_t compute_wb,
+    const MarsIspAutoWbConfig *cfg, float in_out_gains[3], float *out_lift);
+int mars_isp_auto_wb_lift_u16_v1(
+    const uint16_t *rgb, size_t width, size_t height, const float matrix[9],
+    int32_t use_ccm, float white_level, int32_t compute_wb,
+    float ring_lo, float ring_hi, float chroma_max, float target_med,
+    float in_out_gains[3], float *out_lift);
+int mars_isp_auto_wb_lift_u16_v2(
+    const uint16_t *rgb, size_t width, size_t height, const float matrix[9],
+    int32_t use_ccm, float white_level, int32_t compute_wb,
+    const MarsIspAutoWbConfig *cfg, float in_out_gains[3], float *out_lift);
+int mars_isp_neutralize_clipped_v1(
+    uint8_t *rgb, size_t width, size_t height, float white_level,
+    const float gains[3], size_t sample_bytes);
+int mars_isp_neutralize_clipped_v2(
+    uint8_t *rgb, size_t width, size_t height, float white_level,
+    const float gains[3], float green_frac, size_t sample_bytes);
+
+int mars_isp_defringe_v2(
+    uint8_t *rgb, size_t width, size_t height, float strength,
+    const MarsIspDefringeConfig *cfg, size_t sample_bytes);
+int mars_isp_denoise_chroma_v3(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t strength, const MarsIspChromaDenoiseConfig *cfg, size_t sample_bytes);
+
+int mars_isp_gaussian_blur_v1(
+    const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height,
+    uint32_t channels, float sigma, uint32_t sample_bytes);
+int mars_isp_sobel_v1(
+    const uint8_t *src, float *dst_gx, float *dst_gy,
+    uint32_t width, uint32_t height, uint32_t sample_bytes);
+int mars_isp_richardson_lucy_v1(
+    const float *src, float *dst, uint32_t width, uint32_t height,
+    float sigma, uint32_t iterations);
+int mars_isp_morph_v1(
+    const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height,
+    uint32_t ksize, int32_t op, uint32_t sample_bytes);
+int mars_isp_noise_sigma_v1(
+    const uint8_t *src, uint32_t width, uint32_t height,
+    uint32_t channels, uint32_t sample_bytes, float *out_sigma);
+int mars_isp_temporal_denoise_bgra_v1(
+    const uint8_t *cur, const uint8_t *prev, uint8_t *out,
+    size_t w, size_t h, float alpha, uint8_t motion_threshold);
+
+int mars_isp_fisheye_maps_v1(
+    size_t out_w, size_t out_h, size_t x0, size_t x1, size_t y0, size_t y1,
+    float cx, float cy, float radius, int32_t proj_id, float fov_deg, float theta_min_deg,
+    float *map_x, float *map_y, float *dx_out, float *dy_out);
+int mars_isp_polar_maps_v1(
+    float cx, float cy, const float *rho_values, size_t n_rows, size_t n_cols,
+    float *map_x, float *map_y);
+int mars_isp_resize_v1(
+    const uint8_t *src, size_t sw, size_t sh, uint8_t *dst, size_t dw, size_t dh,
+    size_t channels, size_t sample_bytes, int32_t mode);
+int mars_isp_align_sad_v1(
+    const uint8_t *a, size_t aw, size_t ah, const uint8_t *b, size_t bw, size_t bh,
+    size_t channels, size_t min_overlap_x, size_t max_overlap_x, int32_t max_dy,
+    size_t stride_step, int32_t *out_dx, int32_t *out_dy, float *out_conf);
+int mars_isp_blend_feather_v1(
+    const uint8_t *left, size_t lw, size_t lh, const uint8_t *right, size_t rw, size_t rh,
+    uint8_t *dst, size_t dw, size_t dh, size_t dx, int32_t dy,
+    size_t channels, int32_t cosine);
+int mars_isp_remap_v1(
+    const uint8_t *src, size_t sw, size_t sh, uint8_t *dst, size_t dw, size_t dh,
+    const float *map_x, const float *map_y, size_t channels, size_t sample_bytes,
+    int32_t interp, int32_t border_mode, uint16_t border_val);
+int mars_isp_polar_unwrap_v1(
+    const uint8_t *src, size_t sw, size_t sh, uint8_t *dst, size_t ow, size_t oh,
+    float cx, float cy, float r_inner, float r_outer, float start_angle_rad, float sweep_rad,
+    size_t channels, size_t sample_bytes, int32_t interp, uint16_t border_val);
+int mars_isp_rotate_v1(
+    const uint8_t *src, size_t sw, size_t sh, uint8_t *dst, size_t dw, size_t dh,
+    float angle_deg, float cx, float cy, float scale,
+    size_t channels, size_t sample_bytes, uint16_t border_val);
+int mars_isp_rotate90_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, int32_t k);
+int mars_isp_flip_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, int32_t hflip, int32_t vflip);
+int mars_isp_transpose_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, int32_t transverse);
+int mars_isp_crop_v1(
+    const uint8_t *src, size_t sw, size_t sh, uint8_t *dst,
+    size_t x0, size_t y0, size_t cw, size_t ch_h,
+    size_t channels, size_t sample_bytes);
+int mars_isp_pad_v1(
+    const uint8_t *src, size_t sw, size_t sh, uint8_t *dst,
+    size_t top, size_t bottom, size_t left, size_t right,
+    size_t channels, size_t sample_bytes, int32_t border_mode, float border_val);
+
+int mars_isp_convert_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, int32_t mode);
+int mars_isp_invert_v1(
+    const uint8_t *src, uint8_t *dst, size_t len, size_t sample_bytes);
+int mars_isp_autocontrast_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, float cutoff_lo, float cutoff_hi);
+int mars_isp_equalize_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes);
+
+int mars_isp_absdiff_v1(
+    const uint8_t *a, const uint8_t *b, uint8_t *dst, size_t len, size_t sample_bytes);
+int mars_isp_add_weighted_v1(
+    const uint8_t *a, const uint8_t *b, uint8_t *dst, size_t len,
+    float alpha, float beta, float gamma, size_t sample_bytes);
+int mars_isp_scale_clamp_v1(
+    const uint8_t *src, uint8_t *dst, size_t len,
+    float gain, float bias, float lo, float hi, size_t src_bytes, size_t dst_bytes);
+int mars_isp_apply_lut_v1(
+    const uint8_t *src, uint8_t *dst, size_t len,
+    const uint8_t *lut, size_t lut_len, size_t src_bytes, size_t dst_bytes);
+int mars_isp_median_mad_f32_v1(
+    const float *src, size_t len, float *out_med, float *out_mad);
+int mars_isp_split_channels_v1(
+    const uint8_t *src, uint8_t *const *planes, size_t pixels, size_t channels, size_t sample_bytes);
+int mars_isp_merge_channels_v1(
+    const uint8_t *const *planes, uint8_t *dst, size_t pixels, size_t channels, size_t sample_bytes);
+int mars_isp_minmax_v1(
+    const uint8_t *src, size_t len, size_t sample_bytes, double *out_min, double *out_max);
+int mars_isp_histogram_v1(
+    const uint8_t *src, size_t len, size_t sample_bytes, uint32_t *out_bins, size_t n_bins);
+
+int mars_isp_clahe_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, float clip_limit, size_t grid_x, size_t grid_y);
+int mars_isp_median_blur_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, size_t ksize);
+int mars_isp_threshold_v1(
+    const uint8_t *src, uint8_t *dst, size_t len, size_t sample_bytes,
+    float thresh, float maxval, int32_t mode, float *out_thresh);
+int mars_isp_in_range_v1(
+    const uint8_t *src, uint8_t *dst, size_t pixels, size_t channels,
+    size_t sample_bytes, const float *lower, const float *upper);
+int mars_isp_copy_masked_v1(
+    const uint8_t *src, const uint8_t *mask, uint8_t *dst,
+    size_t pixels, size_t channels, size_t sample_bytes);
+int mars_isp_laplacian_v1(
+    const uint8_t *src, float *dst, size_t width, size_t height,
+    size_t sample_bytes, double *out_var);
+int mars_isp_filter2d_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, const float *kernel, size_t kw, size_t kh);
+int mars_isp_integral_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height, size_t sample_bytes);
+int mars_isp_match_template_v1(
+    const uint8_t *img, size_t iw, size_t ih,
+    const uint8_t *templ, size_t tw, size_t th,
+    size_t channels, size_t sample_bytes, float *dst, int32_t method);
+
+typedef void (*MarsIspImageDecodeVisitor)(
+    const uint8_t *data, size_t len, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, void *context);
+int mars_isp_decode_png_v1(
+    const uint8_t *data, size_t len, MarsIspImageDecodeVisitor visitor, void *context);
+int mars_isp_decode_jpeg_v1(
+    const uint8_t *data, size_t len, MarsIspImageDecodeVisitor visitor, void *context);
+
+int mars_isp_encode_jpeg_v2(
+    const uint8_t *src, int width, int height, int quality,
+    int bgr, int full_chroma, uint16_t dpi_x, uint16_t dpi_y,
+    MarsIspJpegVisitor visitor, void *context);
+int mars_isp_save_jpeg_v1(
+    const uint8_t *path_utf8, size_t path_len, const uint8_t *src,
+    int width, int height, int quality, int bgr, int full_chroma,
+    uint16_t dpi_x, uint16_t dpi_y);
+int mars_isp_encode_png_v1(
+    const uint8_t *rgb, size_t width, size_t height, size_t sample_bytes,
+    int level, MarsIspJpegVisitor visitor, void *context);
+int mars_isp_encode_png_v2(
+    const uint8_t *src, size_t width, size_t height, size_t channels,
+    size_t sample_bytes, int level, uint32_t ppm_x, uint32_t ppm_y,
+    MarsIspJpegVisitor visitor, void *context);
+int mars_isp_save_png_v1(
+    const uint8_t *path_utf8, size_t path_len, const uint8_t *src,
+    size_t width, size_t height, size_t channels, size_t sample_bytes,
+    int level, uint32_t ppm_x, uint32_t ppm_y);
+int mars_isp_encode_png16_gray_v1(
+    const uint16_t *raw, size_t width, size_t height,
+    int level, MarsIspJpegVisitor visitor, void *context);
+int mars_isp_compress_strip_bgr_v1(
+    const uint8_t *bgr, size_t width, size_t height, int level,
+    uint32_t adler_in, uint32_t *adler_out, MarsIspJpegVisitor visitor, void *context);
+
+/* --- Stitching API --- */
+typedef struct MarsStitchFrame {
+    const uint8_t *data;
+    size_t width;
+    size_t height;
+    size_t stride;
+    uint32_t format;
+} MarsStitchFrame;
+
+typedef struct MarsStitchResult {
+    uint8_t *data;
+    size_t len;
+    size_t width;
+    size_t height;
+    uint32_t format;
+    int32_t status;
+} MarsStitchResult;
+
+typedef struct MarsStitchAlignment {
+    ptrdiff_t dx;
+    ptrdiff_t dy;
+    float confidence;
+    int32_t status;
+} MarsStitchAlignment;
+
+typedef struct MarsStitchConfig {
+    int32_t curve;
+    ptrdiff_t blend_width;
+    ptrdiff_t low_band_width;
+    int32_t axis;
+    int32_t gain_match;
+    int32_t gain_mode;
+    float gain_clamp_min;
+    float gain_clamp_max;
+} MarsStitchConfig;
+
+void mars_isp_stitch_free_v1(uint8_t *ptr, size_t len);
+MarsStitchResult mars_isp_stitch_fixed_v1(
+    const MarsStitchFrame *frames, size_t frame_count,
+    ptrdiff_t dx, ptrdiff_t dy, const MarsStitchConfig *cfg_ptr);
+int32_t mars_isp_stitch_fixed_to_png_v1(
+    const MarsStitchFrame *frames, size_t frame_count, const char *out_path,
+    ptrdiff_t dx, ptrdiff_t dy, const MarsStitchConfig *cfg_ptr,
+    size_t *out_w, size_t *out_h, size_t *out_ch);
+int32_t mars_isp_stitch_fixed_to_raw_v1(
+    const MarsStitchFrame *frames, size_t frame_count, const char *out_path,
+    ptrdiff_t dx, ptrdiff_t dy, const MarsStitchConfig *cfg_ptr,
+    size_t *out_w, size_t *out_h, size_t *out_ch);
+MarsStitchResult mars_isp_stitch_sad_v1(
+    const MarsStitchFrame *frames, size_t frame_count,
+    size_t min_overlap_x, size_t max_overlap_x, ptrdiff_t max_dy,
+    size_t stride_step, int32_t metric, float roi_margin, int32_t coarse_to_fine,
+    float min_confidence, const MarsStitchConfig *cfg_ptr,
+    MarsStitchAlignment *out_alignments, size_t out_alignments_cap);
+MarsStitchResult mars_isp_stitch_placed_v1(
+    const MarsStitchFrame *frames, const ptrdiff_t *placements_xy,
+    size_t frame_count, const MarsStitchConfig *cfg_ptr);
+MarsStitchAlignment mars_isp_stitch_align_sad_v1(
+    MarsStitchFrame prev, MarsStitchFrame next,
+    size_t min_overlap_x, size_t max_overlap_x, ptrdiff_t max_dy,
+    size_t stride_step, int32_t axis, int32_t metric, float roi_margin, int32_t coarse_to_fine);
+MarsStitchResult mars_isp_stitch_equalize_ramp_v1(
+    MarsStitchFrame strip, MarsStitchFrame tail,
+    size_t smooth_radius, float gain_min, float gain_max);
+int32_t mars_isp_stitch_align_vertical_sectors_v1(
+    const float *top, size_t rows, size_t cols, const float *bottom,
+    size_t sectors, size_t start_row, size_t end_row,
+    float *out_shifts, float *out_nccs);
+int32_t mars_isp_stitch_align_horizontal_sectors_v1(
+    const float *sa, size_t band, size_t cols, const float *sb,
+    size_t sectors, size_t limit, float *out_dxs, float *out_nccs);
+MarsStitchResult mars_isp_stitch_vertical_seam_v1(
+    MarsStitchFrame top, MarsStitchFrame bottom,
+    size_t dy, size_t feather_radius, int32_t gain_match,
+    float gain_min, float gain_max);
 #ifdef __cplusplus
 }
 #endif

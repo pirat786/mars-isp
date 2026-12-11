@@ -1,0 +1,301 @@
+#[cfg(not(target_os = "android"))]
+pub(crate) fn parallel_threads(rows: usize, pixels: usize, min_pixels: usize) -> usize {
+    if rows < 128 || pixels < min_pixels {
+        return 1;
+    }
+    crate::resolve_max_threads().min(rows)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn parallel_threads(rows: usize, pixels: usize, min_pixels: usize) -> usize {
+    let _ = (rows, pixels, min_pixels);
+    1
+}
+
+#[cfg(not(target_os = "android"))]
+mod worker_pool {
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    thread_local! {
+        static IN_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct JobState {
+        job_id: u64,
+        n_tasks: usize,
+        active_workers: usize,
+        target_workers: usize,
+        claimed_workers: usize,
+        fn_ptr: usize,
+        ctx_ptr: usize,
+    }
+
+    struct WorkerPool {
+        dispatch_lock: Mutex<()>,
+        state: Mutex<JobState>,
+        cv_worker: Condvar,
+        cv_done: Condvar,
+        next_task: AtomicUsize,
+        workers_spawned: AtomicUsize,
+    }
+
+    static POOL: OnceLock<WorkerPool> = OnceLock::new();
+
+    fn get_pool() -> &'static WorkerPool {
+        POOL.get_or_init(|| WorkerPool {
+            dispatch_lock: Mutex::new(()),
+            state: Mutex::new(JobState {
+                job_id: 0,
+                n_tasks: 0,
+                active_workers: 0,
+                target_workers: 0,
+                claimed_workers: 0,
+                fn_ptr: 0,
+                ctx_ptr: 0,
+            }),
+            cv_worker: Condvar::new(),
+            cv_done: Condvar::new(),
+            next_task: AtomicUsize::new(0),
+            workers_spawned: AtomicUsize::new(0),
+        })
+    }
+
+    struct ActiveWorkerGuard {
+        pool: &'static WorkerPool,
+    }
+
+    impl Drop for ActiveWorkerGuard {
+        fn drop(&mut self) {
+            let mut guard = match self.pool.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            guard.active_workers = guard.active_workers.saturating_sub(1);
+            if guard.active_workers == 0 {
+                self.pool.cv_done.notify_all();
+            }
+        }
+    }
+
+    struct WaitWorkersGuard {
+        pool: &'static WorkerPool,
+    }
+
+    impl Drop for WaitWorkersGuard {
+        fn drop(&mut self) {
+            let mut guard = match self.pool.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            while guard.active_workers > 0 {
+                guard = match self.pool.cv_done.wait(guard) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+            guard.fn_ptr = 0;
+            guard.ctx_ptr = 0;
+            guard.target_workers = 0;
+        }
+    }
+
+    fn worker_loop(pool: &'static WorkerPool) {
+        IN_POOL_WORKER.with(|flag| flag.set(true));
+        let mut last_job_id = 0u64;
+        loop {
+            let (_job_id, n_tasks, fn_ptr, ctx_ptr) = {
+                let mut guard = match pool.state.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                loop {
+                    if guard.job_id != last_job_id && guard.claimed_workers < guard.target_workers {
+                        last_job_id = guard.job_id;
+                        guard.claimed_workers += 1;
+                        guard.active_workers += 1;
+                        break (guard.job_id, guard.n_tasks, guard.fn_ptr, guard.ctx_ptr);
+                    }
+                    last_job_id = guard.job_id;
+                    guard = match pool.cv_worker.wait(guard) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+            };
+
+            let _active_guard = ActiveWorkerGuard { pool };
+            if fn_ptr != 0 {
+                let func: unsafe fn(usize, usize) = unsafe { core::mem::transmute(fn_ptr) };
+                loop {
+                    let idx = pool.next_task.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_tasks {
+                        break;
+                    }
+                    unsafe { func(ctx_ptr, idx) };
+                }
+            }
+        }
+    }
+
+    unsafe fn call_task<F: Fn(usize) + Sync>(ctx_ptr: usize, idx: usize) {
+        let f = unsafe { &*(ctx_ptr as *const F) };
+        f(idx);
+    }
+
+    pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usize, f: &F) {
+        if n_tasks == 0 {
+            return;
+        }
+        if n_tasks == 1 || max_threads <= 1 || IN_POOL_WORKER.with(|c| c.get()) {
+            for i in 0..n_tasks {
+                f(i);
+            }
+            return;
+        }
+
+        let pool = get_pool();
+        let Ok(_dispatch_guard) = pool.dispatch_lock.try_lock() else {
+            for i in 0..n_tasks {
+                f(i);
+            }
+            return;
+        };
+
+        let workers_needed = (max_threads - 1).min(n_tasks - 1);
+        let current_spawned = pool.workers_spawned.load(Ordering::Acquire);
+        if current_spawned < workers_needed {
+            for _ in current_spawned..workers_needed {
+                if std::thread::Builder::new()
+                    .name("mars_isp_worker".into())
+                    .spawn(move || worker_loop(pool))
+                    .is_ok()
+                {
+                    pool.workers_spawned.fetch_add(1, Ordering::Release);
+                } else {
+                    break;
+                }
+            }
+        }
+        let target_workers = workers_needed.min(pool.workers_spawned.load(Ordering::Acquire));
+        if target_workers == 0 {
+            for i in 0..n_tasks {
+                f(i);
+            }
+            return;
+        }
+
+        let fn_ptr = call_task::<F> as *const () as usize;
+        let ctx_ptr = (f as *const F) as usize;
+
+        {
+            let mut guard = match pool.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            pool.next_task.store(0, Ordering::Release);
+            guard.job_id = guard.job_id.wrapping_add(1).max(1);
+            guard.n_tasks = n_tasks;
+            guard.target_workers = target_workers;
+            guard.claimed_workers = 0;
+            guard.active_workers = 0;
+            guard.fn_ptr = fn_ptr;
+            guard.ctx_ptr = ctx_ptr;
+            pool.cv_worker.notify_all();
+        }
+
+        let _wait_guard = WaitWorkersGuard { pool };
+        loop {
+            let idx = pool.next_task.fetch_add(1, Ordering::Relaxed);
+            if idx >= n_tasks {
+                break;
+            }
+            f(idx);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usize, f: F) {
+    worker_pool::parallel_for(n_tasks, max_threads, &f);
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, _max_threads: usize, f: F) {
+    for i in 0..n_tasks {
+        f(i);
+    }
+}
+
+struct SendMutPtr<T>(*mut T);
+unsafe impl<T: Send> Send for SendMutPtr<T> {}
+unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+
+struct SendConstPtr<T>(*const T);
+unsafe impl<T: Sync> Send for SendConstPtr<T> {}
+unsafe impl<T: Sync> Sync for SendConstPtr<T> {}
+
+pub(crate) fn parallel_rows_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
+    buf: &mut [T],
+    row_elems: usize,
+    rows: usize,
+    pixels: usize,
+    min_pixels: usize,
+    f: F,
+) {
+    let threads = parallel_threads(rows, pixels, min_pixels);
+    if threads > 1 && row_elems > 0 {
+        let rows_per = rows.div_ceil(threads);
+        let chunks: Vec<(usize, SendMutPtr<T>, usize)> = buf
+            .chunks_mut(rows_per * row_elems)
+            .enumerate()
+            .map(|(t_idx, chunk)| (t_idx * rows_per, SendMutPtr(chunk.as_mut_ptr()), chunk.len()))
+            .collect();
+        parallel_for(chunks.len(), threads, |i| {
+            let (y0, ptr, len) = &chunks[i];
+            let slice = unsafe { core::slice::from_raw_parts_mut(ptr.0, *len) };
+            f(*y0, slice);
+        });
+    } else {
+        f(0, buf);
+    }
+}
+
+pub(crate) fn parallel_zip_rows<S: Sync, D: Send, F: Fn(usize, &[S], &mut [D]) + Sync>(
+    src: &[S],
+    dst: &mut [D],
+    src_row: usize,
+    dst_row: usize,
+    rows: usize,
+    pixels: usize,
+    min_pixels: usize,
+    f: F,
+) {
+    let threads = parallel_threads(rows, pixels, min_pixels);
+    if threads > 1 && src_row > 0 && dst_row > 0 {
+        let rows_per = rows.div_ceil(threads);
+        let chunks: Vec<(usize, SendConstPtr<S>, usize, SendMutPtr<D>, usize)> = src
+            .chunks(rows_per * src_row)
+            .zip(dst.chunks_mut(rows_per * dst_row))
+            .enumerate()
+            .map(|(t_idx, (sc, dc))| {
+                (
+                    t_idx * rows_per,
+                    SendConstPtr(sc.as_ptr()),
+                    sc.len(),
+                    SendMutPtr(dc.as_mut_ptr()),
+                    dc.len(),
+                )
+            })
+            .collect();
+        parallel_for(chunks.len(), threads, |i| {
+            let (y0, sp, sl, dp, dl) = &chunks[i];
+            let sc = unsafe { core::slice::from_raw_parts(sp.0, *sl) };
+            let dc = unsafe { core::slice::from_raw_parts_mut(dp.0, *dl) };
+            f(*y0, sc, dc);
+        });
+    } else {
+        f(0, src, dst);
+    }
+}

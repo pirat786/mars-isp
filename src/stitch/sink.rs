@@ -11,6 +11,30 @@ fn io_err(err: std::io::Error) -> StitchError {
 }
 
 /// Output sink abstraction so callers can assemble in memory or stream to disk/tiles.
+struct BlitSpan {
+    dst_start_px: usize,
+    src_start_px: usize,
+    copy_px: usize,
+    blend_px: usize,
+}
+
+#[inline]
+fn compute_blit_span(dst_w: usize, frame_w: usize, offset_x: isize, overlap_x: usize) -> Option<BlitSpan> {
+    let dst_start_px = offset_x.max(0) as usize;
+    let src_start_px = (-offset_x).max(0) as usize;
+    if dst_start_px >= dst_w || src_start_px >= frame_w {
+        return None;
+    }
+    let copy_px = (frame_w - src_start_px).min(dst_w - dst_start_px);
+    let blend_px = overlap_x.saturating_sub(src_start_px).min(copy_px);
+    Some(BlitSpan {
+        dst_start_px,
+        src_start_px,
+        copy_px,
+        blend_px,
+    })
+}
+
 pub trait FrameSink {
     fn init(&mut self, width: usize, height: usize, format: PixelFormat) -> Result<(), StitchError>;
     fn blit_frame(
@@ -84,6 +108,12 @@ impl FrameSink for MemoryCanvas {
         let canvas_h = canvas.height;
         let mut dst_mut = canvas.as_mut();
 
+        let Some(span) = compute_blit_span(canvas_w, frame.width, offset_x, overlap_x) else {
+            return Ok(());
+        };
+        let (dst_start_px, src_start_px, copy_px, blend_px) =
+            (span.dst_start_px, span.src_start_px, span.copy_px, span.blend_px);
+
         for sy in 0..frame.height {
             let dy = offset_y + sy as isize;
             if dy < 0 || dy >= canvas_h as isize {
@@ -92,15 +122,6 @@ impl FrameSink for MemoryCanvas {
             let dy = dy as usize;
             let src_row = frame.row(sy);
             let dst_row = dst_mut.row_mut(dy);
-
-            let dst_start_px = offset_x.max(0) as usize;
-            let src_start_px = (-offset_x).max(0) as usize;
-            if dst_start_px >= canvas_w || src_start_px >= frame.width {
-                continue;
-            }
-
-            let copy_px = (frame.width - src_start_px).min(canvas_w - dst_start_px);
-            let blend_px = overlap_x.saturating_sub(src_start_px).min(copy_px);
 
             if blend_px > 0 {
                 let d_slice =
@@ -137,12 +158,10 @@ impl FrameSink for MemoryCanvas {
                 actual: frame.format,
             });
         }
-        let dst_start_px = offset_x.max(0) as usize;
-        let src_start_px = (-offset_x).max(0) as usize;
-        if dst_start_px >= canvas.width || src_start_px >= frame.width {
+        let Some(span) = compute_blit_span(canvas.width, frame.width, offset_x, 0) else {
             return Ok(());
-        }
-        let copy_px = (frame.width - src_start_px).min(canvas.width - dst_start_px);
+        };
+        let (dst_start_px, src_start_px, copy_px) = (span.dst_start_px, span.src_start_px, span.copy_px);
         let channels = frame.format.channels();
         let canvas_h = canvas.height;
         let mut dst_mut = canvas.as_mut();
@@ -269,13 +288,11 @@ impl FrameSink for StreamingRawSink {
 
         let channels = fmt.channels();
         let row_bytes = self.width * channels;
-        let dst_start_px = offset_x.max(0) as usize;
-        let src_start_px = (-offset_x).max(0) as usize;
-        if dst_start_px >= self.width || src_start_px >= frame.width {
+        let Some(span) = compute_blit_span(self.width, frame.width, offset_x, overlap_x) else {
             return Ok(());
-        }
-        let copy_px = (frame.width - src_start_px).min(self.width - dst_start_px);
-        let blend_px = overlap_x.saturating_sub(src_start_px).min(copy_px);
+        };
+        let (dst_start_px, src_start_px, copy_px, blend_px) =
+            (span.dst_start_px, span.src_start_px, span.copy_px, span.blend_px);
         let copy_bytes = copy_px * channels;
         let blend_bytes = blend_px * channels;
 
@@ -335,12 +352,10 @@ impl FrameSink for StreamingRawSink {
         }
         let channels = fmt.channels();
         let row_bytes = self.width * channels;
-        let dst_start_px = offset_x.max(0) as usize;
-        let src_start_px = (-offset_x).max(0) as usize;
-        if dst_start_px >= self.width || src_start_px >= frame.width {
+        let Some(span) = compute_blit_span(self.width, frame.width, offset_x, 0) else {
             return Ok(());
-        }
-        let copy_px = (frame.width - src_start_px).min(self.width - dst_start_px);
+        };
+        let (dst_start_px, src_start_px, copy_px) = (span.dst_start_px, span.src_start_px, span.copy_px);
         let copy_bytes = copy_px * channels;
         let s_start = src_start_px * channels;
 
@@ -406,30 +421,9 @@ impl FrameSink for StreamingRawSink {
     }
 }
 
-fn write_png_chunk<W: Write>(w: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
-    w.write_all(&(data.len() as u32).to_be_bytes())?;
-    w.write_all(kind)?;
-    w.write_all(data)?;
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(kind);
-    hasher.update(data);
-    w.write_all(&hasher.finalize().to_be_bytes())
-}
-
 #[inline]
-fn adler32_update(adler: u32, data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let mut s1 = adler & 0xFFFF;
-    let mut s2 = (adler >> 16) & 0xFFFF;
-    for chunk in data.chunks(5552) {
-        for &b in chunk {
-            s1 += u32::from(b);
-            s2 += s1;
-        }
-        s1 %= MOD;
-        s2 %= MOD;
-    }
-    (s2 << 16) | s1
+fn write_png_chunk<W: Write>(w: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
+    crate::codecs::png::write_chunk_parts(w, kind, &[data])
 }
 
 /// Disk-backed streaming PNG sink: assembles frames via `StreamingRawSink` in a temporary
@@ -506,7 +500,7 @@ impl StreamingPngSink {
         for _y in 0..height {
             row_buf[0] = 0; // Filter None
             raw_file.read_exact(&mut row_buf[1..]).map_err(io_err)?;
-            adler = adler32_update(adler, &row_buf);
+            adler = crate::codecs::png::adler32_update(adler, &row_buf);
 
             let mut off = 0usize;
             while off < row_buf.len() {

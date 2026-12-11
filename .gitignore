@@ -4,3 +4,6 @@
 /*.egg-info/
 __pycache__/
 sync_mars_isp.ps1
+mars_isp/*.dll
+mars_isp/*.so
+mars_isp/*.dylib

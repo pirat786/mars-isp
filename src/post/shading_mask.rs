@@ -1,4 +1,3 @@
-use core::{mem::size_of, slice};
 
 /// Apply radial shading gain in-place (hyperbolic falloff/boost matching server_360).
 /// Supports `sample_bytes` = 1 (uint8), 2 (uint16), or 4 (float32).
@@ -46,6 +45,63 @@ pub unsafe extern "C" fn mars_isp_radial_shade_v1(
     let inv_slope = 1.0 / slope;
     let row_samples = width * 3;
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn gains8_avx2(
+        x_base: f32,
+        cx: f32,
+        dy2: f32,
+        start: f32,
+        inv_slope: f32,
+        ref_scale: f32,
+        max_gain: f32,
+        edge: f32,
+        out: &mut [f32; 8],
+    ) {
+        use core::arch::x86_64::*;
+        let offsets = _mm256_set_ps(7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0);
+        let dx = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(x_base), offsets), _mm256_set1_ps(cx));
+        let d = _mm256_sqrt_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_set1_ps(dy2)));
+        let zero = _mm256_setzero_ps();
+        let over = _mm256_max_ps(_mm256_sub_ps(d, _mm256_set1_ps(start)), zero);
+        let denom = _mm256_add_ps(_mm256_set1_ps(1.0), _mm256_mul_ps(over, _mm256_set1_ps(inv_slope)));
+        let mut g = _mm256_div_ps(_mm256_set1_ps(1.0), denom);
+        if ref_scale > 1.0 {
+            g = _mm256_min_ps(_mm256_mul_ps(g, _mm256_set1_ps(ref_scale)), _mm256_set1_ps(max_gain));
+        }
+        g = _mm256_max_ps(g, _mm256_set1_ps(edge));
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), g); }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn gains4_neon(
+        x_base: f32,
+        cx: f32,
+        dy2: f32,
+        start: f32,
+        inv_slope: f32,
+        ref_scale: f32,
+        max_gain: f32,
+        edge: f32,
+        out: &mut [f32; 4],
+    ) {
+        use core::arch::aarch64::*;
+        let offsets: [f32; 4] = [0.0, 1.0, 2.0, 3.0];
+        unsafe {
+            let dx = vsubq_f32(vaddq_f32(vdupq_n_f32(x_base), vld1q_f32(offsets.as_ptr())), vdupq_n_f32(cx));
+            let d = vsqrtq_f32(vaddq_f32(vmulq_f32(dx, dx), vdupq_n_f32(dy2)));
+            let over = vmaxq_f32(vsubq_f32(d, vdupq_n_f32(start)), vdupq_n_f32(0.0));
+            let denom = vfmaq_f32(vdupq_n_f32(1.0), over, vdupq_n_f32(inv_slope));
+            let mut g = vdivq_f32(vdupq_n_f32(1.0), denom);
+            if ref_scale > 1.0 {
+                g = vminq_f32(vmulq_f32(g, vdupq_n_f32(ref_scale)), vdupq_n_f32(max_gain));
+            }
+            g = vmaxq_f32(g, vdupq_n_f32(edge));
+            vst1q_f32(out.as_mut_ptr(), g);
+        }
+    }
+
     let gain_at = |dx: f32, dy2: f32| -> f32 {
         let d = (dx * dx + dy2).sqrt();
         let over = (d - start).max(0.0);
@@ -56,13 +112,22 @@ pub unsafe extern "C" fn mars_isp_radial_shade_v1(
         g.max(edge)
     };
 
+    let use_avx2 = crate::has_avx2();
+
     fn shade_typed<T: Copy + Send + Sync>(
         buf: &mut [T],
+        width: usize,
         height: usize,
         pixels: usize,
         row_samples: usize,
         cx: f32,
         cy: f32,
+        start: f32,
+        inv_slope: f32,
+        ref_scale: f32,
+        max_gain: f32,
+        edge: f32,
+        use_avx2: bool,
         gain_at: impl Fn(f32, f32) -> f32 + Sync,
         scale_px: impl Fn(T, f32) -> T + Sync,
     ) {
@@ -70,32 +135,72 @@ pub unsafe extern "C" fn mars_isp_radial_shade_v1(
             for (dy_i, row) in chunk.chunks_exact_mut(row_samples).enumerate() {
                 let dy = (y0 + dy_i) as f32 - cy;
                 let dy2 = dy * dy;
-                for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                let mut x = 0usize;
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    let mut gains = [0.0f32; 8];
+                    while x + 8 <= width {
+                        unsafe {
+                            gains8_avx2(x as f32, cx, dy2, start, inv_slope, ref_scale, max_gain, edge, &mut gains);
+                        }
+                        let base = x * 3;
+                        for (k, &g) in gains.iter().enumerate() {
+                            let o = base + k * 3;
+                            row[o] = scale_px(row[o], g);
+                            row[o + 1] = scale_px(row[o + 1], g);
+                            row[o + 2] = scale_px(row[o + 2], g);
+                        }
+                        x += 8;
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = use_avx2;
+                    let mut gains = [0.0f32; 4];
+                    while x + 4 <= width {
+                        unsafe {
+                            gains4_neon(x as f32, cx, dy2, start, inv_slope, ref_scale, max_gain, edge, &mut gains);
+                        }
+                        let base = x * 3;
+                        for (k, &g) in gains.iter().enumerate() {
+                            let o = base + k * 3;
+                            row[o] = scale_px(row[o], g);
+                            row[o + 1] = scale_px(row[o + 1], g);
+                            row[o + 2] = scale_px(row[o + 2], g);
+                        }
+                        x += 4;
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                let _ = (use_avx2, start, inv_slope, ref_scale, max_gain, edge);
+                while x < width {
                     let g = gain_at(x as f32 - cx, dy2);
-                    px[0] = scale_px(px[0], g);
-                    px[1] = scale_px(px[1], g);
-                    px[2] = scale_px(px[2], g);
+                    let o = x * 3;
+                    row[o] = scale_px(row[o], g);
+                    row[o + 1] = scale_px(row[o + 1], g);
+                    row[o + 2] = scale_px(row[o + 2], g);
+                    x += 1;
                 }
             }
         });
     }
 
     match sample_bytes {
-        4 if samples <= isize::MAX as usize / size_of::<f32>() && rgb.cast::<f32>().is_aligned() => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<f32>(), samples) };
-            shade_typed(buf, height, pixels, row_samples, cx, cy, gain_at, |v, g| v * g);
+        4 => {
+            let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb.cast::<f32>(), samples) }) else { return -1; };
+            shade_typed(buf, width, height, pixels, row_samples, cx, cy, start, inv_slope, ref_scale, max_gain, edge, use_avx2, gain_at, |v, g| v * g);
             0
         }
-        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
-            shade_typed(buf, height, pixels, row_samples, cx, cy, gain_at, |v, g| {
+        2 => {
+            let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb.cast::<u16>(), samples) }) else { return -1; };
+            shade_typed(buf, width, height, pixels, row_samples, cx, cy, start, inv_slope, ref_scale, max_gain, edge, use_avx2, gain_at, |v, g| {
                 (v as f32 * g + 0.5).clamp(0.0, 65535.0) as u16
             });
             0
         }
-        1 if samples <= isize::MAX as usize => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
-            shade_typed(buf, height, pixels, row_samples, cx, cy, gain_at, |v, g| {
+        1 => {
+            let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb, samples) }) else { return -1; };
+            shade_typed(buf, width, height, pixels, row_samples, cx, cy, start, inv_slope, ref_scale, max_gain, edge, use_avx2, gain_at, |v, g| {
                 (v as f32 * g + 0.5).clamp(0.0, 255.0) as u8
             });
             0
@@ -119,18 +224,15 @@ pub unsafe extern "C" fn mars_isp_mask_ring_v1(
     rim_mask: f32,
     sample_bytes: usize,
 ) -> i32 {
-    if rgb.is_null() || width == 0 || height == 0 || !cx.is_finite() || !cy.is_finite() {
+    if !cx.is_finite() || !cy.is_finite() {
         return -1;
     }
+    let Some(samples) = crate::checked_samples(width, height, 3) else {
+        return -1;
+    };
     if core_mask <= 0.0 && rim_mask <= 0.0 {
-        return 0;
+        return if rgb.is_null() { -1 } else { 0 };
     }
-    let Some(pixels) = width.checked_mul(height) else {
-        return -1;
-    };
-    let Some(samples) = pixels.checked_mul(3) else {
-        return -1;
-    };
     let row_samples = width * 3;
     let rim2 = rim_mask * rim_mask;
     let core2 = core_mask * core_mask;
@@ -174,13 +276,13 @@ pub unsafe extern "C" fn mars_isp_mask_ring_v1(
     }
 
     match sample_bytes {
-        1 if samples <= isize::MAX as usize => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
+        1 => {
+            let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb, samples) }) else { return -1; };
             mask_rows(0, buf, width, row_samples, cx, cy, core_mask, rim_mask, core2, rim2);
             0
         }
-        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
+        2 => {
+            let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb.cast::<u16>(), samples) }) else { return -1; };
             mask_rows(0, buf, width, row_samples, cx, cy, core_mask, rim_mask, core2, rim2);
             0
         }

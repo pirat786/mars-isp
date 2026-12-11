@@ -12,4 +12,8 @@ panic = "abort"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+zlib-rs = { version = "0.6", features = ["__internal-api"] }
 crc32fast = "1"
+zune-jpeg = "0.4"
+rustfft = "6"
+realfft = "3"

@@ -22,15 +22,16 @@ class NativeUnavailableError(RuntimeError):
     """Raised when the native mars_isp library or a required symbol cannot be loaded."""
 
 
+_PLATFORM_LIB_NAMES = {
+    "win32": "call_camera_isp.dll",
+    "darwin": "libcall_camera_isp.dylib",
+}
+
+
 @lru_cache(maxsize=1)
 def _load_native_mars_library():
     global _LOADED_LIB_PATH
-    if sys.platform == "win32":
-        filename = "call_camera_isp.dll"
-    elif sys.platform == "darwin":
-        filename = "libcall_camera_isp.dylib"
-    else:
-        filename = "libcall_camera_isp.so"
+    filename = _PLATFORM_LIB_NAMES.get(sys.platform, "libcall_camera_isp.so")
 
     override = os.environ.get("MARS_ISP_LIBRARY") or os.environ.get("CALL_CAMERA_ISP_LIBRARY")
     paths = []
@@ -60,12 +61,22 @@ def _native_lib():
     return loader() if loader is not None else _load_native_mars_library()
 
 
-@lru_cache(maxsize=None)
+_FN_CACHE: dict[tuple[str, tuple, object], object] = {}
+
+
 def _isp_function(symbol: str, argtypes: tuple, restype=_C_INT):
-    fn = getattr(_native_lib(), symbol, None)
+    key = (symbol, argtypes, restype)
+    cached = _FN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    lib = _native_lib()
+    if lib is None:
+        return None
+    fn = getattr(lib, symbol, None)
     if fn is not None:
         fn.argtypes = list(argtypes)
         fn.restype = restype
+        _FN_CACHE[key] = fn
     return fn
 
 

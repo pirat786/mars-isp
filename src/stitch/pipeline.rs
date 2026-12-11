@@ -64,6 +64,7 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
     }
 
     /// Stitches a sequence of frames into an `ImageBuf` in memory.
+    #[allow(dead_code)]
     pub fn stitch_to_memory(&self, frames: &[ImageView<'_>]) -> Result<ImageBuf, StitchError> {
         let mut canvas = MemoryCanvas::new();
         self.stitch_into(frames, &mut canvas)?;
@@ -277,7 +278,7 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
                         }
                         3 => {
                             let (lut0, lut1, lut2) = (&luts[0], &luts[1], &luts[2]);
-                            for (d, s) in dst_row.chunks_exact_mut(3).zip(src_row.chunks_exact(3)) {
+                            for (d, s) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.chunks_exact(3)) {
                                 d[0] = lut0[s[0] as usize];
                                 d[1] = lut1[s[1] as usize];
                                 d[2] = lut2[s[2] as usize];
@@ -285,7 +286,7 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
                         }
                         4 => {
                             let (lut0, lut1, lut2, lut3) = (&luts[0], &luts[1], &luts[2], &luts[3]);
-                            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                            for (d, s) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.chunks_exact(4)) {
                                 d[0] = lut0[s[0] as usize];
                                 d[1] = lut1[s[1] as usize];
                                 d[2] = lut2[s[2] as usize];
@@ -312,6 +313,38 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
         }
 
         Ok(alignments)
+    }
+}
+
+fn finalize_overlap_gains(
+    sum_prev: &[u64; 4],
+    sum_next: &[u64; 4],
+    channels: usize,
+    mode: GainMode,
+    clamp_range: (f32, f32),
+) -> [f32; 4] {
+    match mode {
+        GainMode::Luma => {
+            let sp: u64 = sum_prev[..channels].iter().sum();
+            let sn: u64 = sum_next[..channels].iter().sum();
+            let g = if sn == 0 {
+                1.0
+            } else {
+                (sp as f32 / sn as f32).clamp(clamp_range.0, clamp_range.1)
+            };
+            [g; 4]
+        }
+        GainMode::Rgb => {
+            let mut out = [1.0f32; 4];
+            for c in 0..channels {
+                out[c] = if sum_next[c] == 0 {
+                    1.0
+                } else {
+                    (sum_prev[c] as f32 / sum_next[c] as f32).clamp(clamp_range.0, clamp_range.1)
+                };
+            }
+            out
+        }
     }
 }
 
@@ -350,29 +383,7 @@ fn compute_overlap_gains(
         }
     }
 
-    match mode {
-        GainMode::Luma => {
-            let sp: u64 = sum_prev[..channels].iter().sum();
-            let sn: u64 = sum_next[..channels].iter().sum();
-            let g = if sn == 0 {
-                1.0
-            } else {
-                (sp as f32 / sn as f32).clamp(clamp_range.0, clamp_range.1)
-            };
-            [g; 4]
-        }
-        GainMode::Rgb => {
-            let mut out = [1.0f32; 4];
-            for c in 0..channels {
-                out[c] = if sum_next[c] == 0 {
-                    1.0
-                } else {
-                    (sum_prev[c] as f32 / sum_next[c] as f32).clamp(clamp_range.0, clamp_range.1)
-                };
-            }
-            out
-        }
-    }
+    finalize_overlap_gains(&sum_prev, &sum_next, channels, mode, clamp_range)
 }
 
 fn compute_overlap_gains_vertical(
@@ -410,27 +421,5 @@ fn compute_overlap_gains_vertical(
         }
     }
 
-    match mode {
-        GainMode::Luma => {
-            let sp: u64 = sum_prev[..channels].iter().sum();
-            let sn: u64 = sum_next[..channels].iter().sum();
-            let g = if sn == 0 {
-                1.0
-            } else {
-                (sp as f32 / sn as f32).clamp(clamp_range.0, clamp_range.1)
-            };
-            [g; 4]
-        }
-        GainMode::Rgb => {
-            let mut out = [1.0f32; 4];
-            for c in 0..channels {
-                out[c] = if sum_next[c] == 0 {
-                    1.0
-                } else {
-                    (sum_prev[c] as f32 / sum_next[c] as f32).clamp(clamp_range.0, clamp_range.1)
-                };
-            }
-            out
-        }
-    }
+    finalize_overlap_gains(&sum_prev, &sum_next, channels, mode, clamp_range)
 }

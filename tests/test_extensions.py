@@ -83,8 +83,6 @@ def test_raw_stacker_defect_map_and_dng(tmp_path):
 
 
 def test_encode_jpeg_roundtrip_and_bayer8_stream_and_dpc_u16():
-    import io
-
     h, w = 64, 96
     rng = np.random.default_rng(7)
     yy, xx = np.meshgrid(np.linspace(0, 255, h), np.linspace(0, 255, w), indexing="ij")
@@ -92,10 +90,8 @@ def test_encode_jpeg_roundtrip_and_bayer8_stream_and_dpc_u16():
     for full_chroma in (False, True):
         jpg = mars_isp.encode_jpeg(smooth, quality=92, full_chroma=full_chroma)
         assert jpg is not None and jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
-        Image = pytest.importorskip("PIL.Image")
-        im = Image.open(io.BytesIO(jpg))
-        assert im.size == (w, h)
-        dec = np.asarray(im)
+        dec = mars_isp.decode_jpeg(jpg, strict=True)
+        assert dec is not None and dec.shape == (h, w, 3)
         assert float(np.mean(np.abs(dec.astype(np.float32) - smooth.astype(np.float32)))) < 5.0
 
     bayer8 = rng.integers(0, 256, (h, w), dtype=np.uint8)

@@ -132,8 +132,8 @@ fn process_defringe_band(
     let inv_gain = 1.0 / (cfg.sobel_gain * top);
     let inv_span = 1.0 / (cfg.contrast_hi - cfg.contrast_lo);
     let mut any_edge = false;
-    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[allow(unused_variables)]
+    let has_avx2 = crate::has_avx2();
 
     for y in 0..bh {
         let ym = clamp_idx(y as isize - 1, bh);
@@ -503,16 +503,148 @@ fn process_defringe_band(
     true
 }
 
-fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig, sc: &mut DefringeScratch) {
+const DEFRINGE_TILE_W: usize = 512;
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+unsafe fn defringe_apply_u8_row_avx2(out_row: &mut [u8], sh_row: &[f32], luma_shift: f32) -> usize {
+    use core::arch::x86_64::*;
+    let n = sh_row.len();
+    let zero = _mm256_setzero_ps();
+    let top = _mm256_set1_ps(255.0);
+    let half = _mm256_set1_ps(0.5);
+    let ls_v = _mm256_set1_ps(luma_shift);
+    let r_mask = _mm256_setr_epi8(
+        0, -1, -1, -1, 3, -1, -1, -1, 6, -1, -1, -1, 9, -1, -1, -1,
+        0, -1, -1, -1, 3, -1, -1, -1, 6, -1, -1, -1, 9, -1, -1, -1,
+    );
+    let g_mask = _mm256_setr_epi8(
+        1, -1, -1, -1, 4, -1, -1, -1, 7, -1, -1, -1, 10, -1, -1, -1,
+        1, -1, -1, -1, 4, -1, -1, -1, 7, -1, -1, -1, 10, -1, -1, -1,
+    );
+    let b_mask = _mm256_setr_epi8(
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+    );
+    let pack_r = _mm256_setr_epi8(
+        0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1, -1,
+        0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1, -1,
+    );
+    let pack_g = _mm256_setr_epi8(
+        -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1,
+        -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1,
+    );
+    let pack_b = _mm256_setr_epi8(
+        -1, -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1,
+        -1, -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1,
+    );
+
+    let mut x = 0usize;
+    unsafe {
+        while x + 10 <= n {
+            let sh = _mm256_loadu_ps(sh_row.as_ptr().add(x));
+            let active = _mm256_cmp_ps::<_CMP_GT_OQ>(sh, zero);
+            if _mm256_movemask_ps(active) == 0 {
+                x += 8;
+                continue;
+            }
+            let sh_pos = _mm256_and_ps(sh, active);
+            let dp = out_row.as_mut_ptr().add(x * 3);
+            let v0 = _mm_loadu_si128(dp.cast());
+            let v1 = _mm_loadu_si128(dp.add(12).cast());
+            let v = _mm256_set_m128i(v1, v0);
+            let r = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, r_mask));
+            let g = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, g_mask));
+            let b = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, b_mask));
+
+            let r_out = _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(r, sh_pos), zero), top);
+            let g_out = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(g, _mm256_mul_ps(sh_pos, ls_v)), zero), top);
+            let b_out = _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(b, sh_pos), zero), top);
+
+            let ri = _mm256_cvttps_epi32(_mm256_add_ps(r_out, half));
+            let gi = _mm256_cvttps_epi32(_mm256_add_ps(g_out, half));
+            let bi = _mm256_cvttps_epi32(_mm256_add_ps(b_out, half));
+            let packed = _mm256_or_si256(
+                _mm256_or_si256(_mm256_shuffle_epi8(ri, pack_r), _mm256_shuffle_epi8(gi, pack_g)),
+                _mm256_shuffle_epi8(bi, pack_b),
+            );
+            let lo128 = _mm256_castsi256_si128(packed);
+            let hi128 = _mm256_extracti128_si256::<1>(packed);
+            let comb_lo = _mm_or_si128(lo128, _mm_slli_si128::<12>(hi128));
+            let comb_hi = _mm_srli_si128::<4>(hi128);
+            _mm_storeu_si128(dp.cast(), comb_lo);
+            _mm_storel_epi64(dp.add(16).cast(), comb_hi);
+            x += 8;
+        }
+    }
+    x
+}
+
+trait DefringeSample: Copy {
+    const MAX_VAL: f32;
+    fn to_f32(self) -> f32;
+    fn from_f32(v: f32) -> Self;
+    fn lum_row_simd(row_slice: &[Self], lum_row: &mut [f32], m_row: &mut [f32], has_avx2: bool) -> (usize, f32, bool);
+    fn apply_shift_row_simd(out_row: &mut [Self], sh_row: &[f32], luma_shift: f32, has_avx2: bool) -> usize;
+}
+
+impl DefringeSample for u8 {
+    const MAX_VAL: f32 = 255.0;
+    #[inline(always)] fn to_f32(self) -> f32 { f32::from(self) }
+    #[inline(always)] fn from_f32(v: f32) -> Self { (v + 0.5) as u8 }
+    #[inline(always)]
+    fn lum_row_simd(row_slice: &[Self], lum_row: &mut [f32], m_row: &mut [f32], has_avx2: bool) -> (usize, f32, bool) {
+        let _bw = lum_row.len();
+        crate::simd_dispatch!(
+            has_avx2;
+            avx2 => if _bw >= 10 { unsafe { defringe_u8_lum_avx2(row_slice, lum_row, m_row) } } else { (0, 0.0, false) },
+            neon => unsafe { defringe_u8_lum_neon(row_slice, lum_row, m_row) },
+            fallback => (0, 0.0, false),
+        )
+    }
+    #[inline(always)]
+    fn apply_shift_row_simd(out_row: &mut [Self], sh_row: &[f32], luma_shift: f32, has_avx2: bool) -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        if has_avx2 && sh_row.len() >= 10 {
+            return unsafe { defringe_apply_u8_row_avx2(out_row, sh_row, luma_shift) };
+        }
+        let _ = (out_row, sh_row, luma_shift, has_avx2);
+        0
+    }
+}
+
+impl DefringeSample for u16 {
+    const MAX_VAL: f32 = 65535.0;
+    #[inline(always)] fn to_f32(self) -> f32 { f32::from(self) }
+    #[inline(always)] fn from_f32(v: f32) -> Self { (v + 0.5) as u16 }
+    #[inline(always)]
+    fn lum_row_simd(_: &[Self], _: &mut [f32], _: &mut [f32], _: bool) -> (usize, f32, bool) {
+        (0, 0.0, false)
+    }
+    #[inline(always)]
+    fn apply_shift_row_simd(_: &mut [Self], _: &[f32], _: f32, _: bool) -> usize {
+        0
+    }
+}
+
+fn defringe_band_typed<T: DefringeSample>(
+    band_out: &mut [T],
+    local_src: &[T],
+    y0_band: usize,
+    y1_band: usize,
+    a_base: usize,
+    width: usize,
+    strength: f32,
+    cfg: DefringeConfig,
+    sc: &mut DefringeScratch,
+) {
     let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
     let pad = 8usize;
-    const TILE_W: usize = 256;
+    const TILE_W: usize = DEFRINGE_TILE_W;
     let total_rows = local_src.len() / (width * 3);
     let stride = width * 3;
-    let bright_thr = cfg.bright_lo * 255.0;
-    let bright_u8 = bright_thr.floor().clamp(0.0, 255.0) as u8;
-    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let bright_thr = cfg.bright_lo * T::MAX_VAL;
+    let has_avx2 = crate::has_avx2();
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
@@ -526,67 +658,30 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
             let xb = (x1 + pad).min(width);
             let bw = xb - xa;
 
-            let mut pre_mag = false;
-            let mut pre_bright = false;
-            'pre: for r_off in 0..bh {
-                let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
-                for px in row_slice.chunks_exact(3) {
-                    let (r, g, bl) = (px[0], px[1], px[2]);
-                    if u16::from(r) + u16::from(bl) > (u16::from(g) << 1) {
-                        pre_mag = true;
-                    }
-                    if r >= bright_u8 || g >= bright_u8 || bl >= bright_u8 {
-                        pre_bright = true;
-                    }
-                    if pre_mag && pre_bright {
-                        break 'pre;
-                    }
-                }
-            }
-            if !(pre_mag && pre_bright) {
-                x0 = x1;
-                continue;
-            }
-
             let mut max_lum = 0.0f32;
             let mut has_magenta = false;
             for r_off in 0..bh {
                 let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
                 let lum_row = &mut sc.lum[r_off * bw..(r_off + 1) * bw];
                 let m_row = &mut sc.m_buf[r_off * bw..(r_off + 1) * bw];
-                #[allow(unused_mut)]
-                let mut i_start = 0usize;
-                #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-                if has_avx2 && bw >= 10 {
-                    let (st, row_max, row_mag) = unsafe { defringe_u8_lum_avx2(row_slice, lum_row, m_row) };
-                    i_start = st;
-                    if row_max > max_lum { max_lum = row_max; }
-                    if row_mag { has_magenta = true; }
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    i_start = unsafe { defringe_u8_lum_neon(row_slice, lum_row, m_row) };
-                }
-                for (k, px) in row_slice[i_start * 3..].chunks_exact(3).enumerate() {
+                let (i_start, row_max, row_mag) = T::lum_row_simd(row_slice, lum_row, m_row, has_avx2);
+                if row_max > max_lum { max_lum = row_max; }
+                if row_mag { has_magenta = true; }
+                for (k, px) in row_slice[i_start * 3..].as_chunks::<3>().0.iter().enumerate() {
                     let i = i_start + k;
-                    let r = px[0] as f32;
-                    let g = px[1] as f32;
-                    let bl = px[2] as f32;
-                    let l = 0.299 * r + 0.587 * g + 0.114 * bl;
+                    let r = px[0].to_f32();
+                    let g = px[1].to_f32();
+                    let bl = px[2].to_f32();
+                    let l = crate::rgb_to_y_bt601(r, g, bl);
                     let m = (r + bl) * 0.5 - g;
                     lum_row[i] = l;
                     m_row[i] = m;
                     if l > max_lum { max_lum = l; }
                     if m > 0.0 { has_magenta = true; }
                 }
-                #[cfg(target_arch = "aarch64")]
-                for (&l, &m) in lum_row[..i_start].iter().zip(m_row[..i_start].iter()) {
-                    if l > max_lum { max_lum = l; }
-                    if m > 0.0 { has_magenta = true; }
-                }
             }
             if has_magenta && max_lum >= bright_thr
-                && process_defringe_band(bw, bh, y0, y1, a, 255.0, strength, cfg, sc)
+                && process_defringe_band(bw, bh, y0, y1, a, T::MAX_VAL, strength, cfg, sc)
             {
                 let x_in_tile = x0 - xa;
                 let tile_w = x1 - x0;
@@ -594,14 +689,15 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
                 for local_y in 0..(y1 - y0) {
                     let out_row = &mut band_out[(y0 - y0_band + local_y) * stride + x0 * 3..(y0 - y0_band + local_y) * stride + x1 * 3];
                     let sh_row = &shifts[local_y * bw + x_in_tile..local_y * bw + x_in_tile + tile_w];
-                    for (px, &sh) in out_row.chunks_exact_mut(3).zip(sh_row.iter()) {
+                    let done = T::apply_shift_row_simd(out_row, sh_row, cfg.luma_shift, has_avx2);
+                    for (px, &sh) in out_row[done * 3..].as_chunks_mut::<3>().0.iter_mut().zip(sh_row[done..].iter()) {
                         if sh > 0.0 {
-                            let r = (px[0] as f32 - sh).clamp(0.0, 255.0);
-                            let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 255.0);
-                            let bl = (px[2] as f32 - sh).clamp(0.0, 255.0);
-                            px[0] = (r + 0.5) as u8;
-                            px[1] = (g + 0.5) as u8;
-                            px[2] = (bl + 0.5) as u8;
+                            let r = (px[0].to_f32() - sh).clamp(0.0, T::MAX_VAL);
+                            let g = (px[1].to_f32() + cfg.luma_shift * sh).clamp(0.0, T::MAX_VAL);
+                            let bl = (px[2].to_f32() - sh).clamp(0.0, T::MAX_VAL);
+                            px[0] = T::from_f32(r);
+                            px[1] = T::from_f32(g);
+                            px[2] = T::from_f32(bl);
                         }
                     }
                 }
@@ -612,92 +708,167 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
     }
 }
 
-fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig, sc: &mut DefringeScratch) {
-    let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
-    let pad = 8usize;
-    const TILE_W: usize = 256;
-    let total_rows = local_src.len() / (width * 3);
-    let stride = width * 3;
-    let bright_thr = cfg.bright_lo * 65535.0;
-    let bright_u16 = bright_thr.floor().clamp(0.0, 65535.0) as u16;
-    let mut y0 = y0_band;
-    while y0 < y1_band {
-        let y1 = (y0 + sub_rows).min(y1_band);
-        let a = y0.saturating_sub(pad).max(a_base);
-        let b = (y1 + pad).min(a_base + total_rows);
-        let bh = b - a;
-        let mut x0 = 0usize;
-        while x0 < width {
-            let x1 = (x0 + TILE_W).min(width);
-            let xa = x0.saturating_sub(pad);
-            let xb = (x1 + pad).min(width);
-            let bw = xb - xa;
-
-            let mut pre_mag = false;
-            let mut pre_bright = false;
-            'pre: for r_off in 0..bh {
-                let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
-                for px in row_slice.chunks_exact(3) {
-                    let (r, g, bl) = (px[0], px[1], px[2]);
-                    if u32::from(r) + u32::from(bl) > (u32::from(g) << 1) {
-                        pre_mag = true;
-                    }
-                    if r >= bright_u16 || g >= bright_u16 || bl >= bright_u16 {
-                        pre_bright = true;
-                    }
-                    if pre_mag && pre_bright {
-                        break 'pre;
-                    }
-                }
-            }
-            if !(pre_mag && pre_bright) {
-                x0 = x1;
-                continue;
-            }
-
-            let mut max_lum = 0.0f32;
-            let mut has_magenta = false;
-            for r_off in 0..bh {
-                let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
-                let lum_row = &mut sc.lum[r_off * bw..(r_off + 1) * bw];
-                let m_row = &mut sc.m_buf[r_off * bw..(r_off + 1) * bw];
-                for (i, px) in row_slice.chunks_exact(3).enumerate() {
-                    let r = px[0] as f32;
-                    let g = px[1] as f32;
-                    let bl = px[2] as f32;
-                    let l = 0.299 * r + 0.587 * g + 0.114 * bl;
-                    let m = (r + bl) * 0.5 - g;
-                    lum_row[i] = l;
-                    m_row[i] = m;
-                    if l > max_lum { max_lum = l; }
-                    if m > 0.0 { has_magenta = true; }
-                }
-            }
-            if has_magenta && max_lum >= bright_thr
-                && process_defringe_band(bw, bh, y0, y1, a, 65535.0, strength, cfg, sc)
-            {
-                let x_in_tile = x0 - xa;
-                let tile_w = x1 - x0;
-                let shifts = &sc.shifts[..(y1 - y0) * bw];
-                for local_y in 0..(y1 - y0) {
-                    let out_row = &mut band_out[(y0 - y0_band + local_y) * stride + x0 * 3..(y0 - y0_band + local_y) * stride + x1 * 3];
-                    let sh_row = &shifts[local_y * bw + x_in_tile..local_y * bw + x_in_tile + tile_w];
-                    for (px, &sh) in out_row.chunks_exact_mut(3).zip(sh_row.iter()) {
-                        if sh > 0.0 {
-                            let r = (px[0] as f32 - sh).clamp(0.0, 65535.0);
-                            let g = (px[1] as f32 + cfg.luma_shift * sh).clamp(0.0, 65535.0);
-                            let bl = (px[2] as f32 - sh).clamp(0.0, 65535.0);
-                            px[0] = (r + 0.5) as u16;
-                            px[1] = (g + 0.5) as u16;
-                            px[2] = (bl + 0.5) as u16;
-                        }
-                    }
-                }
-            }
-            x0 = x1;
-        }
-        y0 = y1;
+/// Fused chroma denoise + purple-fringe suppression in a single L2-tiled pass.
+///
+/// # Safety
+/// `src` and `dst` must be valid, aligned and disjoint for `width * height * 3` samples.
+/// `nr_cfg` and `df_cfg` may be null (uses defaults).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    strength_nr: usize,
+    nr_cfg: *const super::chroma_denoise::ChromaDenoiseConfig,
+    strength_df: f32,
+    df_cfg: *const DefringeConfig,
+    sample_bytes: usize,
+) -> i32 {
+    if src.is_null() || dst.is_null() || width == 0 || height == 0 || strength_nr == 0 || !strength_df.is_finite() {
+        return -1;
     }
+    let Some(pixels) = width.checked_mul(height) else {
+        return -1;
+    };
+    let Some(samples) = pixels.checked_mul(3) else {
+        return -1;
+    };
+    let nr_config = if nr_cfg.is_null() {
+        super::chroma_denoise::ChromaDenoiseConfig::default()
+    } else {
+        unsafe { *nr_cfg }.sanitize()
+    };
+    let df_config = if df_cfg.is_null() {
+        DefringeConfig::default()
+    } else {
+        unsafe { *df_cfg }.sanitize()
+    };
+
+    if sample_bytes == 2 && samples <= isize::MAX as usize / size_of::<u16>()
+        && src.cast::<u16>().is_aligned() && dst.cast::<u16>().is_aligned()
+    {
+        let s = unsafe { slice::from_raw_parts(src.cast::<u16>(), samples) };
+        let d = unsafe { slice::from_raw_parts_mut(dst.cast::<u16>(), samples) };
+        super::chroma_denoise::denoise_chroma_impl(s, d, width, height, strength_nr, 257.0, 32768.0, 65535.0, nr_config);
+        if strength_df > 0.0 {
+            let rc = unsafe { mars_isp_defringe_v2(dst, width, height, strength_df, &df_config, 2) };
+            return rc;
+        }
+        return 0;
+    }
+
+    if sample_bytes != 1 || samples > isize::MAX as usize {
+        return -1;
+    }
+
+    let s = unsafe { slice::from_raw_parts(src, samples) };
+    let d = unsafe { slice::from_raw_parts_mut(dst, samples) };
+    let planes = super::chroma_denoise::compute_chroma_planes(s, width, height, strength_nr, 1.0, 128.0, nr_config);
+    if strength_df <= 0.0 {
+        let stride = width * 3;
+        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+        let use_avx2 = false;
+        crate::parallel_rows_mut(d, stride, height, pixels, 131_072, |y_start, dst_chunk| {
+            let mut csc = super::chroma_denoise::ChromaRowScratch::new(planes.sw, width);
+            for (dy, dst_row) in dst_chunk.chunks_exact_mut(stride).enumerate() {
+                let y = y_start + dy;
+                super::chroma_denoise::apply_chroma_row(&planes, &s[y * stride..(y + 1) * stride], dst_row, y, width, 255.0, use_avx2, &mut csc);
+            }
+        });
+        return 0;
+    }
+
+    let pad = 8usize;
+    let stride = width * 3;
+    let band_rows = (height / crate::resolve_max_threads().max(1)).clamp(64, 512);
+    let band_bytes = band_rows * stride;
+    let num_bands = height.div_ceil(band_rows);
+    let max_bw = (DEFRINGE_TILE_W + 2 * pad).min(width);
+    let sub_h = DEFRINGE_BAND_ROWS;
+    let use_avx2 = crate::has_avx2();
+
+    let run_band = |b_idx: usize, chunk: &mut [u8]| {
+        let y0 = b_idx * band_rows;
+        let y1 = (y0 + band_rows).min(height);
+        let band_h = y1 - y0;
+        let mut df_sc = DefringeScratch::new(sub_h + 2 * pad, sub_h, max_bw);
+        let mut ch_sc = super::chroma_denoise::ChromaRowScratch::new(planes.sw, width);
+        let mut local_src = vec![0u8; (sub_h + 2 * pad) * stride];
+        let mut prev_sub_a = 0usize;
+        let mut prev_sub_b = 0usize;
+
+        for sy in (0..band_h).step_by(sub_h) {
+            let sy1 = (sy + sub_h).min(band_h);
+            let abs_sy0 = y0 + sy;
+            let abs_sy1 = y0 + sy1;
+            let sub_a = abs_sy0.saturating_sub(pad);
+            let sub_b = (abs_sy1 + pad).min(height);
+            let needed = sub_b - sub_a;
+
+            let fill_from = if prev_sub_b > sub_a {
+                let overlap = prev_sub_b - sub_a;
+                let off = (sub_a - prev_sub_a) * stride;
+                local_src.copy_within(off..off + overlap * stride, 0);
+                sub_a + overlap
+            } else {
+                sub_a
+            };
+
+            for y in fill_from..sub_b {
+                let l_off = (y - sub_a) * stride;
+                super::chroma_denoise::apply_chroma_row(
+                    &planes,
+                    &s[y * stride..(y + 1) * stride],
+                    &mut local_src[l_off..l_off + stride],
+                    y,
+                    width,
+                    255.0,
+                    use_avx2,
+                    &mut ch_sc,
+                );
+            }
+            prev_sub_a = sub_a;
+            prev_sub_b = sub_b;
+
+            let top_rows = abs_sy0 - sub_a;
+            let cur_rows = abs_sy1 - abs_sy0;
+            let sub_chunk = &mut chunk[sy * stride..sy1 * stride];
+            sub_chunk.copy_from_slice(&local_src[top_rows * stride..(top_rows + cur_rows) * stride]);
+            defringe_band_typed(
+                sub_chunk,
+                &local_src[..needed * stride],
+                abs_sy0,
+                abs_sy1,
+                sub_a,
+                width,
+                strength_df,
+                df_config,
+                &mut df_sc,
+            );
+        }
+    };
+
+    if num_bands > 1 && pixels >= 131_072 {
+        let chunk_slots: Vec<std::sync::Mutex<Option<&mut [u8]>>> = d
+            .chunks_mut(band_bytes)
+            .map(|c| std::sync::Mutex::new(Some(c)))
+            .collect();
+        let threads = crate::parallel_threads(height, pixels, 131_072);
+        crate::parallel_for(num_bands, threads, |b_idx| {
+            let Ok(mut guard) = chunk_slots[b_idx].lock() else { return; };
+            let Some(chunk) = guard.take() else { return; };
+            run_band(b_idx, chunk);
+        });
+    } else {
+        for (b_idx, chunk) in d.chunks_mut(band_bytes).enumerate() {
+            run_band(b_idx, chunk);
+        }
+    }
+    0
 }
 
 /// Suppress purple fringe along high-contrast edges in-place with configurable thresholds.
@@ -754,7 +925,7 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
         let stride = width * 3;
         let band_bytes = band_rows * stride;
         let num_bands = height.div_ceil(band_rows);
-        let max_bw = (256 + 2 * pad).min(width);
+        let max_bw = (DEFRINGE_TILE_W + 2 * pad).min(width);
         if num_bands > 1 && pixels >= 131_072 {
             // Pre-copy only the small boundary halos (2 * pad rows per band) and process in L2-sized sub-strips
             let mut halos: Vec<(usize, Vec<T>, Vec<T>)> = Vec::with_capacity(num_bands);
@@ -835,14 +1006,14 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
     }
 
     match sample_bytes {
-        1 if samples <= isize::MAX as usize => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb, samples) };
-            run_defringe(buf, width, height, band_rows, pixels, strength, config, defringe_band_u8);
+        1 => {
+            let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb, samples) }) else { return -1; };
+            run_defringe(buf, width, height, band_rows, pixels, strength, config, defringe_band_typed::<u8>);
             0
         }
-        2 if samples <= isize::MAX as usize / size_of::<u16>() && rgb.cast::<u16>().is_aligned() => {
-            let buf = unsafe { slice::from_raw_parts_mut(rgb.cast::<u16>(), samples) };
-            run_defringe(buf, width, height, band_rows, pixels, strength, config, defringe_band_u16);
+        2 => {
+            let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb.cast::<u16>(), samples) }) else { return -1; };
+            run_defringe(buf, width, height, band_rows, pixels, strength, config, defringe_band_typed::<u16>);
             0
         }
         _ => -1,

@@ -125,7 +125,7 @@ pub unsafe extern "C" fn mars_isp_encode_jpeg_v1(
                 return INVALID_ARGUMENT;
             };
             let slice = unsafe { core::slice::from_raw_parts(src, bytes) };
-            let Some(jpeg) = crate::jpeg_enc::encode_jpeg_parallel(
+            let Some(jpeg) = crate::codecs::jpeg::encode_jpeg_parallel(
                 slice, w, h, quality, bgr != 0, full_chroma != 0,
             ) else {
                 return ACQUISITION_FAILED;

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 import mars_isp
-from mars_isp.optics import (
+from mars_isp.isp.optics import (
     build_borehole_unwrap_maps,
     build_borehole_wall_maps,
     build_fisheye_undistort_maps,

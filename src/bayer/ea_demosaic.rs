@@ -1,4 +1,3 @@
-use core::{mem::size_of, slice};
 use super::{PATTERNS, Sample};
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
@@ -525,12 +524,7 @@ fn demosaic<T: Sample>(src: &[T], dst: &mut [T], width: usize, height: usize, co
         dst.fill(T::default());
         return;
     }
-    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    let use_simd = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(target_arch = "aarch64")]
-    let use_simd = true;
-    #[cfg(not(any(all(target_arch = "x86_64", not(target_os = "android")), target_arch = "aarch64")))]
-    let use_simd = false;
+    let use_simd = crate::simd_dispatch!(avx2 => true, neon => true, fallback => false);
 
     let stride = width * 3;
     let inner_rows = height - 2;
@@ -560,42 +554,8 @@ pub unsafe extern "C" fn mars_isp_demosaic_v1(
     pattern: usize,
     sample_bytes: usize,
 ) -> i32 {
-    let Some(&colors) = PATTERNS.get(pattern) else {
-        return -1;
-    };
-    let Some(pixels) = width.checked_mul(height) else {
-        return -1;
-    };
-    let Some(samples) = pixels.checked_mul(3) else {
-        return -1;
-    };
-    if pixels == 0 || src.is_null() || dst.is_null() {
-        return -1;
-    }
     unsafe {
-        match sample_bytes {
-            1 if samples <= isize::MAX as usize => demosaic(
-                slice::from_raw_parts(src, pixels),
-                slice::from_raw_parts_mut(dst, samples),
-                width,
-                height,
-                colors,
-            ),
-            2 if samples <= isize::MAX as usize / size_of::<u16>()
-                && src.cast::<u16>().is_aligned()
-                && dst.cast::<u16>().is_aligned() =>
-            {
-                demosaic(
-                    slice::from_raw_parts(src.cast::<u16>(), pixels),
-                    slice::from_raw_parts_mut(dst.cast::<u16>(), samples),
-                    width,
-                    height,
-                    colors,
-                )
-            }
-            _ => return -1,
-        }
+        super::demosaic_ffi_common(src, dst, width, height, pattern, sample_bytes, demosaic::<u8>, demosaic::<u16>)
     }
-    0
 }
 

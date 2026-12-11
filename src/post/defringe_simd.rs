@@ -21,7 +21,7 @@ pub(super) unsafe fn sobel_row_avx2(
     let thr2_v = _mm256_set1_ps(thr * thr);
     let mut any_v = zero;
     let mut x = 1usize;
-    while x + 8 <= bw - 1 {
+    while x + 8 < bw {
         unsafe {
             let rt_m = _mm256_loadu_ps(rt.as_ptr().add(x - 1));
             let rt_0 = _mm256_loadu_ps(rt.as_ptr().add(x));
@@ -421,16 +421,19 @@ pub(super) unsafe fn defringe_shift_row_neon(
 
 
 #[cfg(target_arch = "aarch64")]
-pub(super) unsafe fn defringe_u8_lum_neon(src: &[u8], lum: &mut [f32], m_buf: &mut [f32]) -> usize {
+pub(super) unsafe fn defringe_u8_lum_neon(src: &[u8], lum: &mut [f32], m_buf: &mut [f32]) -> (usize, f32, bool) {
     use core::arch::aarch64::*;
     let n_px = lum.len();
-    let kr = unsafe { vdupq_n_f32(0.299) };
-    let kg = unsafe { vdupq_n_f32(0.587) };
-    let kb = unsafe { vdupq_n_f32(0.114) };
-    let half = unsafe { vdupq_n_f32(0.5) };
-    let mut i = 0usize;
-    while i + 8 <= n_px {
-        unsafe {
+    unsafe {
+        let kr = vdupq_n_f32(crate::LUMA_R);
+        let kg = vdupq_n_f32(crate::LUMA_G);
+        let kb = vdupq_n_f32(crate::LUMA_B);
+        let half = vdupq_n_f32(0.5);
+        let zero = vdupq_n_f32(0.0);
+        let mut vmax = zero;
+        let mut has_mag_v = vdupq_n_u32(0);
+        let mut i = 0usize;
+        while i + 8 <= n_px {
             let px = vld3_u8(src.as_ptr().add(i * 3));
             let r16 = vmovl_u8(px.0);
             let g16 = vmovl_u8(px.1);
@@ -443,6 +446,8 @@ pub(super) unsafe fn defringe_u8_lum_neon(src: &[u8], lum: &mut [f32], m_buf: &m
             let m_lo = vsubq_f32(vmulq_f32(vaddq_f32(r_lo, b_lo), half), g_lo);
             vst1q_f32(lum.as_mut_ptr().add(i), l_lo);
             vst1q_f32(m_buf.as_mut_ptr().add(i), m_lo);
+            vmax = vmaxq_f32(vmax, l_lo);
+            has_mag_v = vorrq_u32(has_mag_v, vcgtq_f32(m_lo, zero));
 
             let r_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16)));
             let g_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
@@ -451,10 +456,13 @@ pub(super) unsafe fn defringe_u8_lum_neon(src: &[u8], lum: &mut [f32], m_buf: &m
             let m_hi = vsubq_f32(vmulq_f32(vaddq_f32(r_hi, b_hi), half), g_hi);
             vst1q_f32(lum.as_mut_ptr().add(i + 4), l_hi);
             vst1q_f32(m_buf.as_mut_ptr().add(i + 4), m_hi);
+            vmax = vmaxq_f32(vmax, l_hi);
+            has_mag_v = vorrq_u32(has_mag_v, vcgtq_f32(m_hi, zero));
+
+            i += 8;
         }
-        i += 8;
+        (i, vmaxvq_f32(vmax), vmaxvq_u32(has_mag_v) != 0)
     }
-    i
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
@@ -466,9 +474,9 @@ pub(super) unsafe fn defringe_u8_lum_avx2(
 ) -> (usize, f32, bool) {
     use core::arch::x86_64::*;
     let n_px = lum.len().min(m_buf.len()).min(src.len() / 3);
-    let kr = _mm256_set1_ps(0.299);
-    let kg = _mm256_set1_ps(0.587);
-    let kb = _mm256_set1_ps(0.114);
+    let kr = _mm256_set1_ps(crate::LUMA_R);
+    let kg = _mm256_set1_ps(crate::LUMA_G);
+    let kb = _mm256_set1_ps(crate::LUMA_B);
     let half = _mm256_set1_ps(0.5);
     let zero = _mm256_setzero_ps();
     let r_mask = _mm256_setr_epi8(
@@ -508,7 +516,7 @@ pub(super) unsafe fn defringe_u8_lum_avx2(
     let mut max_arr = [0.0f32; 8];
     unsafe { _mm256_storeu_ps(max_arr.as_mut_ptr(), vmax) };
     let max_lum = max_arr.into_iter().fold(0.0f32, f32::max);
-    let has_mag = unsafe { _mm256_movemask_ps(has_mag_v) } != 0;
+    let has_mag = _mm256_movemask_ps(has_mag_v) != 0;
     (i, max_lum, has_mag)
 }
 
