@@ -406,40 +406,14 @@ impl FrameSink for StreamingRawSink {
     }
 }
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-#[inline]
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc
-}
-
 fn write_png_chunk<W: Write>(w: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
     w.write_all(&(data.len() as u32).to_be_bytes())?;
     w.write_all(kind)?;
     w.write_all(data)?;
-    let crc = !crc32_update(crc32_update(0xFFFF_FFFFu32, kind), data);
-    w.write_all(&crc.to_be_bytes())
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(kind);
+    hasher.update(data);
+    w.write_all(&hasher.finalize().to_be_bytes())
 }
 
 #[inline]
@@ -447,9 +421,13 @@ fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
     let mut s1 = adler & 0xFFFF;
     let mut s2 = (adler >> 16) & 0xFFFF;
-    for &b in data {
-        s1 = (s1 + b as u32) % MOD;
-        s2 = (s2 + s1) % MOD;
+    for chunk in data.chunks(5552) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= MOD;
+        s2 %= MOD;
     }
     (s2 << 16) | s1
 }

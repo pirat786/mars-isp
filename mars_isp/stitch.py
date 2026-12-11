@@ -185,22 +185,23 @@ def stitch_fixed(
     return _result_to_array(res)
 
 
-def stitch_fixed_to_png(
+def _stitch_fixed_to_file(
+    symbol: str,
+    label: str,
     frames: Sequence[npt.NDArray[np.uint8]],
     out_path: str,
     dx: int,
-    dy: int = 0,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
-    blend_width: int | None = None,
-    gain_match: bool = False,
-    axis: Literal["horizontal", "vertical"] = "horizontal",
-    low_band_width: int | None = None,
-    gain_mode: Literal["luma", "rgb"] = "luma",
-    gain_clamp: tuple[float, float] = (0.75, 1.35),
+    dy: int,
+    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"],
+    blend_width: int | None,
+    gain_match: bool,
+    axis: Literal["horizontal", "vertical"],
+    low_band_width: int | None,
+    gain_mode: Literal["luma", "rgb"],
+    gain_clamp: tuple[float, float],
 ) -> tuple[int, int, int]:
-    """Stitch uint8 NumPy frames with a fixed step and stream PNG directly to disk."""
     fn = _require_fn(
-        "mars_isp_stitch_fixed_to_png_v1",
+        symbol,
         (_C_PTR, _C_SIZE, _C_TEXT, _C_SSIZE, _C_SSIZE, _C_PTR, _C_PTR, _C_PTR, _C_PTR),
         _C_INT,
     )
@@ -219,8 +220,28 @@ def stitch_fixed_to_png(
         ctypes.byref(ch),
     )
     if rc != 0:
-        raise ValueError(f"mars_isp stitch_fixed_to_png failed with status {rc}")
+        raise ValueError(f"mars_isp {label} failed with status {rc}")
     return int(w.value), int(h.value), int(ch.value)
+
+
+def stitch_fixed_to_png(
+    frames: Sequence[npt.NDArray[np.uint8]],
+    out_path: str,
+    dx: int,
+    dy: int = 0,
+    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
+    blend_width: int | None = None,
+    gain_match: bool = False,
+    axis: Literal["horizontal", "vertical"] = "horizontal",
+    low_band_width: int | None = None,
+    gain_mode: Literal["luma", "rgb"] = "luma",
+    gain_clamp: tuple[float, float] = (0.75, 1.35),
+) -> tuple[int, int, int]:
+    """Stitch uint8 NumPy frames with a fixed step and stream PNG directly to disk."""
+    return _stitch_fixed_to_file(
+        "mars_isp_stitch_fixed_to_png_v1", "stitch_fixed_to_png",
+        frames, out_path, dx, dy, curve, blend_width, gain_match, axis, low_band_width, gain_mode, gain_clamp,
+    )
 
 
 def stitch_fixed_to_raw(
@@ -237,28 +258,10 @@ def stitch_fixed_to_raw(
     gain_clamp: tuple[float, float] = (0.75, 1.35),
 ) -> tuple[int, int, int]:
     """Stitch uint8 NumPy frames with a fixed step and stream raw pixels directly to disk."""
-    fn = _require_fn(
-        "mars_isp_stitch_fixed_to_raw_v1",
-        (_C_PTR, _C_SIZE, _C_TEXT, _C_SSIZE, _C_SSIZE, _C_PTR, _C_PTR, _C_PTR, _C_PTR),
-        _C_INT,
+    return _stitch_fixed_to_file(
+        "mars_isp_stitch_fixed_to_raw_v1", "stitch_fixed_to_raw",
+        frames, out_path, dx, dy, curve, blend_width, gain_match, axis, low_band_width, gain_mode, gain_clamp,
     )
-    kept, c_frames = _prepare_frames(frames)
-    cfg = _make_cfg(curve, blend_width, low_band_width, axis, gain_match, gain_mode, gain_clamp)
-    w, h, ch = _C_SIZE(), _C_SIZE(), _C_SIZE()
-    rc = fn(
-        c_frames,
-        len(kept),
-        str(out_path).encode("utf-8"),
-        int(dx),
-        int(dy),
-        ctypes.byref(cfg),
-        ctypes.byref(w),
-        ctypes.byref(h),
-        ctypes.byref(ch),
-    )
-    if rc != 0:
-        raise ValueError(f"mars_isp stitch_fixed_to_raw failed with status {rc}")
-    return int(w.value), int(h.value), int(ch.value)
 
 
 def align_sad(
@@ -430,6 +433,29 @@ def equalize_seam_ramp(
     return _result_to_array(res)
 
 
+def _align_sectors_common(
+    symbol: str,
+    label: str,
+    a: npt.NDArray[np.float32],
+    b: npt.NDArray[np.float32],
+    sectors: int,
+    argtypes: tuple,
+    *args: int,
+) -> tuple[list[float], list[float]]:
+    fn = _require_fn(symbol, argtypes, _C_INT)
+    a_arr = np.ascontiguousarray(a, dtype=np.float32)
+    b_arr = np.ascontiguousarray(b, dtype=np.float32)
+    if a_arr.ndim != 2 or b_arr.ndim != 2 or a_arr.shape != b_arr.shape:
+        raise ValueError("input arrays must be 2D float32 arrays of the same shape")
+    rows, cols = a_arr.shape
+    out_a = (_C_FLOAT * sectors)()
+    out_b = (_C_FLOAT * sectors)()
+    rc = fn(a_arr.ctypes.data, rows, cols, b_arr.ctypes.data, sectors, *args, out_a, out_b)
+    if rc != 0:
+        raise ValueError(f"mars_isp {label} failed with status {rc}")
+    return [float(out_a[i]) for i in range(sectors)], [float(out_b[i]) for i in range(sectors)]
+
+
 def align_vertical_sectors(
     top: npt.NDArray[np.float32],
     bottom: npt.NDArray[np.float32],
@@ -438,22 +464,12 @@ def align_vertical_sectors(
     end_row: int,
 ) -> tuple[list[float], list[float]]:
     """Compute multi-threaded NCC across ``sectors`` vertical strips for shifts ``start_row..=end_row``."""
-    fn = _require_fn(
-        "mars_isp_stitch_align_vertical_sectors_v1",
+    return _align_sectors_common(
+        "mars_isp_stitch_align_vertical_sectors_v1", "align_vertical_sectors",
+        top, bottom, sectors,
         (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR),
-        _C_INT,
+        int(start_row), int(end_row),
     )
-    t_arr = np.ascontiguousarray(top, dtype=np.float32)
-    b_arr = np.ascontiguousarray(bottom, dtype=np.float32)
-    if t_arr.ndim != 2 or b_arr.ndim != 2 or t_arr.shape != b_arr.shape:
-        raise ValueError("top and bottom must be 2D float32 arrays of the same shape")
-    rows, cols = t_arr.shape
-    out_shifts = (_C_FLOAT * sectors)()
-    out_nccs = (_C_FLOAT * sectors)()
-    rc = fn(t_arr.ctypes.data, rows, cols, b_arr.ctypes.data, sectors, int(start_row), int(end_row), out_shifts, out_nccs)
-    if rc != 0:
-        raise ValueError(f"mars_isp align_vertical_sectors failed with status {rc}")
-    return [float(out_shifts[i]) for i in range(sectors)], [float(out_nccs[i]) for i in range(sectors)]
 
 
 def align_horizontal_sectors(
@@ -463,22 +479,12 @@ def align_horizontal_sectors(
     limit: int,
 ) -> tuple[list[float], list[float]]:
     """Compute multi-threaded circular-wrapped NCC across ``sectors`` seam strips for shifts ``-limit..=limit``."""
-    fn = _require_fn(
-        "mars_isp_stitch_align_horizontal_sectors_v1",
+    return _align_sectors_common(
+        "mars_isp_stitch_align_horizontal_sectors_v1", "align_horizontal_sectors",
+        sa, sb, sectors,
         (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR),
-        _C_INT,
+        int(limit),
     )
-    a_arr = np.ascontiguousarray(sa, dtype=np.float32)
-    b_arr = np.ascontiguousarray(sb, dtype=np.float32)
-    if a_arr.ndim != 2 or b_arr.ndim != 2 or a_arr.shape != b_arr.shape:
-        raise ValueError("sa and sb must be 2D float32 arrays of the same shape")
-    band, cols = a_arr.shape
-    out_dxs = (_C_FLOAT * sectors)()
-    out_nccs = (_C_FLOAT * sectors)()
-    rc = fn(a_arr.ctypes.data, band, cols, b_arr.ctypes.data, sectors, int(limit), out_dxs, out_nccs)
-    if rc != 0:
-        raise ValueError(f"mars_isp align_horizontal_sectors failed with status {rc}")
-    return [float(out_dxs[i]) for i in range(sectors)], [float(out_nccs[i]) for i in range(sectors)]
 
 
 def stitch_vertical_seam(

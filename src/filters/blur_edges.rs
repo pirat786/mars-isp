@@ -148,17 +148,30 @@ fn gaussian_blur_typed<T: BlurSample>(
     sigma: f32,
 ) {
     let kernel = gaussian_kernel_1d(sigma);
-    let r = kernel.len() / 2;
-    let kc = kernel[r];
-    let row_elems = w * ch;
-    let mut tmp = vec![0.0_f32; row_elems * h];
+    let mut tmp = vec![0.0_f32; w * ch * h];
     #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
     let use_avx2 = false;
+    gaussian_blur_typed_with_scratch(src, dst, w, h, ch, &kernel, &mut tmp, use_avx2);
+}
+
+fn gaussian_blur_typed_with_scratch<T: BlurSample>(
+    src: &[T],
+    dst: &mut [T],
+    w: usize,
+    h: usize,
+    ch: usize,
+    kernel: &[f32],
+    tmp: &mut [f32],
+    use_avx2: bool,
+) {
+    let r = kernel.len() / 2;
+    let kc = kernel[r];
+    let row_elems = w * ch;
 
     // Horizontal pass: T -> f32 tmp (using kernel symmetry)
-    parallel_rows_mut(&mut tmp, row_elems, h, w * h, 16_384, |y0, chunk| {
+    parallel_rows_mut(tmp, row_elems, h, w * h, 16_384, |y0, chunk| {
         for (dy, out_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
             let y = y0 + dy;
             let row = &src[y * row_elems..(y + 1) * row_elems];
@@ -269,7 +282,7 @@ fn gaussian_blur_typed<T: BlurSample>(
                 let sy = reflect_idx(y as isize + ki as isize - r as isize, h);
                 rows.push(&tmp[sy * row_elems..(sy + 1) * row_elems]);
             }
-            vert_accum_row(&rows, &kernel, &mut scratch, use_avx2);
+            vert_accum_row(&rows, kernel, &mut scratch, use_avx2);
             for (o, &v) in out_row.iter_mut().zip(scratch.iter()) {
                 *o = T::from_f32(v);
             }
@@ -277,6 +290,7 @@ fn gaussian_blur_typed<T: BlurSample>(
     });
 }
 
+#[cfg(test)]
 pub(super) fn gaussian_blur_f32_plane(src: &[f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
     gaussian_blur_typed(src, dst, w, h, 1, sigma);
 }
@@ -462,17 +476,23 @@ pub extern "C" fn mars_isp_richardson_lucy_v1(
         return 0;
     }
 
+    let kernel = gaussian_kernel_1d(sigma);
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
+    let use_avx2 = false;
+    let mut tmp = vec![0.0_f32; n];
     let mut conv = vec![0.0_f32; n];
     let mut ratio = vec![0.0_f32; n];
     let mut corr = vec![0.0_f32; n];
     let eps = 1e-4_f32;
 
     for _ in 0..iterations {
-        gaussian_blur_f32_plane(est, &mut conv, w, h, sigma);
+        gaussian_blur_typed_with_scratch(est, &mut conv, w, h, 1, &kernel, &mut tmp, use_avx2);
         for i in 0..n {
             ratio[i] = src[i] / conv[i].max(eps);
         }
-        gaussian_blur_f32_plane(&ratio, &mut corr, w, h, sigma);
+        gaussian_blur_typed_with_scratch(&ratio, &mut corr, w, h, 1, &kernel, &mut tmp, use_avx2);
         for i in 0..n {
             est[i] *= corr[i];
         }

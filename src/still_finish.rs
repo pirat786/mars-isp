@@ -1,4 +1,4 @@
-use crate::{parallel_threads, parallel_zip_rows};
+use crate::parallel_zip_rows;
 
 #[inline(always)]
 
@@ -99,17 +99,7 @@ fn finish_still_v2_typed<L: Copy + Send + Sync>(
             dp[2] = lut_slice[i2];
         }
     };
-    let threads = parallel_threads(pixels, pixels, 262_144);
-    if threads > 1 {
-        let px_per = pixels.div_ceil(threads) * 3;
-        std::thread::scope(|scope| {
-            for (sc, dc) in src_slice.chunks(px_per).zip(dst_slice.chunks_mut(px_per)) {
-                scope.spawn(move || run_chunk(0, sc, dc));
-            }
-        });
-    } else {
-        run_chunk(0, src_slice, dst_slice);
-    }
+    crate::parallel_zip_rows(src_slice, dst_slice, 3, 3, pixels, pixels, 262_144, run_chunk);
 }
 
 /// Fused linear still ISP with configurable highlight protection threshold.

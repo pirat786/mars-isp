@@ -231,17 +231,8 @@ fn dpc_pixel_u16(
 }
 
 #[inline(always)]
-fn median9(mut v: [f32; 9]) -> f32 {
-    for i in 1..9 {
-        let key = v[i];
-        let mut j = i;
-        while j > 0 && v[j - 1] > key {
-            v[j] = v[j - 1];
-            j -= 1;
-        }
-        v[j] = key;
-    }
-    v[4]
+fn median9(v: [f32; 9]) -> f32 {
+    crate::median9_f32(v)
 }
 
 #[inline(always)]

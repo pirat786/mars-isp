@@ -489,6 +489,8 @@ pub(super) fn rcd_band<T: Sample>(
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let mut green = raw.clone();
     for by in 0..bh {
         let y = a + by;
@@ -507,7 +509,7 @@ pub(super) fn rcd_band<T: Sample>(
         #[allow(unused_mut)]
         let mut x_start = 0usize;
         #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if width >= 12 && std::arch::is_x86_feature_detected!("avx2") {
+        if width >= 12 && has_avx2 {
             for x in 0..2 {
                 if row_colors[x % 2] != 1 {
                     let xm2 = reflect_cfa(x as isize - 2, width);
@@ -623,7 +625,7 @@ pub(super) fn rcd_band<T: Sample>(
         #[allow(unused_mut)]
         let mut x_start = 0usize;
         #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if width >= 10 && std::arch::is_x86_feature_detected!("avx2") {
+        if width >= 10 && has_avx2 {
             if row_colors[0] != 1 {
                 let xm1 = reflect_cfa(-1, width);
                 let xp1 = reflect_cfa(1, width);
@@ -716,7 +718,7 @@ pub(super) fn rcd_band<T: Sample>(
         #[allow(unused_mut)]
         let mut x_tail = 0usize;
         #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if width >= 10 && std::arch::is_x86_feature_detected!("avx2") {
+        if width >= 10 && has_avx2 {
             {
                 let x = 0usize;
                 let (rv, gv, bv) = if row_colors[0] == 1 {

@@ -15,6 +15,7 @@ from mars_isp._ffi import (
     _C_SIZE,
     _JpegVisitor,
     NativeUnavailableError,
+    _alloc_out_buf,
     _isp_function,
     _load_stream_isp,
     _make_bytes_visitor,
@@ -92,8 +93,7 @@ def finish_still_rgb(
     if gains_arr.shape != (3,) or mat_arr.shape != (3, 3):
         return None
     h, w = rgb.shape[:2]
-    if out is None or out.shape != (h, w, 3) or out.dtype != lut_arr.dtype or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty((h, w, 3), dtype=lut_arr.dtype)
+    out = _alloc_out_buf(out, (h, w, 3), lut_arr.dtype)
 
     if rgb.dtype == np.dtype("uint16"):
         fn_u16 = _isp_function(
@@ -194,15 +194,7 @@ def denoise_chroma(
     if src is None:
         return None
     h, w = src.shape[:2]
-    if (
-        out is None
-        or out.shape != src.shape
-        or out.dtype != src.dtype
-        or not out.flags.c_contiguous
-        or not out.flags.writeable
-        or np.shares_memory(src, out)
-    ):
-        out = np.empty_like(src)
+    out = _alloc_out_buf(out, src.shape, src.dtype, src)
     native_v3 = _isp_function("mars_isp_denoise_chroma_v3", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE))
     if native_v3 is not None:
         cfg = _ChromaDenoiseConfig(int(bool(gray_floor)), float(gray_y_lo), float(gray_y_span))
@@ -772,29 +764,15 @@ def _check_stream_isp(cv, apply, key, matrix, coeff, log) -> None:
         log("stream: Rust ISP verified" if valid else "stream: using OpenCV ISP after parity check")
 
 
-def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, vflip: bool = False) -> bool:
-    """Apply WB, CCM, tone and optional flip in place or into dst after OpenCV parity verification."""
+def _prepare_stream_tables(matrix, wb, tone, dst, *, cv=None, apply=None, pkg=None, log=None):
+    """Validate stream ISP LUTs/matrix, return cached ``(coeff, tables, tone)`` or ``None``."""
     global _stream_isp_checking, _cached_matrix_key, _cached_coeff, _cached_wb_key, _cached_tables
-    pkg = sys.modules.get("mars_isp")
-    load_fn = getattr(pkg, "_load_stream_isp", _load_stream_isp) if pkg is not None else _load_stream_isp
-    apply = load_fn()
-    if apply is None or not dst.flags.c_contiguous or not dst.flags.writeable:
-        return False
-    if (hflip or vflip) and _isp_function("mars_isp_apply_flipped_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_INT, _C_INT, _C_PTR, _C_PTR, _C_PTR)) is None:
-        return False
-    if (
-        not src.flags.c_contiguous or src.ndim != 3 or src.shape[2] != 3
-        or src.shape != dst.shape or src.dtype.name != "uint8" or src.dtype != dst.dtype
-    ):
-        return False
-    if src.ctypes.data != dst.ctypes.data and abs(src.ctypes.data - dst.ctypes.data) < src.nbytes:
-        return False
     if (
         matrix.shape != (3, 3) or matrix.dtype.name != "float32"
         or wb.shape not in ((256, 1, 3), (256, 3)) or wb.dtype.name != "uint8"
         or tone.shape != (256,) or tone.dtype.name != "uint8" or not tone.flags.c_contiguous
     ):
-        return False
+        return None
 
     import numpy as np
 
@@ -805,7 +783,7 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, 
             coeff = _cached_coeff
         else:
             if not np.all(np.abs(matrix) < 16):
-                return False
+                return None
             coeff = np.ascontiguousarray(np.rint(matrix * 1024).astype(np.int16))
             _cached_matrix_key = matrix_bytes
             _cached_coeff = coeff
@@ -823,9 +801,9 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, 
                     th_mod = getattr(pkg, "threading", threading) if pkg is not None else threading
                     th_mod.Thread(target=_check_stream_isp, name="mars-isp-check", daemon=True,
                                   args=(cv, apply, key, matrix.copy(), coeff, log)).start()
-                return False
+                return None
             if not cur_valid:
-                return False
+                return None
 
         if _cached_wb_key == wb_bytes and _cached_tables is not None:
             tables = _cached_tables
@@ -836,6 +814,29 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, 
 
     if np.shares_memory(dst, tone):
         tone = tone.copy()
+    return coeff, tables, tone
+
+
+def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, vflip: bool = False) -> bool:
+    """Apply WB, CCM, tone and optional flip in place or into dst after OpenCV parity verification."""
+    pkg = sys.modules.get("mars_isp")
+    load_fn = getattr(pkg, "_load_stream_isp", _load_stream_isp) if pkg is not None else _load_stream_isp
+    apply = load_fn()
+    if apply is None or not dst.flags.c_contiguous or not dst.flags.writeable:
+        return False
+    if (hflip or vflip) and _isp_function("mars_isp_apply_flipped_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_INT, _C_INT, _C_PTR, _C_PTR, _C_PTR)) is None:
+        return False
+    if (
+        not src.flags.c_contiguous or src.ndim != 3 or src.shape[2] != 3
+        or src.shape != dst.shape or src.dtype.name != "uint8" or src.dtype != dst.dtype
+    ):
+        return False
+    if src.ctypes.data != dst.ctypes.data and abs(src.ctypes.data - dst.ctypes.data) < src.nbytes:
+        return False
+    prepared = _prepare_stream_tables(matrix, wb, tone, dst, cv=cv, apply=apply, pkg=pkg, log=log)
+    if prepared is None:
+        return False
+    coeff, tables, tone = prepared
     return _run_stream_isp(apply, src, dst, coeff, tables, tone, hflip=hflip, vflip=vflip)
 
 
@@ -854,7 +855,6 @@ def bayer8_stream_color(
     vflip: bool = False,
 ) -> bool:
     """Fused Bayer8 edge-aware demosaic + WB + Q10 matrix + tone LUT + optional flip into dst."""
-    global _cached_matrix_key, _cached_coeff, _cached_wb_key, _cached_tables
     fn = _isp_function(
         "mars_isp_bayer8_stream_v1",
         (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_INT, _C_PTR, _C_PTR, _C_PTR),
@@ -870,35 +870,10 @@ def bayer8_stream_color(
         or dst.dtype.name != "uint8" or not dst.flags.c_contiguous or not dst.flags.writeable
     ):
         return False
-    if (
-        matrix.shape != (3, 3) or matrix.dtype.name != "float32"
-        or wb.shape not in ((256, 1, 3), (256, 3)) or wb.dtype.name != "uint8"
-        or tone.shape != (256,) or tone.dtype.name != "uint8" or not tone.flags.c_contiguous
-    ):
+    prepared = _prepare_stream_tables(matrix, wb, tone, dst)
+    if prepared is None:
         return False
-
-    import numpy as np
-
-    matrix_bytes = matrix.tobytes()
-    wb_bytes = wb.tobytes()
-    with _STREAM_ISP_LOCK:
-        if _cached_matrix_key == matrix_bytes and _cached_coeff is not None:
-            coeff = _cached_coeff
-        else:
-            if not np.all(np.abs(matrix) < 16):
-                return False
-            coeff = np.ascontiguousarray(np.rint(matrix * 1024).astype(np.int16))
-            _cached_matrix_key = matrix_bytes
-            _cached_coeff = coeff
-        if _cached_wb_key == wb_bytes and _cached_tables is not None:
-            tables = _cached_tables
-        else:
-            tables = np.ascontiguousarray(wb.reshape(256, 3).T)
-            _cached_wb_key = wb_bytes
-            _cached_tables = tables
-
-    if np.shares_memory(dst, tone):
-        tone = tone.copy()
+    coeff, tables, tone = prepared
     h, w = bayer.shape
     return fn(
         bayer.ctypes.data, dst.ctypes.data, w, h, pat_id,

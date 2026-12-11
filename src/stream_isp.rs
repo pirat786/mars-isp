@@ -70,18 +70,14 @@ pub unsafe extern "C" fn call_camera_isp_apply_v1(
             let src_base = src as usize;
             let dst_base = dst as usize;
             let chunk = pixels.div_ceil(n_threads);
-            std::thread::scope(|s| {
-                for t in 0..n_threads {
-                    let start = t * chunk;
-                    if start >= pixels {
-                        break;
-                    }
-                    let count = (pixels - start).min(chunk);
-                    let s_ptr = src_base + start * 3;
-                    let d_ptr = dst_base + start * 3;
-                    s.spawn(move || unsafe {
-                        apply_isp_chunk(s_ptr as *const u8, d_ptr as *mut u8, count, matrix, wb, tone);
-                    });
+            let n_chunks = pixels.div_ceil(chunk);
+            crate::parallel_for(n_chunks, n_threads, |t| {
+                let start = t * chunk;
+                let count = (pixels - start).min(chunk);
+                let s_ptr = src_base + start * 3;
+                let d_ptr = dst_base + start * 3;
+                unsafe {
+                    apply_isp_chunk(s_ptr as *const u8, d_ptr as *mut u8, count, matrix, wb, tone);
                 }
             });
             return;
@@ -332,18 +328,7 @@ pub unsafe extern "C" fn mars_isp_bayer8_stream_v1(
         }
     };
 
-    let threads = parallel_threads(height, pixels, 262_144).min(4);
-    if threads > 1 && row_bytes > 0 {
-        let rows_per = height.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * row_bytes).enumerate() {
-                let y0 = t_idx * rows_per;
-                scope.spawn(move || process_chunk(y0, chunk));
-            }
-        });
-    } else {
-        process_chunk(0, dst_slice);
-    }
+    parallel_rows_mut(dst_slice, row_bytes, height, pixels, 262_144, process_chunk);
     0
 }
 

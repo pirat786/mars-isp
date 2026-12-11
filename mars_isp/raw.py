@@ -56,7 +56,9 @@ class RawStacker:
             return None
         if self.n < 3:
             return self._sum / float(self.n)
-        out = self._sum - self._min.astype(np.float32) - self._max.astype(np.float32)
+        out = self._sum.astype(np.float32, copy=True)
+        out -= self._min
+        out -= self._max
         out /= float(self.n - 2)
         return out
 
@@ -121,7 +123,7 @@ def build_defect_map(
             ) == 0:
                 n_found = int(cnt.value)
                 if n_found <= cap:
-                    return np.stack([ys_buf[:n_found], xs_buf[:n_found]], axis=1).astype(np.int32)
+                    return np.stack([ys_buf[:n_found], xs_buf[:n_found]], axis=1)
                 ys_buf = np.empty(n_found, dtype=np.int32)
                 xs_buf = np.empty(n_found, dtype=np.int32)
                 if fn(
@@ -129,7 +131,7 @@ def build_defect_map(
                     float(sigma), float(min_dn_10bit), ys_buf.ctypes.data, xs_buf.ctypes.data,
                     n_found, ctypes.byref(cnt),
                 ) == 0:
-                    return np.stack([ys_buf, xs_buf], axis=1).astype(np.int32)
+                    return np.stack([ys_buf, xs_buf], axis=1)
     if np.issubdtype(arr.dtype, np.unsignedinteger) and arr.dtype.itemsize <= 2:
         hist = np.bincount(arr.ravel())
         n = int(arr.size)

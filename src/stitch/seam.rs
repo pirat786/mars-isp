@@ -162,6 +162,13 @@ pub fn stitch_vertical_dp_seam(
     });
 
     let bot_rem = bottom.height.saturating_sub(overlap);
+    let mut gain_lut = [[0u8; 256]; 3];
+    for c in 0..3 {
+        let g = gains[c];
+        for v in 0..256 {
+            gain_lut[c][v] = (v as f32 * g).round().clamp(0.0, 255.0) as u8;
+        }
+    }
     if bot_rem > 0 {
         let bot_start = (dy + overlap) * row_bytes;
         let bot_end = (dy + bottom.height) * row_bytes;
@@ -178,7 +185,7 @@ pub fn stitch_vertical_dp_seam(
                         for x in 0..w {
                             let o = x * ch;
                             for c in 0..ch.min(3) {
-                                dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
+                                dst[o + c] = gain_lut[c][usize::from(br[o + c])];
                             }
                             if ch == 4 {
                                 dst[o + 3] = br[o + 3];
@@ -193,6 +200,16 @@ pub fn stitch_vertical_dp_seam(
     }
 
     let r = feather_radius as f32;
+    let w_bot_lut: Vec<f32> = if feather_radius > 0 {
+        (-(feather_radius as isize)..=(feather_radius as isize))
+            .map(|d| {
+                let t = (d as f32 + r) / (2.0 * r);
+                0.5 * (1.0 - (core::f32::consts::PI * t).cos())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let ov_start = dy * row_bytes;
     let ov_end = (dy + overlap) * row_bytes;
     crate::parallel_rows_mut(
@@ -214,30 +231,30 @@ pub fn stitch_vertical_dp_seam(
                             dst[o..o + ch].copy_from_slice(&tr[o..o + ch]);
                         } else {
                             for c in 0..ch.min(3) {
-                                dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
+                                dst[o + c] = gain_lut[c][usize::from(br[o + c])];
                             }
                             if ch == 4 {
                                 dst[o + 3] = br[o + 3];
                             }
                         }
                     } else {
-                        let delta = y_ov as f32 - sy as f32;
-                        if delta <= -r {
+                        let delta_i = y_ov as isize - sy as isize;
+                        let r_i = feather_radius as isize;
+                        if delta_i <= -r_i {
                             dst[o..o + ch].copy_from_slice(&tr[o..o + ch]);
-                        } else if delta >= r {
+                        } else if delta_i >= r_i {
                             for c in 0..ch.min(3) {
-                                dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
+                                dst[o + c] = gain_lut[c][usize::from(br[o + c])];
                             }
                             if ch == 4 {
                                 dst[o + 3] = br[o + 3];
                             }
                         } else {
-                            let t = (delta + r) / (2.0 * r);
-                            let w_bot = 0.5 * (1.0 - (core::f32::consts::PI * t).cos());
+                            let w_bot = w_bot_lut[(delta_i + r_i) as usize];
                             let w_top = 1.0 - w_bot;
                             for c in 0..ch.min(3) {
                                 let tv = f32::from(tr[o + c]);
-                                let bv = (f32::from(br[o + c]) * gains[c]).clamp(0.0, 255.0);
+                                let bv = f32::from(gain_lut[c][usize::from(br[o + c])]);
                                 dst[o + c] = (tv * w_top + bv * w_bot).round().clamp(0.0, 255.0) as u8;
                             }
                             if ch == 4 {

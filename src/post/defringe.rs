@@ -132,6 +132,8 @@ fn process_defringe_band(
     let inv_gain = 1.0 / (cfg.sobel_gain * top);
     let inv_span = 1.0 / (cfg.contrast_hi - cfg.contrast_lo);
     let mut any_edge = false;
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
 
     for y in 0..bh {
         let ym = clamp_idx(y as isize - 1, bh);
@@ -151,7 +153,7 @@ fn process_defringe_band(
             #[allow(unused_mut)]
             let mut x_tail = 1usize;
             #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-            if bw >= 10 && std::arch::is_x86_feature_detected!("avx2") {
+            if bw >= 10 && has_avx2 {
                 let (xt, any) = unsafe { sobel_row_avx2(rt, rm, rb, e_row, bw, cfg.contrast_lo, inv_gain, inv_span) };
                 x_tail = xt;
                 if any {
@@ -221,7 +223,7 @@ fn process_defringe_band(
             #[allow(unused_mut)]
             let mut x_tail = 2usize;
             #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-            if bw >= 12 && std::arch::is_x86_feature_detected!("avx2") {
+            if bw >= 12 && has_avx2 {
                 x_tail = unsafe { defringe_hmax35_row_avx2(er, h3, h5, bw) };
             }
             #[cfg(target_arch = "aarch64")]
@@ -269,7 +271,7 @@ fn process_defringe_band(
         #[allow(unused_mut)]
         let mut x_tail = 0usize;
         #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if bw >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if bw >= 8 && has_avx2 {
             x_tail = unsafe { defringe_vmax5_row_avx2(r_m2, r_m1, r_0, r_p1, r_p2, d_row, bw) };
         }
         #[cfg(target_arch = "aarch64")]
@@ -300,7 +302,7 @@ fn process_defringe_band(
             #[allow(unused_mut)]
             let mut x_tail = 4usize;
             #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-            if bw >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            if bw >= 16 && has_avx2 {
                 x_tail = unsafe { defringe_gauss_h9_row_avx2(s_row, t_row, &KERNEL, bw) };
             }
             #[cfg(target_arch = "aarch64")]
@@ -352,7 +354,7 @@ fn process_defringe_band(
             #[allow(unused_mut)]
             let mut x_tail = 4usize;
             #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-            if bw >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            if bw >= 16 && has_avx2 {
                 x_tail = unsafe { defringe_hmax9_row_avx2(l_row, h_row, bw) };
             }
             #[cfg(target_arch = "aarch64")]
@@ -432,7 +434,7 @@ fn process_defringe_band(
         #[allow(unused_mut)]
         let mut x_tail = 0usize;
         #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if bw >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if bw >= 8 && has_avx2 {
             x_tail = unsafe {
                 defringe_shift_row_avx2(
                     m_row,

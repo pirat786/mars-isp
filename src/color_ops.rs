@@ -627,28 +627,21 @@ pub unsafe extern "C" fn mars_isp_frame_stats_v2(
         let threads = crate::parallel_threads(h, w * h, 131_072);
         let (mn, mx, sum, clipped, grad_sum, grad_cnt) = if threads > 1 {
             let rows_per = (h - 2).div_ceil(threads).max(1);
-            let parts: Vec<_> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for t in 0..threads {
-                    let y0 = 1 + t * rows_per;
-                    if y0 >= h - 1 {
-                        break;
-                    }
-                    let y1 = (y0 + rows_per).min(h - 1);
-                    handles.push(scope.spawn(move || scan_range(y0, y1)));
-                }
-                handles.into_iter().filter_map(|jh| jh.join().ok()).collect()
+            let n_chunks = (h - 2).div_ceil(rows_per);
+            let acc = std::sync::Mutex::new((f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize, 0.0f64, 0usize));
+            crate::parallel_for(n_chunks, threads, |t| {
+                let y0 = 1 + t * rows_per;
+                let y1 = (y0 + rows_per).min(h - 1);
+                let p = scan_range(y0, y1);
+                let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
+                if p.0 < g.0 { g.0 = p.0; }
+                if p.1 > g.1 { g.1 = p.1; }
+                g.2 += p.2;
+                g.3 += p.3;
+                g.4 += p.4;
+                g.5 += p.5;
             });
-            let mut res = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize, 0.0f64, 0usize);
-            for p in parts {
-                if p.0 < res.0 { res.0 = p.0; }
-                if p.1 > res.1 { res.1 = p.1; }
-                res.2 += p.2;
-                res.3 += p.3;
-                res.4 += p.4;
-                res.5 += p.5;
-            }
-            res
+            acc.into_inner().unwrap_or_else(|e| e.into_inner())
         } else {
             scan_range(1, h - 1)
         };

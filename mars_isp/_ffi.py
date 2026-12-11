@@ -6,6 +6,7 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import sys
+import threading
 
 _C_PTR = ctypes.c_void_p
 _C_SIZE = ctypes.c_size_t
@@ -81,17 +82,23 @@ def _load_stream_isp():
     return _isp_function("call_camera_isp_apply_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_PTR, _C_PTR, _C_PTR), None)
 
 
+_VISITOR_TLS = threading.local()
+
+
 def _make_bytes_visitor():
-    """Create a reusable C callback + getter pair for native buffer-returning functions."""
-    result: bytes | None = None
+    """Return a thread-local reusable C callback + getter pair for native buffer-returning functions."""
+    pair = getattr(_VISITOR_TLS, "pair", None)
+    if pair is None:
+        box: list[bytes | None] = [None]
 
-    @_JpegVisitor
-    def receive(data, size, _context):
-        nonlocal result
-        if data and size:
-            result = ctypes.string_at(data, size)
+        @_JpegVisitor
+        def receive(data, size, _context):
+            box[0] = ctypes.string_at(data, size) if (data and size) else None
 
-    return receive, lambda: result
+        pair = (receive, lambda: box[0], box)
+        _VISITOR_TLS.pair = pair
+    pair[2][0] = None
+    return pair[0], pair[1]
 
 
 def _is_writable_rgb(arr, dtypes=("uint8", "uint16")) -> bool:
@@ -126,7 +133,25 @@ def _require_rgb3d(rgb, *, dtypes=("uint8", "uint16"), writeable: bool = False):
         return None
     if writeable:
         return rgb if _is_writable_rgb(rgb, dtypes) else None
+    if rgb.flags.c_contiguous and rgb.flags.aligned:
+        return rgb
     return np.require(rgb, requirements=["C", "A"])
+
+
+def _alloc_out_buf(out, shape, dtype, *sources):
+    """Return ``out`` if it is a separate, contiguous, writeable buffer of ``shape``/``dtype``, else allocate."""
+    import numpy as np
+
+    if (
+        out is None
+        or out.shape != shape
+        or out.dtype != dtype
+        or not out.flags.c_contiguous
+        or not out.flags.writeable
+        or any(src is not None and np.shares_memory(src, out) for src in sources)
+    ):
+        return np.empty(shape, dtype=dtype)
+    return out
 
 
 def _check_bayer_out(raw, out, shape) -> None:

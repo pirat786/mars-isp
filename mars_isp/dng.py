@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import struct
+import sys
 
 _CFA = {
     "rggb": bytes((0, 1, 1, 2)),
@@ -77,7 +78,8 @@ def write_dng(
         arr = np.clip(arr, 0, 65535).astype(np.uint16)
     arr = np.ascontiguousarray(arr)
     height, width = int(arr.shape[0]), int(arr.shape[1])
-    payload = arr.tobytes(order="C")
+    payload = memoryview(arr) if sys.byteorder == "little" else arr.tobytes(order="C")
+    payload_len = int(arr.nbytes)
     cfa = _CFA.get(str(kind).lower(), _CFA["rggb"])
     model = _ascii(camera_model)
     make = _ascii(camera_make)
@@ -132,7 +134,7 @@ def write_dng(
         _tag(274, 3, 1, max(1, min(8, int(orientation)))),
         _tag(277, 3, 1, 1),
         _tag(278, 4, 1, height),
-        _tag(279, 4, 1, len(payload)),
+        _tag(279, 4, 1, payload_len),
         _tag(284, 3, 1, 1),
         _tag(33421, 3, 2, _u32(struct.pack("<HH", 2, 2))),
         _tag(33422, 1, 4, _u32(cfa)),
