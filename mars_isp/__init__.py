@@ -5,6 +5,7 @@ import threading
 
 __version__ = "0.10.2"
 
+from mars_isp.image import Image, imread
 from mars_isp._ffi import (
     NativeUnavailableError,
     _load_native_mars_library,
@@ -140,6 +141,7 @@ from mars_isp.isp import (
 from mars_isp import capture, cv, io, isp, ops, stitch
 
 __all__ = [
+    "Image", "imread",
     "__version__", "NativeUnavailableError", "set_num_threads", "get_num_threads", "simd_caps", "info",
     "available", "abi_version", "discover", "NativeBayerStream", "try_apply", "bayer8_stream_color",
     "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",

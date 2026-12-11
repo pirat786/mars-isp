@@ -6,6 +6,21 @@
 
 ## English
 
+### Image without NumPy or Pillow
+
+Build the native library and install the wheel from this checkout. The previously published 0.10.2 wheels predate this change. NumPy is optional for the example below. Install `.[numpy]` for the existing ndarray API.
+
+```python
+import mars_isp as mars
+
+image = mars.imread("photo.png")
+small = image.resize(960, 540).normalize().gamma(0.45)
+print(small.shape, small.mean())
+small.save("result.png")
+```
+
+`Image.from_buffer(data, width, height, channels=1, dtype="uint8")` borrows a writable, aligned, tightly packed buffer in native byte order. Keep camera leases valid until processing ends. Pass `copy=True` for an independent copy of packed input. Use `image.buffer` for a typed memoryview and `np.asarray(image)` for a shared ndarray. An `IspWorkspace` can overwrite previous outputs on the next call. Use `image.copy()` to retain them.
+
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
 ### Key Features
@@ -131,6 +146,31 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Image без NumPy и Pillow
+
+Нужна сборка из этой ветки. В опубликованных ранее колёсах 0.10.2 этих изменений ещё нет. Базовый пакет работает без сторонних пакетов Python. Для работы с ndarray можно установить `pip install ".[numpy]"`.
+
+```python
+import mars_isp as mars
+
+image = mars.imread("photo.png")
+small = image.resize(960, 540).normalize().gamma(0.45)
+print(small.shape, small.mean())
+small.save("result.png")
+
+# В кадре RGGB 10 бит на отсчёт, хранение в uint16 без отступов.
+def process(data, width, height):
+    raw = mars.Image.from_buffer(data, width, height, dtype="uint16")
+    rgb = mars.IspPipeline().run(raw, pattern="RGGB", white_level=1023)
+    rgb.save("frame.jpg", quality=90)
+```
+
+Для заимствования памяти нужен выровненный буфер с доступом на запись, плотными строками и системным порядком байтов. Сохраняйте доступ к буферу камеры до конца обработки. Для независимой копии используйте `copy=True`. Для упакованного Mars Mono10 используйте `mars.unpack_mono10(data, width, height, as_image=True)`.
+
+Через `image.buffer` доступен типизированный memoryview. При установленном NumPy вызов `np.asarray(image)` разделяет память с изображением. При повторном использовании `IspWorkspace` результат может перезаписаться на следующем кадре. Сохранить его можно через `image.copy()`.
+
+Без NumPy доступны PNG и JPEG, стандартный ISP, базовая геометрия, статистика, ряд фильтров и сшивка с фиксированным шагом. Некоторые дополнительные функции, включая расчёт оптических карт, RawStacker и сшивку половин панорамы, пока требуют NumPy. Для сравнения двух путей запустите `python -m tests.bench_image raw_photo1_c1.png stitched_orig_c1.png` из корня проекта с NumPy.
 
 Быстрая нативная библиотека обработки RAW/RGB-изображений (ISP) и захвата с USB3 Vision / GenICam камер на **Rust** с **AVX2 (`x86_64`)**, **NEON (`aarch64`)** и многопоточностью, подключаемая к **Python (NumPy)** через `ctypes` без лишних копирований.
 

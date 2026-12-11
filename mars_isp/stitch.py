@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import ctypes
 import math
-from typing import Literal, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
-import numpy as np
-import numpy.typing as npt
+from mars_isp.image import Image
+from mars_isp._buffers import storage
+
+if TYPE_CHECKING:
+    import numpy as np
+    import numpy.typing as npt
 
 from mars_isp._ffi import (
     _C_FLOAT,
@@ -89,7 +93,7 @@ def _free_result(res: _MarsStitchResult) -> None:
             fn(res.data, res.len)
 
 
-def _result_to_array(res: _MarsStitchResult) -> npt.NDArray[np.uint8]:
+def _result_to_array(res: _MarsStitchResult, source) -> npt.NDArray[np.uint8]:
     try:
         if res.status != 0 or not res.data:
             raise ValueError(f"mars_isp stitch failed with status {res.status}")
@@ -97,6 +101,9 @@ def _result_to_array(res: _MarsStitchResult) -> npt.NDArray[np.uint8]:
         h = int(res.height)
         w = int(res.width)
         buf = (ctypes.c_uint8 * int(res.len)).from_address(res.data)
+        if isinstance(source, Image):
+            return Image.from_buffer(buf, w, h, ch, copy=True)
+        import numpy as np
         flat = np.ctypeslib.as_array(buf)
         if ch == 1:
             return flat.reshape((h, w)).copy()
@@ -113,7 +120,13 @@ def _prepare_frames(
     kept: list[npt.NDArray[np.uint8]] = []
     c_frames = (_MarsStitchFrame * len(frames))()
     for i, arr in enumerate(frames):
-        a = np.ascontiguousarray(arr, dtype=np.uint8)
+        if isinstance(arr, Image):
+            if arr.dtype != "uint8":
+                raise ValueError("Stitching requires uint8 images")
+            a = arr
+        else:
+            import numpy as np
+            a = np.ascontiguousarray(arr, dtype=np.uint8)
         if a.ndim == 2:
             h, w = a.shape
             ch = 1
@@ -176,7 +189,7 @@ def stitch_fixed(
     kept, c_frames = _prepare_frames(frames)
     cfg = _make_cfg(curve, blend_width, low_band_width, axis, gain_match, gain_mode, gain_clamp)
     res = fn(c_frames, len(kept), int(dx), int(dy), ctypes.byref(cfg))
-    return _result_to_array(res)
+    return _result_to_array(res, kept[0])
 
 
 def _stitch_fixed_to_file(
@@ -340,7 +353,7 @@ def stitch_sad_with_report(
         c_aligns,
         n_align,
     )
-    img = _result_to_array(res)
+    img = _result_to_array(res, kept[0])
     report = [(int(c_aligns[i].dx), int(c_aligns[i].dy), float(c_aligns[i].confidence)) for i in range(n_align)]
     return img, report
 
@@ -407,7 +420,7 @@ def stitch_placed(
         coords[i * 2 + 1] = int(y)
     cfg = _make_cfg(curve=curve, blend_width=blend_width, low_band_width=low_band_width)
     res = fn(c_frames, coords, len(kept), ctypes.byref(cfg))
-    return _result_to_array(res)
+    return _result_to_array(res, kept[0])
 
 
 def equalize_seam_ramp(
@@ -424,7 +437,7 @@ def equalize_seam_ramp(
     )
     kept, c_frames = _prepare_frames([strip, tail])
     res = fn(c_frames[0], c_frames[1], int(smooth_radius), float(gain_clamp[0]), float(gain_clamp[1]))
-    return _result_to_array(res)
+    return _result_to_array(res, kept[0])
 
 
 def _align_sectors_common(
@@ -436,9 +449,10 @@ def _align_sectors_common(
     argtypes: tuple,
     *args: int,
 ) -> tuple[list[float], list[float]]:
+    buffers = storage(a)
     fn = _require_fn(symbol, argtypes, _C_INT)
-    a_arr = np.ascontiguousarray(a, dtype=np.float32)
-    b_arr = np.ascontiguousarray(b, dtype=np.float32)
+    a_arr = buffers.ascontiguousarray(a, dtype=buffers.float32)
+    b_arr = buffers.ascontiguousarray(b, dtype=buffers.float32)
     if a_arr.ndim != 2 or b_arr.ndim != 2 or a_arr.shape != b_arr.shape:
         raise ValueError("input arrays must be 2D float32 arrays of the same shape")
     rows, cols = a_arr.shape
@@ -505,14 +519,15 @@ def stitch_vertical_seam(
         float(gain_clamp[0]),
         float(gain_clamp[1]),
     )
-    return _result_to_array(res)
+    return _result_to_array(res, kept[0])
 
 
 def flip_180(arr: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
     """Return a C-contiguous 180-degree rotated copy of a uint8 image array."""
     from mars_isp.ops.geo import rot90
+    buffers = storage(arr)
 
-    out = rot90(np.ascontiguousarray(arr, dtype=np.uint8), 2, strict=True)
+    out = rot90(buffers.ascontiguousarray(arr, dtype=buffers.uint8), 2, strict=True)
     assert out is not None
     return out
 
@@ -527,6 +542,7 @@ def align_halves(
     max_drift_x: int = 120,
 ) -> tuple[int, int, float]:
     """Two-stage coarse-to-fine vertical ZMSAD alignment returning ``(dy, dx, confidence)``."""
+    import numpy as np
     top_arr = np.ascontiguousarray(top, dtype=np.uint8)
     bot_arr = np.ascontiguousarray(bottom, dtype=np.uint8)
     if rotate_bottom_180:
@@ -594,6 +610,7 @@ def estimate_halves_tilt(
     dx: int,
 ) -> float:
     """Estimate micro-tilt (degrees) between two aligned halves using 4 vertical strips."""
+    import numpy as np
     x0_t = max(0, int(dx))
     x0_b = max(0, -int(dx))
     cw = min(top.shape[1] - x0_t, bottom.shape[1] - x0_b)
@@ -669,6 +686,7 @@ def stitch_halves_with_report(
     feather_radius: int = 2,
 ) -> tuple[npt.NDArray[np.uint8], dict[str, Any]]:
     """Align and stitch two core halves, returning ``(stitched, report)`` with ``dy, dx, confidence, tilt_deg, method``."""
+    import numpy as np
     top_arr = np.ascontiguousarray(top, dtype=np.uint8)
     bot_arr = np.ascontiguousarray(bottom, dtype=np.uint8)
     if rotate_bottom_180:

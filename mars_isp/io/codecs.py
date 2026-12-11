@@ -5,6 +5,8 @@ import ctypes
 import os
 from typing import TYPE_CHECKING
 
+from mars_isp.image import Image
+from mars_isp._buffers import default_storage, storage
 from mars_isp._ffi import (
     _C_INT,
     _C_PTR,
@@ -231,12 +233,12 @@ def save_png(
 
 def encode_png16_gray(raw: np.ndarray, level: int = 3) -> bytes | None:
     """Encode a contiguous 2D uint16 Bayer/grayscale frame to 16-bit PNG in Rust."""
-    import numpy as np
+    buffers = storage(raw)
 
     encode = _isp_function("mars_isp_encode_png16_gray_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_INT, _JpegVisitor, _C_PTR))
-    if encode is None or raw is None or getattr(raw, "ndim", 0) != 2 or raw.dtype != np.uint16:
+    if encode is None or raw is None or getattr(raw, "ndim", 0) != 2 or raw.dtype != buffers.uint16:
         return None
-    buf = np.ascontiguousarray(raw)
+    buf = buffers.ascontiguousarray(raw)
     height, width = buf.shape
     receive, get_bytes = _make_bytes_visitor()
     status = encode(buf.ctypes.data, width, height, int(level), receive, None)
@@ -245,15 +247,15 @@ def encode_png16_gray(raw: np.ndarray, level: int = 3) -> bytes | None:
 
 def compress_strip_bgr(bgr: np.ndarray, adler_in: int = 1, level: int = 1) -> tuple[bytes, int] | None:
     """Fused BGR->RGB + Sub filter + parallel raw deflate (Z_FULL_FLUSH) for IncrementalPng."""
-    import numpy as np
+    buffers = storage(bgr)
 
     fn = _isp_function(
         "mars_isp_compress_strip_bgr_v1",
         (_C_PTR, _C_SIZE, _C_SIZE, _C_INT, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), _JpegVisitor, _C_PTR),
     )
-    if fn is None or bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.shape[2] != 3 or bgr.dtype != np.uint8:
+    if fn is None or bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.shape[2] != 3 or bgr.dtype != buffers.uint8:
         return None
-    buf = np.ascontiguousarray(bgr)
+    buf = buffers.ascontiguousarray(bgr)
     height, width = buf.shape[:2]
     adler_out = ctypes.c_uint32(0)
     receive, get_bytes = _make_bytes_visitor()
@@ -267,32 +269,33 @@ def compress_strip_bgr(bgr: np.ndarray, adler_in: int = 1, level: int = 1) -> tu
 _ImageDecodeVisitor = ctypes.CFUNCTYPE(None, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR)
 
 
-def _invoke_image_decoder(symbol: str, data: bytes | bytearray | memoryview, *, strict: bool) -> np.ndarray | None:
-    import numpy as np
-
+def _invoke_image_decoder(symbol: str, data: bytes | bytearray | memoryview, *, strict: bool, as_image=None) -> np.ndarray | Image | None:
+    buffers = default_storage(as_image)
     fn = _isp_function(symbol, (_C_PTR, _C_SIZE, _ImageDecodeVisitor, _C_PTR))
     if fn is None:
         if strict:
             raise NativeUnavailableError(f"{symbol} is unavailable")
         return None
-    buf = np.frombuffer(memoryview(data), dtype=np.uint8)
-    if buf.size == 0:
+    buf = data if isinstance(data, bytes) else memoryview(data).tobytes()
+    if not buf:
         if strict:
             raise ValueError("Encoded image buffer is empty")
         return None
-    result: list[np.ndarray | None] = [None]
+    result: list[np.ndarray | Image | None] = [None]
 
     @_ImageDecodeVisitor
     def receive(ptr, byte_len, width, height, channels, sample_bytes, _ctx):
         if not ptr or not byte_len:
             return
-        dtype = np.uint16 if sample_bytes == 2 else np.uint8
+        if sample_bytes not in (1, 2) or byte_len != height * width * channels * sample_bytes:
+            return
+        dtype = "uint16" if sample_bytes == 2 else "uint8"
         shape = (height, width) if channels == 1 else (height, width, channels)
-        arr = np.empty(shape, dtype=dtype)
+        arr = buffers.empty(shape, dtype=dtype)
         ctypes.memmove(arr.ctypes.data, ptr, byte_len)
         result[0] = arr
 
-    status = fn(buf.ctypes.data, buf.size, receive, None)
+    status = fn(buf, len(buf), receive, None)
     if status != 0 or result[0] is None:
         if strict:
             raise RuntimeError(f"{symbol} failed with status={status}")
@@ -300,11 +303,11 @@ def _invoke_image_decoder(symbol: str, data: bytes | bytearray | memoryview, *, 
     return result[0]
 
 
-def decode_png(data: bytes | bytearray | memoryview, *, strict: bool = False) -> np.ndarray | None:
-    """Decode PNG bytes (8/16-bit Gray/RGB/RGBA/GA/Palette) into a NumPy array."""
-    return _invoke_image_decoder("mars_isp_decode_png_v1", data, strict=strict)
+def decode_png(data: bytes | bytearray | memoryview, *, strict: bool = False, as_image: bool | None = None) -> np.ndarray | Image | None:
+    """Decode PNG bytes (8/16-bit Gray/RGB/RGBA/GA/Palette) into Image or ndarray."""
+    return _invoke_image_decoder("mars_isp_decode_png_v1", data, strict=strict, as_image=as_image)
 
 
-def decode_jpeg(data: bytes | bytearray | memoryview, *, strict: bool = False) -> np.ndarray | None:
-    """Decode JPEG bytes (baseline/progressive RGB8/Gray8) into a NumPy array."""
-    return _invoke_image_decoder("mars_isp_decode_jpeg_v1", data, strict=strict)
+def decode_jpeg(data: bytes | bytearray | memoryview, *, strict: bool = False, as_image: bool | None = None) -> np.ndarray | Image | None:
+    """Decode JPEG bytes (baseline/progressive RGB8/Gray8) into Image or ndarray."""
+    return _invoke_image_decoder("mars_isp_decode_jpeg_v1", data, strict=strict, as_image=as_image)

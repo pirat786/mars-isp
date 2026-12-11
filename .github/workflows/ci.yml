@@ -30,6 +30,11 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir dist-win .
           $whl = (Get-ChildItem dist-win\*.whl)[0].FullName
           python -m wheel tags --platform-tag win_amd64 --remove $whl
+      - name: Test Windows wheel without NumPy or Pillow
+        run: |
+          python -m venv clean
+          clean/Scripts/python.exe -m pip install --no-index (Get-ChildItem dist-win/*.whl).FullName
+          clean/Scripts/python.exe -I tests/test_image.py -v
       - uses: actions/upload-artifact@v4
         with:
           name: mars-isp-windows-x86_64
@@ -76,6 +81,11 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir dist-aarch64 .
           python -m wheel tags --platform-tag manylinux_2_31_aarch64 --remove dist-aarch64/*.whl
           cp target/aarch64-unknown-linux-gnu/release/libcall_camera_isp.so dist-aarch64/libcall_camera_isp-linux-aarch64.so
+      - name: Test Linux wheel without NumPy or Pillow
+        run: |
+          python -m venv clean
+          clean/bin/python -m pip install --no-index dist-x86_64/*.whl
+          clean/bin/python -I tests/test_image.py -v
       - uses: actions/upload-artifact@v4
         with:
           name: mars-isp-linux-x86_64

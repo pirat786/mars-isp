@@ -1,4 +1,4 @@
-"""Native library loading, FFI helpers, and NumPy buffer validation."""
+"""Native library loading, FFI helpers, and image buffer validation."""
 from __future__ import annotations
 
 import ctypes
@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sys
 import threading
+
+from mars_isp._buffers import storage
 
 _C_PTR = ctypes.c_void_p
 _C_SIZE = ctypes.c_size_t
@@ -147,19 +149,19 @@ def _is_writable_rgb(arr, dtypes=("uint8", "uint16")) -> bool:
 
 def _require_bayer2d(raw, *, writeable: bool = False):
     """Validate a 2D uint8/uint16 Bayer plane and ensure C/A(/W) flags."""
-    import numpy as np
+    buffers = storage(raw)
 
-    if raw is None or getattr(raw, "ndim", 0) != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    if raw is None or getattr(raw, "ndim", 0) != 2 or raw.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
         return None
     reqs = ["C", "A", "W"] if writeable else ["C", "A"]
     if not raw.flags.c_contiguous or not raw.flags.aligned or (writeable and not raw.flags.writeable):
-        return np.require(raw, requirements=reqs)
+        return buffers.require(raw, requirements=reqs)
     return raw
 
 
 def _require_rgb3d(rgb, *, dtypes=("uint8", "uint16"), writeable: bool = False):
     """Validate an HxWx3 RGB array of allowed dtypes and ensure C/A(/W) flags."""
-    import numpy as np
+    buffers = storage(rgb)
 
     if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3 or rgb.dtype.name not in dtypes:
         return None
@@ -167,12 +169,12 @@ def _require_rgb3d(rgb, *, dtypes=("uint8", "uint16"), writeable: bool = False):
         return rgb if _is_writable_rgb(rgb, dtypes) else None
     if rgb.flags.c_contiguous and rgb.flags.aligned:
         return rgb
-    return np.require(rgb, requirements=["C", "A"])
+    return buffers.require(rgb, requirements=["C", "A"])
 
 
 def _parse_image_array(src, *, dtypes=("uint8", "uint16"), allowed_ch=(1, 3, 4)):
     """Validate a 2D/3D NumPy image array and return ``(c_arr, h, w, ch, tail_shape)`` or ``None``."""
-    import numpy as np
+    buffers = storage(src)
 
     if src is None or getattr(src, "ndim", 0) not in (2, 3) or src.dtype.name not in dtypes:
         return None
@@ -186,12 +188,12 @@ def _parse_image_array(src, *, dtypes=("uint8", "uint16"), allowed_ch=(1, 3, 4))
     elif ch not in allowed_ch:
         return None
     tail = (ch,) if src.ndim == 3 else ()
-    return np.require(src, requirements=["C", "A"]), h, w, ch, tail
+    return buffers.require(src, requirements=["C", "A"]), h, w, ch, tail
 
 
 def _alloc_out_buf(out, shape, dtype, *sources):
     """Return ``out`` if it is a separate, contiguous, writeable buffer of ``shape``/``dtype``, else allocate."""
-    import numpy as np
+    buffers = storage(dtype)
 
     if (
         out is None
@@ -199,18 +201,19 @@ def _alloc_out_buf(out, shape, dtype, *sources):
         or out.dtype != dtype
         or not out.flags.c_contiguous
         or not out.flags.writeable
-        or any(src is not None and np.shares_memory(src, out) for src in sources)
+        or not out.flags.aligned
+        or any(src is not None and buffers.shares_memory(src, out) for src in sources)
     ):
-        return np.empty(shape, dtype=dtype)
+        return buffers.empty(shape, dtype=dtype)
     return out
 
 
 def _check_bayer_out(raw, out, shape) -> None:
-    import numpy as np
+    buffers = storage(raw)
 
     if out is not None and (
         out.shape != shape or out.dtype != raw.dtype or not out.flags.c_contiguous
-        or not out.flags.aligned or not out.flags.writeable or np.shares_memory(raw, out)
+        or not out.flags.aligned or not out.flags.writeable or buffers.shares_memory(raw, out)
     ):
         raise ValueError("Expected a separate, contiguous and writable RGB output buffer")
 

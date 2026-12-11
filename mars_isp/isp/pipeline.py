@@ -1,9 +1,13 @@
 """Declarative, key-dispatched ISP pipeline for mars_isp."""
 from __future__ import annotations
 
+from ctypes import c_float
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from typing import Any, Callable
 
+from mars_isp._buffers import storage
+from mars_isp.image import Image, _Buffer, _DType
 from mars_isp import ops
 
 _IDENTITY_CCM = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
@@ -16,15 +20,34 @@ DEMOSAIC_METHODS: dict[str, str] = {
 }
 
 
+@lru_cache(maxsize=8)
+def _raw_table(dtype, out_dtype, white_level):
+    """Match NumPy float32 multiplication and rint, including halfway values."""
+    count = 1 << (8 * dtype.itemsize)
+    maximum = (1 << (8 * out_dtype.itemsize)) - 1
+    gain = c_float(maximum / max(white_level, 1.0)).value
+    table = _Buffer((count,), out_dtype)
+    values = table.buffer
+    for i in range(count):
+        value = round(c_float(i * gain).value)
+        if value >= maximum:
+            # A RAW10/12 signal usually saturates far below the uint16 limit.
+            tail = values[i:].cast("B")
+            tail[:] = b"\xff" * tail.nbytes
+            break
+        values[i] = value
+    return table
+
+
 def _step_hotpix(work, pipe: IspPipeline, _wl: float):
     res = ops.hotpix_cfa(work, sigma=float(pipe.hotpix_sigma))
     return res if res is not None else work
 
 
 def _step_dpc(work, pipe: IspPipeline, wl: float, ws: IspWorkspace | None = None):
-    import numpy as np
+    buffers = storage(work)
 
-    if work.dtype == np.dtype("uint16"):
+    if work.dtype == buffers.dtype("uint16"):
         buf = ws.get_raw(work.shape, work.dtype) if ws is not None else None
         res = ops.correct_defect_pixels(
             work, wl, pipe.defect_map,
@@ -156,16 +179,17 @@ class IspWorkspace:
 
     @staticmethod
     def _alloc_or_reuse(buf: Any, shape: tuple[int, ...], dtype: Any):
-        import numpy as np
+        buffers = storage(dtype)
 
         if (
             buf is None
+            or isinstance(buf, Image) != isinstance(dtype, _DType)
             or buf.shape != shape
             or buf.dtype != dtype
             or not buf.flags.c_contiguous
             or not buf.flags.writeable
         ):
-            return np.empty(shape, dtype=dtype)
+            return buffers.empty(shape, dtype=dtype)
         return buf
 
     def get_raw(self, shape: tuple[int, ...], dtype: Any):
@@ -318,9 +342,12 @@ class IspPipeline:
 
     def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0, *, workspace: IspWorkspace | None = None):
         """Execute the configured pipeline on a 2D uint8/uint16 Bayer array."""
-        import numpy as np
+        buffers = storage(raw)
 
-        work = np.ascontiguousarray(raw)
+        native_buffer = isinstance(raw, Image)
+        if native_buffer and (raw.ndim != 2 or raw.dtype not in ("uint8", "uint16")):
+            raise ValueError("Expected uint8 or uint16 Bayer image")
+        work = buffers.ascontiguousarray(raw)
         wl = float(white_level)
 
         for step in self.raw_steps:
@@ -332,9 +359,12 @@ class IspPipeline:
         if self.black_level_pct > 0.0 and "black_level" not in self.raw_steps:
             work = _step_black_level(work, self, wl)
 
-        if work.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        if work.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
             max_v = 255.0 if wl <= 255.5 else 65535.0
-            work_dem = np.clip(np.rint(work), 0, int(max_v)).astype(np.uint8 if wl <= 255.5 else np.uint16)
+            if native_buffer:
+                work_dem = ops.scale_clamp(work, hi=max_v, dtype="uint8" if wl <= 255.5 else "uint16", strict=True)
+            else:
+                work_dem = buffers.clip(buffers.rint(work), 0, int(max_v)).astype(buffers.uint8 if wl <= 255.5 else buffers.uint16)
         else:
             work_dem = work
 
@@ -345,16 +375,29 @@ class IspPipeline:
 
         if self.raw_only:
             out_max = 65535.0 if self.out16 else 255.0
-            out_dtype = np.uint16 if self.out16 else np.uint8
-            scale = out_max / max(wl, 1.0)
-            out = np.clip(np.rint(rgb.astype(np.float32) * scale), 0, int(out_max)).astype(out_dtype)
+            out_dtype = buffers.uint16 if self.out16 else buffers.uint8
+            if native_buffer:
+                table = _raw_table(rgb.dtype, out_dtype, wl)
+                dest = workspace.get_out(rgb.shape, out_dtype) if workspace is not None else None
+                out = ops.apply_lut(rgb, table, out=dest, strict=True)
+            else:
+                scale = out_max / max(wl, 1.0)
+                out = buffers.clip(buffers.rint(rgb.astype(buffers.float32) * scale), 0, int(out_max)).astype(out_dtype)
             if self.ring_mask is not None and "mask_ring" in self.post_steps:
                 out = _step_mask_ring(out, self)
             if "flip" in self.post_steps:
                 out = _step_flip(out, self)
             return out
 
-        ccm_arr = np.asarray(self.ccm, dtype=np.float32).reshape(3, 3)
+        if native_buffer:
+            matrix = tuple(self.ccm)
+            if len(matrix) == 9:
+                matrix = tuple(matrix[i:i + 3] for i in range(0, 9, 3))
+            ccm_arr = buffers.ascontiguousarray(matrix, dtype=buffers.float32)
+            if ccm_arr.shape != (3, 3):
+                raise ValueError("Expected 3x3 CCM")
+        else:
+            ccm_arr = buffers.asarray(self.ccm, dtype=buffers.float32).reshape(3, 3)
         if isinstance(self.awb, (tuple, list)):
             gains_in = tuple(float(v) for v in self.awb[:3])
         elif self.awb in (None, "off", "none"):
@@ -362,12 +405,12 @@ class IspPipeline:
         else:
             gains_in = None
 
-        if rgb.dtype == np.dtype("uint16") and self.linear_hook is None and not self.do_neutralize_clipped:
+        if rgb.dtype == buffers.dtype("uint16") and self.linear_hook is None and not self.do_neutralize_clipped:
             rgb_in = rgb
         else:
-            rgb_in = np.ascontiguousarray(rgb, dtype=np.float32)
+            rgb_in = buffers.ascontiguousarray(rgb, dtype=buffers.float32)
             if self.linear_hook is not None:
-                rgb_in = np.ascontiguousarray(self.linear_hook(rgb_in), dtype=np.float32)
+                rgb_in = buffers.ascontiguousarray(self.linear_hook(rgb_in), dtype=buffers.float32)
 
         wb_lift = ops.auto_wb_lift(
             rgb_in, ccm_arr, wl,
@@ -386,8 +429,8 @@ class IspPipeline:
             ops.neutralize_clipped(rgb_in, wl, gains, green_frac=float(self.green_clip_frac))
 
         lift_val = float(self.lift) if self.lift is not None else float(auto_lift)
-        lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16)
-        out_dtype = np.uint16 if self.out16 else np.uint8
+        lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16, native_buffer=native_buffer)
+        out_dtype = buffers.uint16 if self.out16 else buffers.uint8
         out_buf = workspace.get_out(rgb_in.shape, out_dtype) if workspace is not None else None
         out = ops.finish_still_rgb(
             rgb_in, gains, ccm_arr, lift_val, lut=lut, white_level=wl,
@@ -398,7 +441,7 @@ class IspPipeline:
             raise RuntimeError("mars_isp.finish_still_rgb unavailable")
 
         if self.post_hook is not None:
-            out = np.ascontiguousarray(self.post_hook(out))
+            out = buffers.ascontiguousarray(self.post_hook(out))
 
         idx = 0
         steps = self.post_steps

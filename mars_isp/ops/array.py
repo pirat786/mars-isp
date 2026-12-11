@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from typing import TYPE_CHECKING, Sequence
 
+from mars_isp._buffers import storage
 from mars_isp._ffi import (
     _C_FLOAT,
     _C_INT,
@@ -21,11 +22,11 @@ _SUPPORTED_DTYPES = ("uint8", "uint16", "float32")
 
 
 def _require_array(arr: np.ndarray, *, dtypes: tuple[str, ...] = _SUPPORTED_DTYPES):
-    import numpy as np
+    buffers = storage(arr)
 
     if arr is None or arr.dtype.name not in dtypes or arr.size == 0:
         return None
-    return np.require(arr, requirements=["C", "A"])
+    return buffers.require(arr, requirements=["C", "A"])
 
 
 def absdiff(
@@ -99,7 +100,7 @@ def scale_clamp(
     strict: bool = False,
 ) -> np.ndarray | None:
     """Compute fused ``clamp(src * gain + bias, lo, hi)`` with optional dtype cast in Rust."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_scale_clamp_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_SIZE))
     if fn is None:
@@ -111,7 +112,7 @@ def scale_clamp(
         if strict:
             raise ValueError("Expected non-empty uint8/uint16/float32 array")
         return None
-    out_dt = np.dtype(dtype) if dtype is not None else s.dtype
+    out_dt = buffers.dtype(dtype) if dtype is not None else s.dtype
     if out_dt.name not in _SUPPORTED_DTYPES:
         raise ValueError(f"Unsupported output dtype: {out_dt}")
     out_buf = _alloc_out_buf(out, s.shape, out_dt, s)
@@ -153,8 +154,6 @@ def apply_lut(
 
 def median_mad(src: np.ndarray, *, strict: bool = False) -> tuple[float, float] | None:
     """Compute ``(median, MAD)`` of a ``float32`` array via Rust ``select_nth_unstable``."""
-    import numpy as np
-
     fn = _isp_function("mars_isp_median_mad_f32_v1", (_C_PTR, _C_SIZE, ctypes.POINTER(_C_FLOAT), ctypes.POINTER(_C_FLOAT)))
     if fn is None:
         if strict:
@@ -177,7 +176,7 @@ def median_mad(src: np.ndarray, *, strict: bool = False) -> tuple[float, float] 
 
 def split_channels(src: np.ndarray, *, strict: bool = False) -> tuple[np.ndarray, ...] | None:
     """Split ``(H, W, 3|4)`` array into 3 or 4 contiguous ``(H, W)`` planes in Rust."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_split_channels_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE))
     if fn is None:
@@ -190,7 +189,7 @@ def split_channels(src: np.ndarray, *, strict: bool = False) -> tuple[np.ndarray
             raise ValueError("Expected (H, W, 3|4) uint8/uint16/float32 array")
         return None
     h, w, ch = s.shape
-    planes = tuple(np.empty((h, w), dtype=s.dtype) for _ in range(ch))
+    planes = tuple(buffers.empty((h, w), dtype=s.dtype) for _ in range(ch))
     ptrs = (_C_PTR * ch)(*(p.ctypes.data for p in planes))
     rc = fn(s.ctypes.data, ptrs, h * w, ch, int(s.itemsize))
     if rc != 0:
@@ -255,7 +254,7 @@ def minmax(src: np.ndarray, *, strict: bool = False) -> tuple[float, float] | No
 
 def histogram(src: np.ndarray, *, strict: bool = False) -> np.ndarray | None:
     """Compute ``uint32`` histogram (256 bins for uint8, 65536 bins for uint16) in Rust."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_histogram_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE))
     if fn is None:
@@ -268,7 +267,7 @@ def histogram(src: np.ndarray, *, strict: bool = False) -> np.ndarray | None:
             raise ValueError("Expected non-empty uint8 or uint16 array")
         return None
     n_bins = 256 if s.itemsize == 1 else 65536
-    out = np.empty(n_bins, dtype=np.uint32)
+    out = buffers.empty(n_bins, dtype=buffers.uint32)
     rc = fn(s.ctypes.data, s.size, int(s.itemsize), out.ctypes.data, n_bins)
     if rc != 0:
         if strict:

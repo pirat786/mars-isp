@@ -7,6 +7,8 @@ import sys
 import threading
 from typing import TYPE_CHECKING, Any
 
+from mars_isp._buffers import storage, default_storage
+from mars_isp.image import Image
 from mars_isp._ffi import (
     _C_FLOAT,
     _C_INT,
@@ -88,23 +90,23 @@ def finish_still_rgb(
     out: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Fused linear WB -> optional radial shade -> CCM (highlight protection) -> lift -> sRGB LUT."""
-    import numpy as np
+    buffers = storage(rgb)
 
     if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
     if lut is None:
-        lut = srgb_lut(white_level, gamma=gamma, shoulder=shoulder)
-    lut_arr = np.require(lut, requirements=["C", "A"])
-    if lut_arr.ndim != 1 or lut_arr.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        lut = srgb_lut(white_level, gamma=gamma, shoulder=shoulder, native_buffer=isinstance(rgb, Image))
+    lut_arr = buffers.require(lut, requirements=["C", "A"])
+    if lut_arr.ndim != 1 or lut_arr.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
         return None
-    gains_arr = np.ascontiguousarray(gains, dtype=np.float32)
-    mat_arr = np.ascontiguousarray(matrix, dtype=np.float32)
+    gains_arr = buffers.ascontiguousarray(gains, dtype=buffers.float32)
+    mat_arr = buffers.ascontiguousarray(matrix, dtype=buffers.float32)
     if gains_arr.shape != (3,) or mat_arr.shape != (3, 3):
         return None
     h, w = rgb.shape[:2]
-    out = _alloc_out_buf(out, (h, w, 3), lut_arr.dtype)
+    out = _alloc_out_buf(out, (h, w, 3), lut_arr.dtype, rgb, lut_arr)
 
-    if rgb.dtype == np.dtype("uint16"):
+    if rgb.dtype == buffers.dtype("uint16"):
         fn_u16 = _isp_function(
             "mars_isp_still_finish_u16_v1",
             (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE),
@@ -112,10 +114,10 @@ def finish_still_rgb(
         if fn_u16 is not None:
             shade_arr = None
             if shade is not None:
-                shade_arr = np.ascontiguousarray(shade, dtype=np.float32)
+                shade_arr = buffers.ascontiguousarray(shade, dtype=buffers.float32)
                 if shade_arr.shape != (7,):
                     return None
-            src_u16 = np.require(rgb, dtype=np.uint16, requirements=["C", "A"])
+            src_u16 = buffers.require(rgb, dtype=buffers.uint16, requirements=["C", "A"])
             status = fn_u16(
                 src_u16.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, mat_arr.ctypes.data,
                 int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
@@ -130,10 +132,10 @@ def finish_still_rgb(
     )
     if fn_v3 is None:
         return None
-    src = np.require(rgb, dtype=np.float32, requirements=["C", "A"])
+    src = buffers.require(rgb, dtype=buffers.float32, requirements=["C", "A"])
     shade_arr = None
     if shade is not None:
-        shade_arr = np.ascontiguousarray(shade, dtype=np.float32)
+        shade_arr = buffers.ascontiguousarray(shade, dtype=buffers.float32)
         if shade_arr.shape != (7,):
             return None
     status = fn_v3(
@@ -202,8 +204,6 @@ def denoise_chroma(
     out: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Denoise chroma on uint8/uint16 RGB preserving luminance, or return None if unavailable."""
-    import numpy as np
-
     src = _require_rgb3d(rgb)
     if src is None:
         return None
@@ -305,25 +305,25 @@ def mask_ring(rgb: np.ndarray, cx: float, cy: float, core_mask: float = 0.0, rim
 
 
 @lru_cache(maxsize=64)
-def _srgb_lut_cached(n: int, g_key: float, sh_key: float, out16: bool) -> np.ndarray:
-    import numpy as np
+def _srgb_lut_cached(n: int, g_key: float, sh_key: float, out16: bool, native_buffer: bool | None) -> np.ndarray:
+    buffers = default_storage(native_buffer)
 
-    dtype = np.uint16 if out16 else np.uint8
+    dtype = buffers.uint16 if out16 else buffers.uint8
     native = _isp_function("mars_isp_srgb_lut_v1", (_C_PTR, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE))
     if native is None:
         raise RuntimeError("mars_isp_srgb_lut_v1 unavailable")
-    out = np.empty(n, dtype=dtype)
+    out = buffers.empty(n, dtype=dtype)
     if native(out.ctypes.data, n, g_key, sh_key, out.itemsize) != 0:
         raise RuntimeError("mars_isp_srgb_lut_v1 failed")
     return out
 
 
-def srgb_lut(white_level: float = 255.0, *, gamma: float = 1.0, shoulder: float = 0.0, out16: bool = False) -> np.ndarray:
+def srgb_lut(white_level: float = 255.0, *, gamma: float = 1.0, shoulder: float = 0.0, out16: bool = False, native_buffer: bool | None = None) -> np.ndarray:
     """Build (and cache) an sRGB tone LUT with optional extra shadow gamma and Reinhard shoulder."""
     n = max(int(round(float(white_level))), 1) + 1
     g = round(float(gamma), 4)
     sh = round(max(0.0, float(shoulder)), 4)
-    return _srgb_lut_cached(n, g, sh, bool(out16))
+    return _srgb_lut_cached(n, g, sh, bool(out16), native_buffer)
 
 
 @lru_cache(maxsize=32)
@@ -358,8 +358,6 @@ def apply_preview(src, dst, matrix, gains, *, lift=1.0, gamma=1.0, curve=None, c
 
 def flip_rgb(frame: np.ndarray, *, hflip: bool = False, vflip: bool = False, out: np.ndarray | None = None) -> np.ndarray | None:
     """Flip a contiguous RGB8/RGB16 frame in Rust, returning a new array (or ``out``) or None if unavailable."""
-    import numpy as np
-
     if not hflip and not vflip:
         return frame
     fn = _isp_function("mars_isp_flip_rgb_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_INT, _C_INT, _C_SIZE))
@@ -392,15 +390,15 @@ def auto_wb_lift(
     target_samples: int = 80_000,
 ) -> tuple[tuple[float, float, float], float] | None:
     """Compute gray-world WB gains (if gains is None) and dim-lift gain over the given ring/region."""
-    import numpy as np
+    buffers = storage(rgb)
 
     if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         return None
-    mat_arr = np.ascontiguousarray(matrix, dtype=np.float32)
+    mat_arr = buffers.ascontiguousarray(matrix, dtype=buffers.float32)
     if mat_arr.shape != (3, 3):
         return None
     compute_wb = gains is None
-    g_arr = np.array(gains if gains is not None else (1.0, 1.0, 1.0), dtype=np.float32)
+    g_arr = buffers.array(gains if gains is not None else (1.0, 1.0, 1.0), dtype=buffers.float32)
     if g_arr.shape != (3,):
         return None
     lift_val = _C_FLOAT(1.0)
@@ -414,18 +412,18 @@ def auto_wb_lift(
     v_cfg_args = (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_PTR, _C_PTR, _C_PTR)
     v_flat_args = (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR)
     candidates = (
-        [("mars_isp_auto_wb_lift_u16_v2", v_cfg_args, np.uint16, True),
-         ("mars_isp_auto_wb_lift_u16_v1", v_flat_args, np.uint16, False)]
-        if rgb.dtype == np.dtype("uint16") else []
+        [("mars_isp_auto_wb_lift_u16_v2", v_cfg_args, buffers.uint16, True),
+         ("mars_isp_auto_wb_lift_u16_v1", v_flat_args, buffers.uint16, False)]
+        if rgb.dtype == buffers.dtype("uint16") else []
     ) + [
-        ("mars_isp_auto_wb_lift_v3", v_cfg_args, np.float32, True),
-        ("mars_isp_auto_wb_lift_v2", v_flat_args, np.float32, False),
+        ("mars_isp_auto_wb_lift_v3", v_cfg_args, buffers.float32, True),
+        ("mars_isp_auto_wb_lift_v2", v_flat_args, buffers.float32, False),
     ]
     for sym, argtypes, dtype, use_cfg in candidates:
         fn = _isp_function(sym, argtypes)
         if fn is None:
             continue
-        src = np.require(rgb, dtype=dtype, requirements=["C", "A"])
+        src = buffers.require(rgb, dtype=dtype, requirements=["C", "A"])
         mid_args = (ctypes.byref(cfg),) if use_cfg else (float(ring[0]), float(ring[1]), float(chroma_max), float(target_med))
         rc = fn(
             src.ctypes.data, w, h, mat_arr.ctypes.data, int(bool(use_ccm)),
@@ -440,12 +438,12 @@ def auto_wb_lift(
 
 def neutralize_clipped(rgb: np.ndarray, white_level: float, gains: Any, *, green_frac: float = 0.98) -> np.ndarray | None:
     """Neutralize sensor-clipped pixels (green >= ``green_frac * white_level``) in-place on uint16/float32 RGB."""
-    import numpy as np
+    buffers = storage(rgb)
 
     buf = _require_rgb3d(rgb, dtypes=("uint16", "float32"), writeable=True)
     if buf is None:
         return None
-    g_arr = np.ascontiguousarray(gains, dtype=np.float32)
+    g_arr = buffers.ascontiguousarray(gains, dtype=buffers.float32)
     if g_arr.shape != (3,):
         return None
     h, w = buf.shape[:2]
@@ -666,7 +664,7 @@ _CONVERT_MODES = {
 
 def convert(src: np.ndarray, mode: str, *, out: np.ndarray | None = None, strict: bool = False) -> np.ndarray | None:
     """Convert pixel format in Rust: ``swap_rb``/``rgb_to_bgr``, ``rgba_to_rgb``, ``rgb_to_rgba``, ``rgb_to_gray``, ``gray_to_rgb``, ``u16_to_u8``, ``u8_to_u16``."""
-    import numpy as np
+    buffers = storage(src)
 
     mode_id = _CONVERT_MODES.get(mode)
     if mode_id is None:
@@ -682,8 +680,8 @@ def convert(src: np.ndarray, mode: str, *, out: np.ndarray | None = None, strict
         return None
     sh, sw = src.shape[:2]
     ch = 1 if src.ndim == 2 else src.shape[2]
-    src_c = np.require(src, requirements=["C", "A"])
-    out_dtype = np.uint8 if mode_id == 5 else (np.uint16 if mode_id == 6 else src_c.dtype)
+    src_c = buffers.require(src, requirements=["C", "A"])
+    out_dtype = buffers.uint8 if mode_id == 5 else (buffers.uint16 if mode_id == 6 else src_c.dtype)
     dst_ch = 3 if mode_id in (1, 4) else (4 if mode_id == 2 else (1 if mode_id == 3 else ch))
     out_shape = (sh, sw) if (mode_id == 3 or (src.ndim == 2 and dst_ch == 1)) else (sh, sw, dst_ch)
     out_buf = _alloc_out_buf(out, out_shape, out_dtype, src_c)
@@ -697,7 +695,7 @@ def convert(src: np.ndarray, mode: str, *, out: np.ndarray | None = None, strict
 
 def invert(src: np.ndarray, *, out: np.ndarray | None = None, strict: bool = False) -> np.ndarray | None:
     """Invert a uint8/uint16 image (``max_val - x``) in Rust."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_invert_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE))
     if fn is None:
@@ -708,7 +706,7 @@ def invert(src: np.ndarray, *, out: np.ndarray | None = None, strict: bool = Fal
         if strict:
             raise ValueError("Expected non-empty uint8 or uint16 array")
         return None
-    src_c = np.require(src, requirements=["C", "A"])
+    src_c = buffers.require(src, requirements=["C", "A"])
     out_buf = _alloc_out_buf(out, src_c.shape, src_c.dtype, src_c)
     rc = fn(src_c.ctypes.data, out_buf.ctypes.data, src_c.size, int(src_c.itemsize))
     if rc != 0:
@@ -719,7 +717,7 @@ def invert(src: np.ndarray, *, out: np.ndarray | None = None, strict: bool = Fal
 
 
 def _hist_op_common(symbol: str, src: np.ndarray, out: np.ndarray | None, argtypes: tuple, extra_args: tuple, *, strict: bool):
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function(symbol, argtypes)
     if fn is None:
@@ -736,7 +734,7 @@ def _hist_op_common(symbol: str, src: np.ndarray, out: np.ndarray | None, argtyp
         if strict:
             raise ValueError(f"Unsupported channel count {ch}")
         return None
-    src_c = np.require(src, requirements=["C", "A"])
+    src_c = buffers.require(src, requirements=["C", "A"])
     out_buf = _alloc_out_buf(out, src_c.shape, src_c.dtype, src_c)
     rc = fn(src_c.ctypes.data, out_buf.ctypes.data, sw, sh, ch, int(src_c.itemsize), *extra_args)
     if rc != 0:

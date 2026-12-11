@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from typing import TYPE_CHECKING
 
+from mars_isp._buffers import storage
 from mars_isp._ffi import (
     _C_FLOAT,
     _C_INT,
@@ -55,15 +56,15 @@ def sobel(
     out_gy: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """3x3 Sobel gradients (gx, gy as float32) on a 2D uint8, uint16, or float32 plane."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_sobel_v1", (_C_PTR, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE))
     req = _require_c_array(src, allowed_ch=()) if fn is not None else None
     if req is None:
         return None
     src_c, (h, w, _, _) = req
-    out_gx = _alloc_out_buf(out_gx, (h, w), np.dtype("float32"), src_c)
-    out_gy = _alloc_out_buf(out_gy, (h, w), np.dtype("float32"), src_c, out_gx)
+    out_gx = _alloc_out_buf(out_gx, (h, w), buffers.dtype("float32"), src_c)
+    out_gy = _alloc_out_buf(out_gy, (h, w), buffers.dtype("float32"), src_c, out_gx)
     return (out_gx, out_gy) if fn(src_c.ctypes.data, out_gx.ctypes.data, out_gy.ctypes.data, w, h, int(src_c.itemsize)) == 0 else None
 
 
@@ -95,14 +96,14 @@ def richardson_lucy(
     out: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Richardson-Lucy deconvolution with symmetric Gaussian PSF on a 2D float32 plane."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_richardson_lucy_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE))
     if fn is None or src is None or src.ndim != 2:
         return None
     h, w = src.shape
-    src_f = np.require(src, dtype=np.float32, requirements=["C", "A"])
-    out = _alloc_out_buf(out, (h, w), np.dtype("float32"), src_f)
+    src_f = buffers.require(src, dtype=buffers.float32, requirements=["C", "A"])
+    out = _alloc_out_buf(out, (h, w), buffers.dtype("float32"), src_f)
     if fn(src_f.ctypes.data, out.ctypes.data, w, h, float(sigma), max(0, int(iterations))) != 0:
         return None
     return out
@@ -130,7 +131,7 @@ def temporal_denoise_bgra(
     motion_threshold: int = 10,
 ) -> np.ndarray | None:
     """Temporal EMA denoiser for ``(H, W, 4)`` BGRA/RGB32 uint8 frames with 4x4 motion mask."""
-    import numpy as np
+    buffers = storage(cur)
 
     fn = _isp_function(
         "mars_isp_temporal_denoise_bgra_v1",
@@ -140,12 +141,12 @@ def temporal_denoise_bgra(
         return None
     if cur.ndim != 3 or cur.shape[2] != 4 or prev.shape != cur.shape:
         return None
-    if cur.dtype != np.dtype("uint8") or prev.dtype != np.dtype("uint8"):
+    if cur.dtype != buffers.dtype("uint8") or prev.dtype != buffers.dtype("uint8"):
         return None
     h, w, _ = cur.shape
-    cur_c = np.require(cur, requirements=["C", "A"])
-    prev_c = np.require(prev, requirements=["C", "A"])
-    out = _alloc_out_buf(out, cur.shape, np.dtype("uint8"), cur_c, prev_c)
+    cur_c = buffers.require(cur, requirements=["C", "A"])
+    prev_c = buffers.require(prev, requirements=["C", "A"])
+    out = _alloc_out_buf(out, cur.shape, buffers.dtype("uint8"), cur_c, prev_c)
     thr = max(0, min(255, int(motion_threshold)))
     if fn(cur_c.ctypes.data, prev_c.ctypes.data, out.ctypes.data, w, h, float(alpha), thr) != 0:
         return None
@@ -189,7 +190,7 @@ def _laplacian_impl(
     alloc_out: bool = False,
     strict: bool = False,
 ):
-    import numpy as np
+    buffers = storage(src)
 
     sym = "mars_isp_laplacian_v1"
     fn = _require_fn(sym, (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, ctypes.POINTER(ctypes.c_double)), strict=strict)
@@ -201,7 +202,7 @@ def _laplacian_impl(
             raise ValueError("Expected 2D uint8/uint16/float32 grayscale array")
         return None
     s, sw, sh, _ = parsed
-    out_buf = _alloc_out_buf(out, (sh, sw), np.float32, s) if alloc_out else None
+    out_buf = _alloc_out_buf(out, (sh, sw), buffers.float32, s) if alloc_out else None
     var = ctypes.c_double(0.0)
     if not _call_checked(
         fn, sym, s.ctypes.data, out_buf.ctypes.data if out_buf is not None else None,
@@ -234,7 +235,7 @@ def filter2d(
     strict: bool = False,
 ) -> np.ndarray | None:
     """Convolve 2D/3D (1/3/4ch) uint8/uint16/float32 image with an odd ``kh x kw`` (1..7) float32 kernel."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_filter2d_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE))
     if fn is None:
@@ -246,7 +247,7 @@ def filter2d(
         if strict:
             raise ValueError("Expected 2D/3D (1/3/4ch) uint8/uint16/float32 array")
         return None
-    k = np.require(kernel, dtype=np.float32, requirements=["C", "A"])
+    k = buffers.ascontiguousarray(kernel, dtype=buffers.float32)
     if k.ndim != 2 or k.shape[0] not in (1, 3, 5, 7) or k.shape[1] not in (1, 3, 5, 7):
         raise ValueError("kernel must be 2D with odd dimensions up to 7x7")
     s, sw, sh, ch = parsed

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import ctypes
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from mars_isp._buffers import storage, default_storage
 from mars_isp._ffi import (
     _C_FLOAT,
     _C_PTR,
@@ -56,10 +57,10 @@ def demosaic(raw: np.ndarray, pattern: str, *, out: np.ndarray | None = None, me
 
     method: ``"ea"`` (3x3 edge-aware), ``"malvar5x5"`` (5x5 HQ), ``"rcd"``, or ``"ahd"``.
     """
-    import numpy as np
+    buffers = storage(raw)
 
     code = _bayer_pattern_id(pattern)
-    if code is None or raw.ndim != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    if code is None or raw.ndim != 2 or raw.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
         raise ValueError("Expected a uint8 or uint16 Bayer plane and an RGGB/BGGR/GRBG/GBRG pattern")
     shape = (*raw.shape, 3)
     _check_bayer_out(raw, out, shape)
@@ -70,41 +71,47 @@ def demosaic(raw: np.ndarray, pattern: str, *, out: np.ndarray | None = None, me
     if native is None:
         return None
     if out is None:
-        out = np.empty(shape, dtype=raw.dtype)
+        out = buffers.empty(shape, dtype=raw.dtype)
     if not raw.size:
         return out
-    raw_c = np.require(raw, requirements=["C", "A"])
+    raw_c = buffers.require(raw, requirements=["C", "A"])
     height, width = raw_c.shape
     if native(raw_c.ctypes.data, out.ctypes.data, width, height, code, raw_c.itemsize) != 0:
         raise ValueError("Invalid Bayer frame dimensions")
     return out
 
 
-def unpack_mono10(data: Any, width: int, height: int, padding: int = 0) -> np.ndarray | None:
+def unpack_mono10(data: Any, width: int, height: int, padding: int = 0, *, as_image: bool | None = None) -> np.ndarray | None:
     """Decode 4-pixel/5-byte Mars Bayer10 rows to uint16, or return None if unavailable."""
-    import numpy as np
+    buffers = default_storage(as_image)
 
     if width <= 0 or width % 4 or height <= 0 or padding < 0:
         raise ValueError("Expected positive image dimensions, width divisible by four, and nonnegative padding")
     stride = width // 4 * 5 + padding
-    raw = np.frombuffer(data, dtype=np.uint8)
-    if raw.size < stride * height:
+    raw = memoryview(data).cast("B")
+    if raw.nbytes < stride * height:
         raise ValueError("Incomplete packed Bayer10 buffer")
     native = _isp_function("mars_isp_unpack_mono10_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE))
     if native is None:
         return None
-    out = np.empty((height, width), dtype=np.uint16)
-    if native(raw.ctypes.data, out.ctypes.data, width, height, stride) != 0:
+    out = buffers.empty((height, width), dtype=buffers.uint16)
+    if isinstance(data, bytes):
+        ptr = data
+    elif raw.readonly:
+        ptr = raw.tobytes()
+    else:
+        ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(raw))
+    if native(ptr, out.ctypes.data, width, height, stride) != 0:
         raise ValueError("Invalid packed Bayer10 buffer")
     return out
 
 
 def bayer_cells(raw: np.ndarray, pattern: str, cell_step: int = 1, *, out: np.ndarray | None = None) -> np.ndarray | None:
     """Downsample 2x2 Bayer cells to RGB with step ``cell_step``, or return None if unavailable."""
-    import numpy as np
+    buffers = storage(raw)
 
     code = _bayer_pattern_id(pattern)
-    if code is None or raw.ndim != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    if code is None or raw.ndim != 2 or raw.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
         raise ValueError("Expected a uint8 or uint16 Bayer plane and an RGGB/BGGR/GRBG/GBRG pattern")
     h, w = raw.shape
     even_h, even_w = h & ~1, w & ~1
@@ -119,8 +126,8 @@ def bayer_cells(raw: np.ndarray, pattern: str, cell_step: int = 1, *, out: np.nd
     if native is None:
         return None
     if out is None:
-        out = np.empty(shape, dtype=raw.dtype)
-    raw_c = np.require(raw, requirements=["C", "A"])
+        out = buffers.empty(shape, dtype=raw.dtype)
+    raw_c = buffers.require(raw, requirements=["C", "A"])
     if native(raw_c.ctypes.data, out.ctypes.data, w, h, code, step, raw_c.itemsize) != 0:
         raise ValueError("Invalid Bayer frame dimensions")
     return out
@@ -137,35 +144,35 @@ def correct_defect_pixels(
     out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int] | None:
     """Correct hot/cold and static defect pixels on a 2D Bayer plane, returning (array, n_fixed) or None."""
-    import numpy as np
+    buffers = storage(plane)
 
     if plane is None or getattr(plane, "ndim", 0) != 2:
         return None
-    use_u16_out = plane.dtype == np.uint16 and (keep_u16 or (out is not None and out.dtype == np.uint16))
-    use_u16_in = plane.dtype == np.uint16
+    use_u16_out = plane.dtype == buffers.uint16 and (keep_u16 or (out is not None and out.dtype == buffers.uint16))
+    use_u16_in = plane.dtype == buffers.uint16
     if use_u16_out:
         fn_name = "mars_isp_dpc_u16_v1"
-        target_dtype = np.dtype("uint16")
+        target_dtype = buffers.dtype("uint16")
     elif use_u16_in:
         fn_name = "mars_isp_dpc_u16_to_f32_v1"
-        target_dtype = np.dtype("float32")
+        target_dtype = buffers.dtype("float32")
     else:
         fn_name = "mars_isp_dpc_v1"
-        target_dtype = np.dtype("float32")
+        target_dtype = buffers.dtype("float32")
     native = _isp_function(
         fn_name,
         (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
     )
     if native is None and use_u16_out:
         fn_name = "mars_isp_dpc_u16_to_f32_v1"
-        target_dtype = np.dtype("float32")
+        target_dtype = buffers.dtype("float32")
         native = _isp_function(
             fn_name,
             (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
         )
     if native is None:
         return None
-    src = np.require(plane, dtype=np.uint16 if use_u16_in else np.float32, requirements=["C", "A"])
+    src = buffers.require(plane, dtype=buffers.uint16 if use_u16_in else buffers.float32, requirements=["C", "A"])
     h, w = src.shape
     if h == 0 or w == 0:
         return src.copy(), 0
@@ -174,8 +181,8 @@ def correct_defect_pixels(
     dcount = 0
     if defect_map is not None:
         ys, xs = defect_map
-        dys = np.ascontiguousarray(ys, dtype=np.int32)
-        dxs = np.ascontiguousarray(xs, dtype=np.int32)
+        dys = buffers.ascontiguousarray(ys, dtype=buffers.int32)
+        dxs = buffers.ascontiguousarray(xs, dtype=buffers.int32)
         dcount = min(int(dys.size), int(dxs.size))
         if dcount > 0:
             dys_ptr = dys.ctypes.data
@@ -213,12 +220,12 @@ def denoise_bayer(raw: np.ndarray, strength: float = 1.0, white_level: float = 1
 
 def lsc_mesh(buf: np.ndarray, mesh: Any) -> np.ndarray | None:
     """Apply 2D per-channel LSC gain mesh [mesh_h, mesh_w, 3|4] in-place on Bayer or RGB."""
-    import numpy as np
+    buffers = storage(buf)
 
     fn = _isp_function("mars_isp_lsc_mesh_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE))
     if fn is None or buf is None or mesh is None or not buf.flags.c_contiguous or not buf.flags.aligned or not buf.flags.writeable:
         return None
-    m = np.ascontiguousarray(mesh, dtype=np.float32)
+    m = buffers.ascontiguousarray(mesh, dtype=buffers.float32)
     if m.ndim != 3 or m.shape[2] not in (3, 4):
         return None
     if buf.ndim == 2 and m.shape[2] == 4:
@@ -240,9 +247,9 @@ def frame_stats(
     step: int = 0,
 ) -> dict[str, float] | None:
     """Compute single-pass frame stats (min, max, mean, clipped_pct, focus) on 2D/3D uint8/uint16."""
-    import numpy as np
+    buffers = storage(buf)
 
-    if buf is None or buf.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    if buf is None or buf.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
         return None
     if buf.ndim == 2:
         h, w = buf.shape
@@ -251,8 +258,8 @@ def frame_stats(
         h, w, ch = buf.shape
     else:
         return None
-    src = np.require(buf, requirements=["C", "A"])
-    wl = float(white_level) if white_level is not None else (255.0 if src.dtype == np.dtype("uint8") else 1023.0)
+    src = buffers.require(buf, requirements=["C", "A"])
+    wl = float(white_level) if white_level is not None else (255.0 if src.dtype == buffers.dtype("uint8") else 1023.0)
     out = (_C_FLOAT * 5)()
     fn_v2 = _isp_function("mars_isp_frame_stats_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_PTR))
     if fn_v2 is not None:
@@ -281,20 +288,20 @@ def estimate_cfa_black(
     percentile: float = 0.05,
 ) -> tuple[float, float, float, float] | None:
     """Estimate 4 CFA channel black levels ``(R, Gr, Gb, B)`` from the dark outer rim (or full frame if ``rim_frac <= 0``)."""
-    import numpy as np
+    buffers = storage(raw)
 
     if raw is None or getattr(raw, "ndim", 0) != 2:
         return None
     pat_code = _bayer_pattern_id(str(pattern))
     if pat_code is None:
         return None
-    arr = np.asarray(raw)
-    dtype_map = {np.dtype("uint8"): 0, np.dtype("uint16"): 1, np.dtype("float32"): 2}
+    arr = buffers.ascontiguousarray(raw)
+    dtype_map = {buffers.dtype("uint8"): 0, buffers.dtype("uint16"): 1, buffers.dtype("float32"): 2}
     dtype_code = dtype_map.get(arr.dtype)
     if dtype_code is None:
-        arr = arr.astype(np.float32, copy=False)
+        arr = arr.astype(buffers.float32, copy=False)
         dtype_code = 2
-    src_c = np.require(arr, requirements=["C", "A"])
+    src_c = buffers.require(arr, requirements=["C", "A"])
     h, w = src_c.shape
     out = (ctypes.c_float * 4)()
     fn_v2 = _isp_function(
