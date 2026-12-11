@@ -25,18 +25,19 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
   - **Configurable AWB, Defringe & Chroma NR** (`auto_wb_lift`, `neutralize_clipped`, `defringe`, `denoise_chroma`) — full C-ABI config structs (`DefringeConfig`, `ChromaDenoiseConfig`, `AutoWbConfig`)
   - **Declarative Pipeline & Presets** (`IspPipeline.standard()`, `IspPipeline.fisheye()`, `IspWorkspace`, `apply_step`)
   - **Packed 10-bit Bayer unpacking & 2×2 cell downsampling** (`unpack_mono10`, `bayer_cells`)
-- **Geometry, Optics & Spatial/Temporal Filters**:
-  - `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`
+- **Geometry, Optics, Stitching & Spatial/Temporal Filters**:
+  - `remap`, `resize` (exact Q12 fractional `INTER_AREA` & bilinear, 1/3/4 channels), `rotate` (1/3/4 channels), `polar_unwrap`, `align_sad`, `blend_feather`
+  - **Core & strip stitching** (`mars_isp.stitch`): `stitch_fixed`, `stitch_sad`, `stitch_placed`, `stitch_vertical_seam` (parallel DP minimum-error seam), `stitch_halves`, `stitch_halves_with_report`, `align_halves`, `estimate_halves_tilt`
   - **Fisheye & Borehole 360° map builders** (`build_fisheye_undistort_maps`, `build_borehole_unwrap_maps`, `build_borehole_wall_maps`)
   - `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`, `temporal_denoise_bgra`
 - **RAW Stacking, DNG, Encoding & Streaming**:
   - `RawStacker` (trimmed-mean), `write_dng` (scalar or 2×2 CFA `black_level`, `color_matrix`, `as_shot_neutral`, `camera_make`, `illuminant`, `orientation`)
-  - Cross-platform parallel Rust JPEG/PNG (`encode_jpeg`, `encode_png`, `encode_png16_gray`, `compress_strip_bgr`)
+  - Cross-platform parallel Rust JPEG/PNG (`encode_jpeg`, `save_jpeg`, `encode_png`, `save_png`, `encode_png16_gray`, `compress_strip_bgr`) with `Gray8`/`RGB8`/`RGBA8`/`RGB16`/`RGBA16`, adaptive PNG row filtering (`level >= 6`), multi-IDAT streaming, and `pHYs`/JFIF DPI metadata
   - `PlanePool` (reusable `uint8`/`uint16` 2D/3D buffers) and `LatestFramePipeline`
 - **USB3 Vision / GenICam Capture & Runtime Control**:
-  - Linux `libaravis-0.8` (`AravisBackend`, `AravisCamera`, `NativeBayerStream`) with 8/10/12-bit Bayer & `Mono8`/`Mono10`/`Mono12` formats + `reverse_x`/`reverse_y`
+  - Linux `libaravis-0.8` (`AravisBackend`, `AravisCamera`, `NativeBayerStream`) with 8/10/12-bit Bayer & `Mono8`/`Mono10`/`Mono12`, аnd `reverse_x`/`reverse_y`
   - Windows GenTL / Harvesters (`GentlAravis`, `discover_cti_files`, `register_cti_dirs`)
-  - Thread control (`set_num_threads`, `get_num_threads`, `MARS_ISP_THREADS`), runtime diagnostics (`info()`, `simd_caps()`, `__version__`), and PEP 561 typing (`py.typed`)
+  - Reusable Rust `WorkerPool` (zero per-call thread spawn overhead), thread control (`set_num_threads`, `get_num_threads`, `MARS_ISP_THREADS`), runtime diagnostics (`info()`, `simd_caps()`, `__version__`), `strict=True` error mode, and PEP 561 typing (`py.typed`)
 
 ---
 
@@ -74,25 +75,30 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 > - **Specialized kernels**: Fixed-size branchless sorting networks (8/9-element medians) and SIMD `fast_exp_neg` replace general-purpose OpenCV routines.
 > - **Zero Python/NumPy overhead** across multi-threaded row bands.
 
-#### 3. Pipeline, Zero-Alloc `uint16` & Geometry Benchmarks (`v0.8.3`, `tests/bench_mars_isp.py`, Desktop `x86_64`)
+#### 3. Pipeline, Zero-Alloc `uint16`, Geometry & 4K Encode Benchmarks (`v0.10.0`, `tests/bench_mars_isp.py`)
 
-Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`):
+Measured on `5472×3648` (`19.96 MP`) and `3840×2160` (`4K`), ABI v4 (`python tests/bench_mars_isp.py`):
 
-| Operation | Median | Min – Max | Notes |
-| :--- | :--- | :--- | :--- |
-| **`black_level` (`uint16`)** | **2.11 ms** | 1.95 – 2.84 ms | Native AVX2 + MT |
-| **`auto_wb_lift` (`uint16` zero-alloc vs `float32`)** | **0.68 ms** *(vs 0.83 ms)* | 0.64 – 1.06 ms | Direct `u16` path, no `f32` cast |
-| **`finish_still_rgb` (`uint16→uint8` vs `float32→uint8`)** | **14.28 ms** *(vs 40.87 ms)* | 14.00 – 14.53 ms | **2.86× faster**, fused WB + CCM + LUT |
-| **`IspPipeline.run` (`uint16` + `IspWorkspace`)** | **137.60 ms** | 129.00 – 138.34 ms | Full zero-alloc Bayer→sRGB pipeline |
-| **`frame_stats` (`uint16`)** | **1.88 ms** | 1.81 – 2.27 ms | Single-pass histogram / exposure stats |
-| **`remap` (`uint8`, fast Q8)** | **34.25 ms** | 32.28 – 35.10 ms | Fixed-point Q8 bilinear warp |
-| **`polar_unwrap` (`4096×1400` `uint8`, fast Q8)** | **14.73 ms** | 14.57 – 16.86 ms | Borehole 360° fisheye unwrap |
-| **`resize` (`20 MP → 1080p` `uint8`)** | **5.78 ms** | 5.76 – 5.96 ms | Parallel SIMD bilinear downsample |
+| Operation | Desktop (`x86_64` AVX2) | Mini-PC (`x86_64` AVX2) | RPi (`aarch64` NEON) | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **`black_level` (`20 MP u16`)** | **1.90 ms** | **5.64 ms** | **13.07 ms** | Native AVX2 / NEON + WorkerPool |
+| **`auto_wb_lift` (`20 MP u16`)** | **0.71 ms** | **1.57 ms** | **2.49 ms** | Direct `u16` path, no `f32` cast |
+| **`finish_still_rgb` (`20 MP u16→u8`)** | **10.39 ms** | **22.80 ms** | **40.04 ms** | Fused WB + CCM + LUT |
+| **`IspPipeline.run` (`20 MP noise + ws`)** | **67.34 ms** | **164.11 ms** | **313.26 ms** | Full zero-alloc Bayer→sRGB pipeline |
+| **`IspPipeline.run` (`20 MP realistic + ws`)** | **45.41 ms** | **106.54 ms** | **215.56 ms** | Gradients + edges + 0.1% hot pixels |
+| **`dpc` (`20 MP u16`, 0.1% hot)** | **4.27 ms** | **7.72 ms** | **14.43 ms** | Pure `u16` SIMD + branchless `median9_u16` |
+| **`frame_stats` (`20 MP u16`)** | **1.80 ms** | **6.33 ms** | **7.49 ms** | Single-pass histogram / exposure stats |
+| **`remap` (`20 MP u8`, fast Q8)** | **30.73 ms** | **79.60 ms** | **93.13 ms** | Fixed-point Q8 bilinear warp |
+| **`polar_unwrap` (`4096×1400 u8`, Q8)** | **15.56 ms** | **33.39 ms** | **141.38 ms** | Borehole 360° fisheye unwrap |
+| **`resize` (`20 MP → 1080p u8`, Q12 `area`)** | **6.25 ms** | **21.06 ms** | **23.28 ms** | Exact fractional Q12 `INTER_AREA` |
+| **`encode_png` (`4K realistic`, `lvl=1` / `lvl=9`)** | **9.65 / 24.90 ms** | **20.16 / 70.72 ms** | **37.66 / 57.88 ms** | Adaptive `lvl=9` shrinks `2.42 MB → 0.04 MB` |
+| **`encode_png` (`4K noise`, `lvl=1` / `lvl=9`)** | **55.38 / 95.01 ms** | **107.29 / 212.03 ms** | **151.20 / 252.62 ms** | Multi-IDAT parallel deflate |
+| **`encode_jpeg` (`4K noise`, `q=85`)** | **23.54 ms** | **50.08 ms** | **59.42 ms** | Parallel DRI/RST baseline JPEG |
 
 ### Tests & Benchmarks
 
-- **Rust unit tests:** `cargo test --locked`
-- **Python test suite:** `python -m pytest tests -q` (`23 passed, 1 skipped` on Windows; Aravis capture tests run on Linux with `MARS_ISP_TEST_FAKE_ARAVIS=1`):
+- **Rust unit tests:** `cargo test --locked` (**35 passed, 0 failed**)
+- **Python test suite:** `python -m pytest tests -q` (**30 passed, 1 skipped** on Windows; Aravis capture tests run on Linux with `MARS_ISP_TEST_FAKE_ARAVIS=1`):
   - `tests/test_pipeline.py` — demosaicing (`ea`, `malvar5x5`, `rcd`, `ahd`), Bayer filters, `finish_still_rgb`, `IspPipeline`, `IspWorkspace`, PNG/JPEG/DNG encoding, `RawStacker`
   - `tests/test_optics.py` — `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`, fisheye & borehole 360° map builders
   - `tests/test_extensions.py` — `defringe`, `denoise_chroma`, `auto_wb_lift`, `neutralize_clipped`, `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`
@@ -123,18 +129,19 @@ Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`)
   - **Настраиваемые AWB, подавление каймы и цветового шума** (`auto_wb_lift`, `neutralize_clipped`, `defringe`, `denoise_chroma`) — все пороги настраиваются через C-ABI структуры и параметры Python
   - **Декларативный конвейер и пресеты** (`IspPipeline.standard()`, `IspPipeline.fisheye()`, `IspWorkspace`, `apply_step`)
   - **Распаковка 10-битного Bayer и 2×2 даунсэмплинг** (`unpack_mono10`, `bayer_cells`)
-- **Геометрия, оптика и пространственные/временные фильтры**:
-  - `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`
+- **Геометрия, оптика, сшивка и фильтры**:
+  - `remap`, `resize` (точный дробный Q12 `INTER_AREA` и `bilinear`, 1/3/4 канала), `rotate` (1/3/4 канала), `polar_unwrap`, `align_sad`, `blend_feather`
+  - **Сшивка керна и полос** (`mars_isp.stitch`): `stitch_fixed`, `stitch_sad`, `stitch_placed`, `stitch_vertical_seam` (параллельный DP-шов), `stitch_halves`, `stitch_halves_with_report`, `align_halves`, `estimate_halves_tilt`
   - **Построители карт fisheye и развёртки 360°** (`build_fisheye_undistort_maps`, `build_borehole_unwrap_maps`, `build_borehole_wall_maps`)
   - `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`, `temporal_denoise_bgra`
 - **Стекинг RAW, DNG, кодирование и стриминг**:
   - `RawStacker` (trimmed-mean), `write_dng` (скалярный или 2×2 CFA `black_level`, `color_matrix`, `as_shot_neutral`, `camera_make`, `illuminant`, `orientation`)
-  - Кроссплатформенное параллельное кодирование JPEG/PNG на Rust (`encode_jpeg`, `encode_png`, `encode_png16_gray`, `compress_strip_bgr`)
+  - Кроссплатформенное параллельное кодирование JPEG/PNG на Rust (`encode_jpeg`, `save_jpeg`, `encode_png`, `save_png`, `encode_png16_gray`, `compress_strip_bgr`) с поддержкой `Gray8`/`RGB8`/`RGBA8`/`RGB16`/`RGBA16`, адаптивным фильтром PNG (`level >= 6`), потоковой записью `IDAT` и метаданными `pHYs`/JFIF DPI
   - `PlanePool` (переиспользование `uint8`/`uint16` 2D/3D буферов) и `LatestFramePipeline`
 - **Захват USB3 Vision / GenICam и управление рантаймом**:
   - Linux `libaravis-0.8` (`AravisBackend`, `AravisCamera`, `NativeBayerStream`) с форматами 8/10/12-bit Bayer и `Mono8`/`Mono10`/`Mono12`, а также `reverse_x`/`reverse_y`
   - Windows GenTL / Harvesters (`GentlAravis`, `discover_cti_files`, `register_cti_dirs`)
-  - Управление потоками (`set_num_threads`, `get_num_threads`, `MARS_ISP_THREADS`), диагностика (`info()`, `simd_caps()`, `__version__`) и PEP 561 типизация (`py.typed`)
+  - Многоразовый `WorkerPool` без пересоздания потоков на вызов, управление потоками (`set_num_threads`, `get_num_threads`, `MARS_ISP_THREADS`), диагностика (`info()`, `simd_caps()`, `__version__`), строгий режим `strict=True` и PEP 561 типизация (`py.typed`)
 
 ---
 
@@ -167,25 +174,30 @@ Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`)
 | **Демозаика RCD** | 262.3 мс | **249.8 мс** | **1.05×** |
 | **Демозаика Edge-Aware 3×3** | 27.0 мс | **25.7 мс** | ~1.0× *(NEON уже был)* |
 
-#### 3. Замеры конвейера, zero-alloc `uint16` и геометрии (`v0.8.3`, `tests/bench_mars_isp.py`, ПК `x86_64`)
+#### 3. Замеры конвейера, zero-alloc `uint16`, геометрии и 4K-кодирования (`v0.10.0`, `tests/bench_mars_isp.py`)
 
-Кадр `5472×3648` (`19.96 Мп`), ABI v4 (`python tests/bench_mars_isp.py`):
+Кадр `5472×3648` (`19.96 Мп`) и `3840×2160` (`4K`), ABI v4 (`python tests/bench_mars_isp.py`):
 
-| Операция | Медиана | Min – Max | Примечание |
-| :--- | :--- | :--- | :--- |
-| **`black_level` (`uint16`)** | **2.11 мс** | 1.95 – 2.84 мс | Нативный AVX2 + MT |
-| **`auto_wb_lift` (`uint16` zero-alloc vs `float32`)** | **0.68 мс** *(было 0.83 мс)* | 0.64 – 1.06 мс | Прямой путь по `u16` без перевода в `f32` |
-| **`finish_still_rgb` (`uint16→uint8` vs `float32→uint8`)** | **14.28 мс** *(было 40.87 мс)* | 14.00 – 14.53 мс | **В 2.86× быстрее**, fused WB + CCM + LUT |
-| **`IspPipeline.run` (`uint16` + `IspWorkspace`)** | **137.60 мс** | 129.00 – 138.34 мс | Полный zero-alloc конвейер Bayer→sRGB |
-| **`frame_stats` (`uint16`)** | **1.88 мс** | 1.81 – 2.27 мс | Однопроходная статистика кадра |
-| **`remap` (`uint8`, fast Q8)** | **34.25 мс** | 32.28 – 35.10 мс | Билинейный warp на фиксированной точке Q8 |
-| **`polar_unwrap` (`4096×1400` `uint8`, fast Q8)** | **14.73 мс** | 14.57 – 16.86 мс | Скважинная развёртка fisheye 360° |
-| **`resize` (`20 Мп → 1080p` `uint8`)** | **5.78 мс** | 5.76 – 5.96 мс | Параллельный SIMD-даунсэмплинг |
+| Операция | ПК (`x86_64` AVX2) | Мини-ПК (`x86_64` AVX2) | RPi (`aarch64` NEON) | Примечание |
+| :--- | ---: | ---: | ---: | :--- |
+| **`black_level` (`20 Мп u16`)** | **1.90 мс** | **5.64 мс** | **13.07 мс** | Нативный AVX2 / NEON + WorkerPool |
+| **`auto_wb_lift` (`20 Мп u16`)** | **0.71 мс** | **1.57 мс** | **2.49 мс** | Прямой путь по `u16` без `f32` |
+| **`finish_still_rgb` (`20 Мп u16→u8`)** | **10.39 мс** | **22.80 мс** | **40.04 мс** | Fused WB + CCM + LUT |
+| **`IspPipeline.run` (`20 Мп шум + ws`)** | **67.34 мс** | **164.11 мс** | **313.26 мс** | Полный zero-alloc конвейер Bayer→sRGB |
+| **`IspPipeline.run` (`20 Мп реалист. + ws`)** | **45.41 мс** | **106.54 мс** | **215.56 мс** | Градиенты + края + 0.1% горячих пикс. |
+| **`dpc` (`20 Мп u16`, 0.1% горячих)** | **4.27 мс** | **7.72 мс** | **14.43 мс** | Целочисленный `u16` SIMD + `median9_u16` |
+| **`frame_stats` (`20 Мп u16`)** | **1.80 мс** | **6.33 мс** | **7.49 мс** | Однопроходная статистика кадра |
+| **`remap` (`20 Мп u8`, fast Q8)** | **30.73 мс** | **79.60 мс** | **93.13 мс** | Билинейный warp Q8 |
+| **`polar_unwrap` (`4096×1400 u8`, Q8)** | **15.56 мс** | **33.39 мс** | **141.38 мс** | Скважинная развёртка fisheye 360° |
+| **`resize` (`20 Мп → 1080p u8`, Q12 `area`)** | **6.25 мс** | **21.06 мс** | **23.28 мс** | Точный дробный Q12 `INTER_AREA` |
+| **`encode_png` (`4K реалист.`, `lvl=1` / `lvl=9`)** | **9.65 / 24.90 мс** | **20.16 / 70.72 мс** | **37.66 / 57.88 мс** | Адаптивный `lvl=9` сжимает `2.42 МБ → 0.04 МБ` |
+| **`encode_png` (`4K шум`, `lvl=1` / `lvl=9`)** | **55.38 / 95.01 мс** | **107.29 / 212.03 мс** | **151.20 / 252.62 мс** | Полосный параллельный deflate |
+| **`encode_jpeg` (`4K шум`, `q=85`)** | **23.54 мс** | **50.08 мс** | **59.42 мс** | Параллельный JPEG с DRI/RST |
 
 ### Тесты и бенчмарки
 
-- **Unit-тесты Rust:** `cargo test --locked`
-- **Тесты Python:** `python -m pytest tests -q` (`23 passed, 1 skipped` на Windows; тесты Aravis на Linux запускаются с `MARS_ISP_TEST_FAKE_ARAVIS=1`):
+- **Unit-тесты Rust:** `cargo test --locked` (**35 passed, 0 failed**)
+- **Тесты Python:** `python -m pytest tests -q` (**30 passed, 1 skipped** на Windows; тесты Aravis на Linux запускаются с `MARS_ISP_TEST_FAKE_ARAVIS=1`):
   - `tests/test_pipeline.py` — демозаика (`ea`, `malvar5x5`, `rcd`, `ahd`), фильтры Bayer, `finish_still_rgb`, `IspPipeline`, `IspWorkspace`, кодирование PNG/JPEG/DNG, `RawStacker`
   - `tests/test_optics.py` — `remap`, `resize`, `rotate`, `polar_unwrap`, `align_sad`, `blend_feather`, построители карт fisheye и развёртки 360°
   - `tests/test_extensions.py` — `defringe`, `denoise_chroma`, `auto_wb_lift`, `neutralize_clipped`, `gaussian_blur`, `sobel`, `erode`, `dilate`, `richardson_lucy`, `noise_sigma`
@@ -201,15 +213,15 @@ Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`)
 
 - **Windows (x86_64):**
   ```powershell
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.9.0/mars_isp-0.9.0-py3-none-win_amd64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.10.0/mars_isp-0.10.0-py3-none-win_amd64.whl
   ```
 - **Linux (x86_64):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.9.0/mars_isp-0.9.0-py3-none-manylinux_2_17_x86_64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.10.0/mars_isp-0.10.0-py3-none-manylinux_2_17_x86_64.whl
   ```
 - **Raspberry Pi / Linux (ARM64, `aarch64`):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.9.0/mars_isp-0.9.0-py3-none-manylinux_2_31_aarch64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.10.0/mars_isp-0.10.0-py3-none-manylinux_2_31_aarch64.whl
   ```
 
 Проверка после установки:
@@ -217,7 +229,7 @@ Measured on `5472×3648` (`19.96 MP`), ABI v4 (`python tests/bench_mars_isp.py`)
 ```python
 import mars_isp
 
-print(mars_isp.__version__)    # "0.9.0"
+print(mars_isp.__version__)    # "0.10.0"
 print(mars_isp.available())    # True
 print(mars_isp.abi_version())  # версия C ABI (4)
 print(mars_isp.info())         # версия, ABI, путь к библиотеке, потоки, SIMD (AVX2/NEON)
@@ -293,8 +305,8 @@ with backend.Camera.new(backend.get_device_id(0)) as camera:
 
 ### Кодирование JPEG, PNG и DNG
 
-- `encode_jpeg(frame, quality=70, bgr=False, full_chroma=False)` — кроссплатформенный параллельный JPEG-кодировщик на Rust (DRI/RST по полосам; 4:2:0 для превью, 4:4:4 при `full_chroma=True`).
-- `encode_png(frame, level=1)` / `encode_png16_gray(raw, level=3)` — параллельная фильтрация строк (`Sub`) и многопоточное deflate-сжатие (`zlib-rs`) для `RGB8`, `RGB16` и `uint16` Bayer/Gray.
+- `encode_jpeg(frame, quality=70, bgr=False, full_chroma=False, dpi=None, strict=False)` / `save_jpeg(path, frame, ...)` — кроссплатформенный параллельный JPEG-кодировщик на Rust (DRI/RST по полосам, метаданные DPI и прямая запись в файл).
+- `encode_png(frame, level=1, dpi=None, px_per_meter=None, strict=False)` / `save_png(path, frame, ...)` / `encode_png16_gray(raw, level=3)` — параллельный PNG-кодировщик для `Gray8`/`Gray16`, `RGB8`/`RGB16`, `RGBA8`/`RGBA16` с адаптивным фильтром (`level >= 6`), потоковой записью `IDAT` и чанком `pHYs`.
 - `write_dng(path, plane, kind="rggb", white_level=1023, black_level=0.0, camera_model=..., camera_make=..., color_matrix=..., as_shot_neutral=..., illuminant=21, orientation=1)` — запись 16-битного Bayer DNG (поддерживает скалярный и 4-канальный `black_level`).
 
 ### Конвейер `IspPipeline`, потоки и zero-alloc
