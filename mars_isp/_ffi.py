@@ -193,7 +193,7 @@ def info() -> dict[str, object]:
     abi_fn = _isp_function("mars_isp_abi_version", (), ctypes.c_uint32)
     abi = int(abi_fn()) if abi_fn is not None else 0
     pkg = sys.modules.get("mars_isp")
-    ver = getattr(pkg, "__version__", "0.10.0") if pkg is not None else "0.10.0"
+    ver = getattr(pkg, "__version__", "0.10.1") if pkg is not None else "0.10.1"
     return {
         "version": ver,
         "abi_version": abi,
