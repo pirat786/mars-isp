@@ -609,21 +609,44 @@ unsafe fn finish_still_u16_row_avx2<L: Copy>(
     let m10 = _mm256_set1_ps(m[3]); let m11 = _mm256_set1_ps(m[4]); let m12 = _mm256_set1_ps(m[5]);
     let m20 = _mm256_set1_ps(m[6]); let m21 = _mm256_set1_ps(m[7]); let m22 = _mm256_set1_ps(m[8]);
 
+    let ra_mask = _mm256_setr_epi8(
+        0, 1, -1, -1, 6, 7, -1, -1, 12, 13, -1, -1, -1, -1, -1, -1,
+        0, 1, -1, -1, 6, 7, -1, -1, 12, 13, -1, -1, -1, -1, -1, -1,
+    );
+    let rb_mask = _mm256_setr_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 6, 7, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 6, 7, -1, -1,
+    );
+    let ga_mask = _mm256_setr_epi8(
+        2, 3, -1, -1, 8, 9, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1,
+        2, 3, -1, -1, 8, 9, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1,
+    );
+    let gb_mask = _mm256_setr_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8, 9, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8, 9, -1, -1,
+    );
+    let ba_mask = _mm256_setr_epi8(
+        4, 5, -1, -1, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        4, 5, -1, -1, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    );
+    let bb_mask = _mm256_setr_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1, 4, 5, -1, -1, 10, 11, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, 4, 5, -1, -1, 10, 11, -1, -1,
+    );
+
     let mut x = 0usize;
-    while x + 8 <= width {
+    while x + 9 <= width {
         unsafe {
-            let mut r_in_a = [0i32; 8];
-            let mut g_in_a = [0i32; 8];
-            let mut b_in_a = [0i32; 8];
             let sp = sr.as_ptr().add(x * 3);
-            for i in 0..8 {
-                r_in_a[i] = i32::from(*sp.add(i * 3));
-                g_in_a[i] = i32::from(*sp.add(i * 3 + 1));
-                b_in_a[i] = i32::from(*sp.add(i * 3 + 2));
-            }
-            let mut r_in = _mm256_cvtepi32_ps(_mm256_loadu_si256(r_in_a.as_ptr().cast::<__m256i>()));
-            let mut g_in = _mm256_cvtepi32_ps(_mm256_loadu_si256(g_in_a.as_ptr().cast::<__m256i>()));
-            let mut b_in = _mm256_cvtepi32_ps(_mm256_loadu_si256(b_in_a.as_ptr().cast::<__m256i>()));
+            let a0 = _mm_loadu_si128(sp.cast());
+            let b0 = _mm_loadu_si128(sp.add(6).cast());
+            let a2 = _mm_loadu_si128(sp.add(12).cast());
+            let b2 = _mm_loadu_si128(sp.add(18).cast());
+            let va = _mm256_set_m128i(a2, a0);
+            let vb = _mm256_set_m128i(b2, b0);
+            let mut r_in = _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_shuffle_epi8(va, ra_mask), _mm256_shuffle_epi8(vb, rb_mask)));
+            let mut g_in = _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_shuffle_epi8(va, ga_mask), _mm256_shuffle_epi8(vb, gb_mask)));
+            let mut b_in = _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_shuffle_epi8(va, ba_mask), _mm256_shuffle_epi8(vb, bb_mask)));
 
             if shade_on {
                 let dx = _mm256_add_ps(_mm256_set1_ps(x as f32 - cx), dx_step);

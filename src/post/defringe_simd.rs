@@ -457,3 +457,58 @@ pub(super) unsafe fn defringe_u8_lum_neon(src: &[u8], lum: &mut [f32], m_buf: &m
     i
 }
 
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn defringe_u8_lum_avx2(
+    src: &[u8],
+    lum: &mut [f32],
+    m_buf: &mut [f32],
+) -> (usize, f32, bool) {
+    use core::arch::x86_64::*;
+    let n_px = lum.len().min(m_buf.len()).min(src.len() / 3);
+    let kr = _mm256_set1_ps(0.299);
+    let kg = _mm256_set1_ps(0.587);
+    let kb = _mm256_set1_ps(0.114);
+    let half = _mm256_set1_ps(0.5);
+    let zero = _mm256_setzero_ps();
+    let r_mask = _mm256_setr_epi8(
+        0, -1, -1, -1, 3, -1, -1, -1, 6, -1, -1, -1, 9, -1, -1, -1,
+        0, -1, -1, -1, 3, -1, -1, -1, 6, -1, -1, -1, 9, -1, -1, -1,
+    );
+    let g_mask = _mm256_setr_epi8(
+        1, -1, -1, -1, 4, -1, -1, -1, 7, -1, -1, -1, 10, -1, -1, -1,
+        1, -1, -1, -1, 4, -1, -1, -1, 7, -1, -1, -1, 10, -1, -1, -1,
+    );
+    let b_mask = _mm256_setr_epi8(
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+    );
+    let mut vmax = zero;
+    let mut has_mag_v = zero;
+    let mut i = 0usize;
+    while i + 10 <= n_px {
+        unsafe {
+            let sp = src.as_ptr().add(i * 3);
+            let v0 = _mm_loadu_si128(sp.cast());
+            let v1 = _mm_loadu_si128(sp.add(12).cast());
+            let v = _mm256_set_m128i(v1, v0);
+            let r = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, r_mask));
+            let g = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, g_mask));
+            let b = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, b_mask));
+
+            let l_v = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(kr, r), _mm256_mul_ps(kg, g)), _mm256_mul_ps(kb, b));
+            let m_v = _mm256_sub_ps(_mm256_mul_ps(_mm256_add_ps(r, b), half), g);
+            _mm256_storeu_ps(lum.as_mut_ptr().add(i), l_v);
+            _mm256_storeu_ps(m_buf.as_mut_ptr().add(i), m_v);
+            vmax = _mm256_max_ps(vmax, l_v);
+            has_mag_v = _mm256_or_ps(has_mag_v, _mm256_cmp_ps::<_CMP_GT_OQ>(m_v, zero));
+        }
+        i += 8;
+    }
+    let mut max_arr = [0.0f32; 8];
+    unsafe { _mm256_storeu_ps(max_arr.as_mut_ptr(), vmax) };
+    let max_lum = max_arr.into_iter().fold(0.0f32, f32::max);
+    let has_mag = unsafe { _mm256_movemask_ps(has_mag_v) } != 0;
+    (i, max_lum, has_mag)
+}
+

@@ -511,6 +511,8 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
     let stride = width * 3;
     let bright_thr = cfg.bright_lo * 255.0;
     let bright_u8 = bright_thr.floor().clamp(0.0, 255.0) as u8;
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
@@ -552,19 +554,33 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
                 let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
                 let lum_row = &mut sc.lum[r_off * bw..(r_off + 1) * bw];
                 let m_row = &mut sc.m_buf[r_off * bw..(r_off + 1) * bw];
+                #[allow(unused_mut)]
+                let mut i_start = 0usize;
+                #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+                if has_avx2 && bw >= 10 {
+                    let (st, row_max, row_mag) = unsafe { defringe_u8_lum_avx2(row_slice, lum_row, m_row) };
+                    i_start = st;
+                    if row_max > max_lum { max_lum = row_max; }
+                    if row_mag { has_magenta = true; }
+                }
                 #[cfg(target_arch = "aarch64")]
-                let i_start = unsafe { defringe_u8_lum_neon(row_slice, lum_row, m_row) };
-                #[cfg(not(target_arch = "aarch64"))]
-                let i_start = 0usize;
+                {
+                    i_start = unsafe { defringe_u8_lum_neon(row_slice, lum_row, m_row) };
+                }
                 for (k, px) in row_slice[i_start * 3..].chunks_exact(3).enumerate() {
                     let i = i_start + k;
                     let r = px[0] as f32;
                     let g = px[1] as f32;
                     let bl = px[2] as f32;
-                    lum_row[i] = 0.299 * r + 0.587 * g + 0.114 * bl;
-                    m_row[i] = (r + bl) * 0.5 - g;
+                    let l = 0.299 * r + 0.587 * g + 0.114 * bl;
+                    let m = (r + bl) * 0.5 - g;
+                    lum_row[i] = l;
+                    m_row[i] = m;
+                    if l > max_lum { max_lum = l; }
+                    if m > 0.0 { has_magenta = true; }
                 }
-                for (&l, &m) in lum_row.iter().zip(m_row.iter()) {
+                #[cfg(target_arch = "aarch64")]
+                for (&l, &m) in lum_row[..i_start].iter().zip(m_row[..i_start].iter()) {
                     if l > max_lum { max_lum = l; }
                     if m > 0.0 { has_magenta = true; }
                 }
@@ -603,6 +619,7 @@ fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1
     let total_rows = local_src.len() / (width * 3);
     let stride = width * 3;
     let bright_thr = cfg.bright_lo * 65535.0;
+    let bright_u16 = bright_thr.floor().clamp(0.0, 65535.0) as u16;
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
@@ -615,6 +632,29 @@ fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1
             let xa = x0.saturating_sub(pad);
             let xb = (x1 + pad).min(width);
             let bw = xb - xa;
+
+            let mut pre_mag = false;
+            let mut pre_bright = false;
+            'pre: for r_off in 0..bh {
+                let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
+                for px in row_slice.chunks_exact(3) {
+                    let (r, g, bl) = (px[0], px[1], px[2]);
+                    if u32::from(r) + u32::from(bl) > (u32::from(g) << 1) {
+                        pre_mag = true;
+                    }
+                    if r >= bright_u16 || g >= bright_u16 || bl >= bright_u16 {
+                        pre_bright = true;
+                    }
+                    if pre_mag && pre_bright {
+                        break 'pre;
+                    }
+                }
+            }
+            if !(pre_mag && pre_bright) {
+                x0 = x1;
+                continue;
+            }
+
             let mut max_lum = 0.0f32;
             let mut has_magenta = false;
             for r_off in 0..bh {
