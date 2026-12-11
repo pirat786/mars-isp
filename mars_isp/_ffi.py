@@ -16,6 +16,11 @@ _C_TEXT = ctypes.c_char_p
 _C_INT64 = ctypes.c_int64
 _JpegVisitor = ctypes.CFUNCTYPE(None, _C_PTR, _C_SIZE, _C_PTR)
 _LOADED_LIB_PATH: str | None = None
+BAYER_PATTERNS = {"RGGB": 0, "BGGR": 1, "GRBG": 2, "GBRG": 3}
+
+
+def _bayer_pattern_id(pattern: str) -> int | None:
+    return BAYER_PATTERNS.get(str(pattern).upper())
 
 
 class NativeUnavailableError(RuntimeError):
@@ -78,6 +83,22 @@ def _isp_function(symbol: str, argtypes: tuple, restype=_C_INT):
         fn.restype = restype
         _FN_CACHE[key] = fn
     return fn
+
+
+def _require_fn(symbol: str, argtypes: tuple, restype=_C_INT, *, strict: bool = True):
+    fn = _isp_function(symbol, argtypes, restype)
+    if fn is None and strict:
+        raise NativeUnavailableError(f"mars_isp native symbol '{symbol}' is unavailable")
+    return fn
+
+
+def _call_checked(fn, symbol: str, *args, strict: bool = True) -> bool:
+    rc = fn(*args)
+    if rc != 0:
+        if strict:
+            raise RuntimeError(f"{symbol} failed with status={rc}")
+        return False
+    return True
 
 
 def _load_versioned_fn(specs: tuple[tuple[int, str, tuple], ...]):
@@ -149,6 +170,25 @@ def _require_rgb3d(rgb, *, dtypes=("uint8", "uint16"), writeable: bool = False):
     return np.require(rgb, requirements=["C", "A"])
 
 
+def _parse_image_array(src, *, dtypes=("uint8", "uint16"), allowed_ch=(1, 3, 4)):
+    """Validate a 2D/3D NumPy image array and return ``(c_arr, h, w, ch, tail_shape)`` or ``None``."""
+    import numpy as np
+
+    if src is None or getattr(src, "ndim", 0) not in (2, 3) or src.dtype.name not in dtypes:
+        return None
+    h, w = src.shape[:2]
+    ch = 1 if src.ndim == 2 else src.shape[2]
+    if h == 0 or w == 0:
+        return None
+    if src.ndim == 2:
+        if allowed_ch and 1 not in allowed_ch:
+            return None
+    elif ch not in allowed_ch:
+        return None
+    tail = (ch,) if src.ndim == 3 else ()
+    return np.require(src, requirements=["C", "A"]), h, w, ch, tail
+
+
 def _alloc_out_buf(out, shape, dtype, *sources):
     """Return ``out`` if it is a separate, contiguous, writeable buffer of ``shape``/``dtype``, else allocate."""
     import numpy as np
@@ -204,7 +244,7 @@ def info() -> dict[str, object]:
     abi_fn = _isp_function("mars_isp_abi_version", (), ctypes.c_uint32)
     abi = int(abi_fn()) if abi_fn is not None else 0
     pkg = sys.modules.get("mars_isp")
-    ver = getattr(pkg, "__version__", "0.10.1") if pkg is not None else "0.10.1"
+    ver = getattr(pkg, "__version__", "0.10.2") if pkg is not None else "0.10.2"
     return {
         "version": ver,
         "abi_version": abi,

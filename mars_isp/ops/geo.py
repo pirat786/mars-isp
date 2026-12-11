@@ -11,6 +11,7 @@ from mars_isp._ffi import (
     _C_SIZE,
     _alloc_out_buf,
     _isp_function,
+    _parse_image_array,
 )
 
 if TYPE_CHECKING:
@@ -22,15 +23,11 @@ _BORDER_MODES = {"constant": 0, "replicate": 1, "reflect": 2}
 
 def _parse_2d_3d(arr, *, allowed_ch=(1, 3), allowed_dtypes=("uint8", "uint16")):
     """Return ``(h, w, ch, tail)`` for a valid 2D/3D array, or ``None``."""
-    if arr is None or arr.dtype.name not in allowed_dtypes:
+    parsed = _parse_image_array(arr, dtypes=allowed_dtypes, allowed_ch=allowed_ch)
+    if parsed is None:
         return None
-    if arr.ndim == 2:
-        h, w = arr.shape
-        return h, w, 1, ()
-    if arr.ndim == 3 and arr.shape[2] in allowed_ch:
-        h, w, ch = arr.shape
-        return h, w, ch, (ch,)
-    return None
+    _, h, w, ch, tail = parsed
+    return h, w, ch, tail
 
 
 def remap(

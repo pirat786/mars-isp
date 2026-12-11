@@ -564,12 +564,7 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v2(
     let cap = (max_dn8 * white_level / 255.0).max(0.0);
     let skip = (skip_dn8 * white_level / 255.0).max(0.0);
 
-    let offsets: [(usize, usize); 4] = match pattern {
-        1 => [(1, 1), (0, 1), (1, 0), (0, 0)], // BGGR
-        2 => [(0, 1), (0, 0), (1, 1), (1, 0)], // GRBG
-        3 => [(1, 0), (0, 0), (1, 1), (0, 1)], // GBRG
-        _ => [(0, 0), (0, 1), (1, 0), (1, 1)], // RGGB
-    };
+    let offsets = crate::bayer::cfa_offsets(pattern as usize).unwrap_or(crate::bayer::CFA_OFFSETS[0]);
 
     let read_val: fn(*const u8, usize) -> f32 = match dtype_code {
         0 => |p, i| unsafe { *p.add(i) as f32 },

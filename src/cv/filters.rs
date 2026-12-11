@@ -2,23 +2,7 @@
 //! separable morphological erode/dilate, and Richardson-Lucy deconvolution.
 
 
-#[inline]
-pub(super) fn reflect_idx(i: isize, len: usize) -> usize {
-    if len <= 1 {
-        return 0;
-    }
-    let n = len as isize;
-    let mut x = i;
-    while x < 0 || x >= n {
-        if x < 0 {
-            x = -x - 1;
-        }
-        if x >= n {
-            x = 2 * n - 1 - x;
-        }
-    }
-    x as usize
-}
+pub(super) use crate::reflect_idx;
 
 /// Build normalized 1D Gaussian kernel (`OpenCV`-compatible radius: `ceil(3*sigma)`).
 use super::{blur_edges, morph_denoise};

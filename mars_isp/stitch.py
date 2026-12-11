@@ -16,6 +16,7 @@ from mars_isp._ffi import (
     _C_TEXT,
     NativeUnavailableError,
     _isp_function,
+    _require_fn,
 )
 
 _C_SSIZE = ctypes.c_ssize_t
@@ -79,13 +80,6 @@ _METRIC_CODES = {
     "zncc": 2,
     "ncc": 2,
 }
-
-
-def _require_fn(symbol: str, argtypes: tuple, restype=_C_INT):
-    fn = _isp_function(symbol, argtypes, restype)
-    if fn is None:
-        raise NativeUnavailableError(f"mars_isp native symbol '{symbol}' is unavailable")
-    return fn
 
 
 def _free_result(res: _MarsStitchResult) -> None:

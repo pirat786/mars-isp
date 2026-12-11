@@ -14,8 +14,10 @@ from mars_isp._ffi import (
     _C_SIZE,
     NativeUnavailableError,
     _alloc_out_buf,
+    _bayer_pattern_id,
     _isp_function,
     _load_stream_isp,
+    _load_versioned_fn,
     _require_rgb3d,
 )
 from mars_isp.io.codecs import (
@@ -172,17 +174,22 @@ def defringe(
     if buf is None:
         return None
     h, w = buf.shape[:2]
-    native_v2 = _isp_function("mars_isp_defringe_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE))
-    if native_v2 is not None:
+    loaded = _load_versioned_fn((
+        (2, "mars_isp_defringe_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE)),
+        (1, "mars_isp_defringe_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE)),
+    ))
+    if loaded is None:
+        return None
+    ver, fn = loaded
+    if ver == 2:
         cfg = _DefringeConfig(
             float(contrast_lo), float(contrast_hi), float(bright_lo),
             float(bright_span), float(sobel_gain), float(luma_shift), float(max_frac),
         )
-        return buf if native_v2(buf.ctypes.data, w, h, float(strength), ctypes.byref(cfg), int(buf.itemsize)) == 0 else None
-    native = _isp_function("mars_isp_defringe_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE))
-    if native is None:
-        return None
-    return buf if native(buf.ctypes.data, w, h, float(strength), int(buf.itemsize)) == 0 else None
+        rc = fn(buf.ctypes.data, w, h, float(strength), ctypes.byref(cfg), int(buf.itemsize))
+    else:
+        rc = fn(buf.ctypes.data, w, h, float(strength), int(buf.itemsize))
+    return buf if rc == 0 else None
 
 
 def denoise_chroma(
@@ -202,15 +209,18 @@ def denoise_chroma(
         return None
     h, w = src.shape[:2]
     out = _alloc_out_buf(out, src.shape, src.dtype, src)
-    native_v3 = _isp_function("mars_isp_denoise_chroma_v3", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE))
-    if native_v3 is not None:
-        cfg = _ChromaDenoiseConfig(int(bool(gray_floor)), float(gray_y_lo), float(gray_y_span))
-        rc = native_v3(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), ctypes.byref(cfg), int(src.itemsize))
-        return out if rc == 0 else None
-    native = _isp_function("mars_isp_denoise_chroma_v2", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE))
-    if native is None:
+    loaded = _load_versioned_fn((
+        (3, "mars_isp_denoise_chroma_v3", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE)),
+        (2, "mars_isp_denoise_chroma_v2", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _C_SIZE)),
+    ))
+    if loaded is None:
         return None
-    rc = native(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(bool(gray_floor)), int(src.itemsize))
+    ver, fn = loaded
+    if ver == 3:
+        cfg = _ChromaDenoiseConfig(int(bool(gray_floor)), float(gray_y_lo), float(gray_y_span))
+        rc = fn(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), ctypes.byref(cfg), int(src.itemsize))
+    else:
+        rc = fn(src.ctypes.data, out.ctypes.data, w, h, max(1, int(strength)), int(bool(gray_floor)), int(src.itemsize))
     return out if rc == 0 else None
 
 
@@ -356,24 +366,10 @@ def flip_rgb(frame: np.ndarray, *, hflip: bool = False, vflip: bool = False, out
     src = _require_rgb3d(frame)
     if fn is None or src is None:
         return None
-    if (
-        out is None
-        or out.shape != src.shape
-        or out.dtype != src.dtype
-        or not out.flags.c_contiguous
-        or not out.flags.writeable
-        or np.shares_memory(src, out)
-    ):
-        out = np.empty_like(src)
+    out = _alloc_out_buf(out, src.shape, src.dtype, src)
     h, w = src.shape[:2]
     rc = fn(src.ctypes.data, out.ctypes.data, w, h, int(bool(hflip)), int(bool(vflip)), int(src.itemsize))
     return out if rc == 0 else None
-
-
-_AUTO_WB_SPECS = (
-    (2, "mars_isp_auto_wb_lift_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR)),
-    (1, "mars_isp_auto_wb_lift_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_INT, _C_FLOAT, _C_INT, _C_PTR, _C_PTR)),
-)
 
 
 def auto_wb_lift(
@@ -453,14 +449,17 @@ def neutralize_clipped(rgb: np.ndarray, white_level: float, gains: Any, *, green
     if g_arr.shape != (3,):
         return None
     h, w = buf.shape[:2]
-    fn_v2 = _isp_function("mars_isp_neutralize_clipped_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_FLOAT, _C_SIZE))
-    if fn_v2 is not None:
-        rc = fn_v2(buf.ctypes.data, w, h, float(white_level), g_arr.ctypes.data, float(green_frac), int(buf.itemsize))
-        return buf if rc == 0 else None
-    fn = _isp_function("mars_isp_neutralize_clipped_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE))
-    if fn is None:
+    loaded = _load_versioned_fn((
+        (2, "mars_isp_neutralize_clipped_v2", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_FLOAT, _C_SIZE)),
+        (1, "mars_isp_neutralize_clipped_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_PTR, _C_SIZE)),
+    ))
+    if loaded is None:
         return None
-    rc = fn(buf.ctypes.data, w, h, float(white_level), g_arr.ctypes.data, int(buf.itemsize))
+    ver, fn = loaded
+    if ver == 2:
+        rc = fn(buf.ctypes.data, w, h, float(white_level), g_arr.ctypes.data, float(green_frac), int(buf.itemsize))
+    else:
+        rc = fn(buf.ctypes.data, w, h, float(white_level), g_arr.ctypes.data, int(buf.itemsize))
     return buf if rc == 0 else None
 
 
@@ -611,9 +610,6 @@ def try_apply(cv, src, dst, matrix, wb, tone, *, log=None, hflip: bool = False, 
     return _run_stream_isp(apply, src, dst, coeff, tables, tone, hflip=hflip, vflip=vflip)
 
 
-_BAYER_PATTERN_IDS = {"rggb": 0, "bggr": 1, "grbg": 2, "gbrg": 3}
-
-
 def bayer8_stream_color(
     bayer: np.ndarray,
     pattern: str | int,
@@ -632,7 +628,7 @@ def bayer8_stream_color(
     )
     if fn is None or bayer is None or dst is None:
         return False
-    pat_id = _BAYER_PATTERN_IDS.get(str(pattern).lower()) if not isinstance(pattern, int) else int(pattern)
+    pat_id = _bayer_pattern_id(pattern) if not isinstance(pattern, int) else int(pattern)
     if pat_id is None or pat_id < 0 or pat_id > 3:
         return False
     if (

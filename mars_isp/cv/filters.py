@@ -11,7 +11,10 @@ from mars_isp._ffi import (
     _C_SIZE,
     NativeUnavailableError,
     _alloc_out_buf,
+    _call_checked,
     _isp_function,
+    _parse_image_array,
+    _require_fn,
 )
 
 if TYPE_CHECKING:
@@ -19,27 +22,19 @@ if TYPE_CHECKING:
 
 
 def _parse_img(src: np.ndarray, *, dtypes=("uint8", "uint16"), allowed_ch=(1, 3, 4)):
-    import numpy as np
-
-    if src is None or getattr(src, "ndim", 0) not in (2, 3) or src.dtype.name not in dtypes:
+    parsed = _parse_image_array(src, dtypes=dtypes, allowed_ch=allowed_ch)
+    if parsed is None:
         return None
-    sh, sw = src.shape[:2]
-    ch = 1 if src.ndim == 2 else src.shape[2]
-    if sh == 0 or sw == 0 or ch not in allowed_ch:
-        return None
-    return np.require(src, requirements=["C", "A"]), sw, sh, ch
+    arr, sh, sw, ch, _ = parsed
+    return arr, sw, sh, ch
 
 
 def _require_c_array(src: np.ndarray, *, allowed_ch=(1, 3), allowed_dtypes=("uint8", "uint16", "float32")):
-    if src is None or getattr(src, "ndim", 0) not in (2, 3) or src.dtype.name not in allowed_dtypes:
+    parsed = _parse_image_array(src, dtypes=allowed_dtypes, allowed_ch=allowed_ch)
+    if parsed is None:
         return None
-    h, w = src.shape[:2]
-    ch = 1 if src.ndim == 2 else src.shape[2]
-    if src.ndim == 3 and ch not in allowed_ch:
-        return None
-    import numpy as np
-
-    return np.require(src, requirements=["C", "A"]), (h, w, ch, (ch,) if src.ndim == 3 else ())
+    arr, h, w, ch, tail = parsed
+    return arr, (h, w, ch, tail)
 
 
 def gaussian_blur(src: np.ndarray, sigma: float, *, out: np.ndarray | None = None) -> np.ndarray | None:
@@ -187,6 +182,35 @@ def median_blur(
     return out_buf
 
 
+def _laplacian_impl(
+    src: np.ndarray,
+    *,
+    out: np.ndarray | None = None,
+    alloc_out: bool = False,
+    strict: bool = False,
+):
+    import numpy as np
+
+    sym = "mars_isp_laplacian_v1"
+    fn = _require_fn(sym, (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, ctypes.POINTER(ctypes.c_double)), strict=strict)
+    if fn is None:
+        return None
+    parsed = _parse_img(src, dtypes=("uint8", "uint16", "float32"), allowed_ch=(1,))
+    if parsed is None or src.ndim != 2:
+        if strict:
+            raise ValueError("Expected 2D uint8/uint16/float32 grayscale array")
+        return None
+    s, sw, sh, _ = parsed
+    out_buf = _alloc_out_buf(out, (sh, sw), np.float32, s) if alloc_out else None
+    var = ctypes.c_double(0.0)
+    if not _call_checked(
+        fn, sym, s.ctypes.data, out_buf.ctypes.data if out_buf is not None else None,
+        sw, sh, int(s.itemsize), ctypes.byref(var), strict=strict,
+    ):
+        return None
+    return (out_buf, float(var.value)) if alloc_out else float(var.value)
+
+
 def laplacian(
     src: np.ndarray,
     *,
@@ -194,49 +218,12 @@ def laplacian(
     strict: bool = False,
 ) -> tuple[np.ndarray, float] | None:
     """Compute 3x3 Laplacian ``float32`` map and its variance (focus score) on a 2D grayscale image."""
-    import numpy as np
-
-    fn = _isp_function("mars_isp_laplacian_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, ctypes.POINTER(ctypes.c_double)))
-    if fn is None:
-        if strict:
-            raise NativeUnavailableError("mars_isp_laplacian_v1 is unavailable")
-        return None
-    parsed = _parse_img(src, dtypes=("uint8", "uint16", "float32"), allowed_ch=(1,))
-    if parsed is None or src.ndim != 2:
-        if strict:
-            raise ValueError("Expected 2D uint8/uint16/float32 grayscale array")
-        return None
-    s, sw, sh, _ = parsed
-    out_buf = _alloc_out_buf(out, (sh, sw), np.float32, s)
-    var = ctypes.c_double(0.0)
-    rc = fn(s.ctypes.data, out_buf.ctypes.data, sw, sh, int(s.itemsize), ctypes.byref(var))
-    if rc != 0:
-        if strict:
-            raise RuntimeError(f"mars_isp_laplacian_v1 failed with status={rc}")
-        return None
-    return out_buf, float(var.value)
+    return _laplacian_impl(src, out=out, alloc_out=True, strict=strict)
 
 
 def focus_score(src: np.ndarray, *, strict: bool = False) -> float | None:
     """Compute variance of 3x3 Laplacian (autofocus sharpness score) with zero output allocation."""
-    fn = _isp_function("mars_isp_laplacian_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, ctypes.POINTER(ctypes.c_double)))
-    if fn is None:
-        if strict:
-            raise NativeUnavailableError("mars_isp_laplacian_v1 is unavailable")
-        return None
-    parsed = _parse_img(src, dtypes=("uint8", "uint16", "float32"), allowed_ch=(1,))
-    if parsed is None or src.ndim != 2:
-        if strict:
-            raise ValueError("Expected 2D uint8/uint16/float32 grayscale array")
-        return None
-    s, sw, sh, _ = parsed
-    var = ctypes.c_double(0.0)
-    rc = fn(s.ctypes.data, None, sw, sh, int(s.itemsize), ctypes.byref(var))
-    if rc != 0:
-        if strict:
-            raise RuntimeError(f"mars_isp_laplacian_v1 failed with status={rc}")
-        return None
-    return float(var.value)
+    return _laplacian_impl(src, alloc_out=False, strict=strict)
 
 
 def filter2d(

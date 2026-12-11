@@ -1,16 +1,7 @@
 //! Post-processing filters: purple-fringe suppression and chroma denoising.
 
 
-#[inline(always)]
-pub(super) fn clamp_idx(i: isize, len: usize) -> usize {
-    if i <= 0 {
-        0
-    } else if i as usize >= len {
-        len - 1
-    } else {
-        i as usize
-    }
-}
+pub(super) use crate::clamp_idx;
 
 
 mod defringe_simd;

@@ -19,55 +19,33 @@ pub unsafe extern "C" fn mars_isp_absdiff_v1(
         return -1;
     }
     let rows = len.div_ceil(CHUNK);
+    unsafe fn absdiff_typed<T: Copy + Send + Sync>(
+        a: *const u8,
+        b: *const u8,
+        dst: *mut u8,
+        len: usize,
+        rows: usize,
+        op: fn(T, T) -> T,
+    ) -> i32 {
+        let (Some(sa), Some(sb), Some(d)) = (
+            unsafe { ffi_slice(a.cast::<T>(), len) },
+            unsafe { ffi_slice(b.cast::<T>(), len) },
+            unsafe { ffi_slice_mut(dst.cast::<T>(), len) },
+        ) else {
+            return -1;
+        };
+        parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
+            let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
+            for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
+                *out = op(va, vb);
+            }
+        });
+        0
+    }
     match sample_bytes {
-        1 => {
-            let (Some(sa), Some(sb), Some(d)) = (
-                unsafe { ffi_slice(a, len) },
-                unsafe { ffi_slice(b, len) },
-                unsafe { ffi_slice_mut(dst, len) },
-            ) else {
-                return -1;
-            };
-            parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-                let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
-                for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
-                    *out = va.abs_diff(vb);
-                }
-            });
-            0
-        }
-        2 => {
-            let (Some(sa), Some(sb), Some(d)) = (
-                unsafe { ffi_slice(a.cast::<u16>(), len) },
-                unsafe { ffi_slice(b.cast::<u16>(), len) },
-                unsafe { ffi_slice_mut(dst.cast::<u16>(), len) },
-            ) else {
-                return -1;
-            };
-            parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-                let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
-                for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
-                    *out = va.abs_diff(vb);
-                }
-            });
-            0
-        }
-        4 => {
-            let (Some(sa), Some(sb), Some(d)) = (
-                unsafe { ffi_slice(a.cast::<f32>(), len) },
-                unsafe { ffi_slice(b.cast::<f32>(), len) },
-                unsafe { ffi_slice_mut(dst.cast::<f32>(), len) },
-            ) else {
-                return -1;
-            };
-            parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-                let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
-                for ((&va, &vb), out) in ca.iter().zip(cb.iter()).zip(cd.iter_mut()) {
-                    *out = (va - vb).abs();
-                }
-            });
-            0
-        }
+        1 => unsafe { absdiff_typed::<u8>(a, b, dst, len, rows, u8::abs_diff) },
+        2 => unsafe { absdiff_typed::<u16>(a, b, dst, len, rows, u16::abs_diff) },
+        4 => unsafe { absdiff_typed::<f32>(a, b, dst, len, rows, |x, y| (x - y).abs()) },
         _ => -1,
     }
 }
@@ -565,77 +543,43 @@ pub unsafe extern "C" fn mars_isp_minmax_v1(
     }
     let threads = parallel_threads(len.div_ceil(CHUNK), len, 131_072);
     let per = len.div_ceil(threads);
-    let (mn_val, mx_val) = match sample_bytes {
-        1 => {
-            let Some(s) = (unsafe { ffi_slice(src, len) }) else { return -1; };
-            let res: Vec<std::sync::Mutex<(u8, u8)>> = (0..threads).map(|_| std::sync::Mutex::new((255, 0))).collect();
-            parallel_for(threads, threads, |t| {
-                let st = t * per;
-                if st >= len { return; }
-                let en = (st + per).min(len);
-                let (mut mn, mut mx) = (255u8, 0u8);
-                for &v in &s[st..en] {
-                    if v < mn { mn = v; }
-                    if v > mx { mx = v; }
-                }
-                if let Ok(mut g) = res[t].lock() { *g = (mn, mx); }
-            });
-            let (mut mn, mut mx) = (255u8, 0u8);
-            for m in res {
-                if let Ok(g) = m.lock() {
-                    if g.0 < mn { mn = g.0; }
-                    if g.1 > mx { mx = g.1; }
-                }
+    unsafe fn minmax_typed<T: Copy + PartialOrd + Send + Sync>(
+        src: *const u8,
+        len: usize,
+        threads: usize,
+        per: usize,
+        init: (T, T),
+        to_f64: fn(T) -> f64,
+    ) -> Option<(f64, f64)> {
+        let s = unsafe { ffi_slice(src.cast::<T>(), len) }?;
+        let res: Vec<std::sync::Mutex<(T, T)>> = (0..threads).map(|_| std::sync::Mutex::new(init)).collect();
+        parallel_for(threads, threads, |t| {
+            let st = t * per;
+            if st >= len { return; }
+            let en = (st + per).min(len);
+            let (mut mn, mut mx) = init;
+            for &v in &s[st..en] {
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
             }
-            (f64::from(mn), f64::from(mx))
-        }
-        2 => {
-            let Some(s) = (unsafe { ffi_slice(src.cast::<u16>(), len) }) else { return -1; };
-            let res: Vec<std::sync::Mutex<(u16, u16)>> = (0..threads).map(|_| std::sync::Mutex::new((u16::MAX, 0))).collect();
-            parallel_for(threads, threads, |t| {
-                let st = t * per;
-                if st >= len { return; }
-                let en = (st + per).min(len);
-                let (mut mn, mut mx) = (u16::MAX, 0u16);
-                for &v in &s[st..en] {
-                    if v < mn { mn = v; }
-                    if v > mx { mx = v; }
-                }
-                if let Ok(mut g) = res[t].lock() { *g = (mn, mx); }
-            });
-            let (mut mn, mut mx) = (u16::MAX, 0u16);
-            for m in res {
-                if let Ok(g) = m.lock() {
-                    if g.0 < mn { mn = g.0; }
-                    if g.1 > mx { mx = g.1; }
-                }
+            if let Ok(mut g) = res[t].lock() { *g = (mn, mx); }
+        });
+        let (mut mn, mut mx) = init;
+        for m in res {
+            if let Ok(g) = m.lock() {
+                if g.0 < mn { mn = g.0; }
+                if g.1 > mx { mx = g.1; }
             }
-            (f64::from(mn), f64::from(mx))
         }
-        4 => {
-            let Some(s) = (unsafe { ffi_slice(src.cast::<f32>(), len) }) else { return -1; };
-            let res: Vec<std::sync::Mutex<(f32, f32)>> = (0..threads).map(|_| std::sync::Mutex::new((f32::INFINITY, f32::NEG_INFINITY))).collect();
-            parallel_for(threads, threads, |t| {
-                let st = t * per;
-                if st >= len { return; }
-                let en = (st + per).min(len);
-                let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
-                for &v in &s[st..en] {
-                    if v < mn { mn = v; }
-                    if v > mx { mx = v; }
-                }
-                if let Ok(mut g) = res[t].lock() { *g = (mn, mx); }
-            });
-            let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
-            for m in res {
-                if let Ok(g) = m.lock() {
-                    if g.0 < mn { mn = g.0; }
-                    if g.1 > mx { mx = g.1; }
-                }
-            }
-            (f64::from(mn), f64::from(mx))
-        }
-        _ => return -1,
+        Some((to_f64(mn), to_f64(mx)))
+    }
+    let Some((mn_val, mx_val)) = (match sample_bytes {
+        1 => unsafe { minmax_typed::<u8>(src, len, threads, per, (255, 0), f64::from) },
+        2 => unsafe { minmax_typed::<u16>(src, len, threads, per, (u16::MAX, 0), f64::from) },
+        4 => unsafe { minmax_typed::<f32>(src, len, threads, per, (f32::INFINITY, f32::NEG_INFINITY), f64::from) },
+        _ => None,
+    }) else {
+        return -1;
     };
     unsafe {
         *out_min = mn_val;

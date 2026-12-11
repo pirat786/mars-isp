@@ -212,6 +212,71 @@ pub(crate) fn rgb_to_y_bt601(r: f32, g: f32, b: f32) -> f32 {
 }
 
 #[inline(always)]
+pub(crate) fn clamp_idx(i: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    i.clamp(0, (len - 1) as isize) as usize
+}
+
+#[inline(always)]
+pub(crate) fn reflect_idx(i: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let n = len as isize;
+    let mut x = i;
+    while x < 0 || x >= n {
+        if x < 0 {
+            x = -x - 1;
+        }
+        if x >= n {
+            x = 2 * n - 1 - x;
+        }
+    }
+    x as usize
+}
+
+/// Shared numeric sample conversion trait for `u8`, `u16`, and `f32` image buffers.
+pub(crate) trait SampleConvert: Copy + Default + Send + Sync + 'static {
+    fn to_f32(self) -> f32;
+    fn from_f32(v: f32) -> Self;
+}
+
+impl SampleConvert for u8 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self {
+        v.round().clamp(0.0, 255.0) as u8
+    }
+}
+
+impl SampleConvert for u16 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self {
+        v.round().clamp(0.0, 65535.0) as u16
+    }
+}
+
+impl SampleConvert for f32 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        self
+    }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self {
+        v
+    }
+}
+
+#[inline(always)]
 pub(crate) fn checked_samples(width: usize, height: usize, channels: usize) -> Option<usize> {
     if width == 0 || height == 0 {
         return None;
@@ -274,7 +339,9 @@ pub(crate) fn median9_u16(mut v: [u16; 9]) -> u16 {
 }
 
 mod pool;
-pub(crate) use pool::{parallel_for, parallel_rows_mut, parallel_threads, parallel_zip_rows};
+pub(crate) use pool::{
+    parallel_for, parallel_rows_mut, parallel_threads, parallel_zip2_mut, parallel_zip_rows,
+};
 
 mod isp;
 pub use isp::{

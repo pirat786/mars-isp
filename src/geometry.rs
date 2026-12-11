@@ -1,31 +1,6 @@
 //! Geometry, polar unwrap, resize, and strip stitching (align + feather blend).
 
-pub(super) trait GeoSample: Copy + Default + Send + Sync {
-    fn from_f32(v: f32) -> Self;
-    fn to_f32(self) -> f32;
-}
-
-impl GeoSample for u8 {
-    #[inline(always)]
-    fn from_f32(v: f32) -> Self {
-        v.round().clamp(0.0, 255.0) as u8
-    }
-    #[inline(always)]
-    fn to_f32(self) -> f32 {
-        f32::from(self)
-    }
-}
-
-impl GeoSample for u16 {
-    #[inline(always)]
-    fn from_f32(v: f32) -> Self {
-        v.round().clamp(0.0, 65535.0) as u16
-    }
-    #[inline(always)]
-    fn to_f32(self) -> f32 {
-        f32::from(self)
-    }
-}
+pub(super) use crate::SampleConvert as GeoSample;
 
 #[inline(always)]
 pub(super) fn bilinear_sample<T: GeoSample>(

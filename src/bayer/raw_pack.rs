@@ -87,20 +87,17 @@ fn bayer_cells_rows<T: Sample>(
         let r0 = &src[sy * src_width..(sy + 1) * src_width];
         let r1 = &src[(sy + 1) * src_width..(sy + 2) * src_width];
         let out_row = &mut dst_rows[doy * dst_stride..(doy + 1) * dst_stride];
+        let [(ry, rx), (gry, grx), (gby, gbx), (by, bx)] =
+            super::cfa_offsets(pattern).unwrap_or(super::CFA_OFFSETS[0]);
         for ox in 0..out_width {
             let sx = ox * stride2;
-            let (a, b, c, d) = (
-                r0[sx].to_u32(),
-                r0[sx + 1].to_u32(),
-                r1[sx].to_u32(),
-                r1[sx + 1].to_u32(),
-            );
-            let (r, g, bl) = match pattern {
-                0 => (a, (b + c) >> 1, d),
-                1 => (d, (b + c) >> 1, a),
-                2 => (b, (a + d) >> 1, c),
-                _ => (c, (a + d) >> 1, b),
-            };
+            let cell = [
+                [r0[sx].to_u32(), r0[sx + 1].to_u32()],
+                [r1[sx].to_u32(), r1[sx + 1].to_u32()],
+            ];
+            let r = cell[ry][rx];
+            let g = (cell[gry][grx] + cell[gby][gbx]) >> 1;
+            let bl = cell[by][bx];
             let base = ox * 3;
             out_row[base] = T::from_u32(r);
             out_row[base + 1] = T::from_u32(g);

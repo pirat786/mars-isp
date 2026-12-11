@@ -6,7 +6,6 @@ use super::{Sample, bayer_colors};
 use super::rcd::rcd_band;
 use super::ahd::ahd_band;
 
-const BAND_ROWS: usize = 256;
 
 #[inline(always)]
 pub(super) fn clamp_i32(v: i32, hi: i32) -> i32 {
@@ -30,25 +29,10 @@ fn run_banded<T: Sample>(
     let stride = width * 3;
     let pixels = width * height;
     let band_fn = if mode == 0 { rcd_band::<T> } else { ahd_band::<T> };
-    let threads = crate::parallel_threads(height, pixels, 131_072);
-    if threads > 1 {
-        let rows_per = height.div_ceil(threads).max(BAND_ROWS.min(height));
-        let band_elems = rows_per * stride;
-        let slots: Vec<std::sync::Mutex<Option<(usize, &mut [T])>>> = dst
-            .chunks_mut(band_elems)
-            .enumerate()
-            .map(|(b_idx, chunk)| std::sync::Mutex::new(Some((b_idx * rows_per, chunk))))
-            .collect();
-        crate::parallel_for(slots.len(), threads, |b_idx| {
-            if let Ok(mut g) = slots[b_idx].lock()
-                && let Some((y0, chunk)) = g.take() {
-                    let y1 = (y0 + chunk.len() / stride).min(height);
-                    band_fn(src, chunk, y0, y1, width, height, colors, max_val);
-                }
-        });
-        return;
-    }
-    band_fn(src, dst, 0, height, width, height, colors, max_val);
+    crate::parallel_rows_mut(dst, stride, height, pixels, 131_072, |y0, chunk| {
+        let y1 = (y0 + chunk.len() / stride).min(height);
+        band_fn(src, chunk, y0, y1, width, height, colors, max_val);
+    });
 }
 
 pub(super) fn demosaic_hq_abi(

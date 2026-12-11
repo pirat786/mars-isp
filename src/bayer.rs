@@ -1,8 +1,20 @@
 
 pub(crate) const PATTERNS: [[usize; 4]; 4] = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]];
 
+/// `(y, x)` offsets within a 2x2 Bayer cell for `(R, Gr, Gb, B)` indexed by pattern `0..=3`.
+pub(crate) const CFA_OFFSETS: [[(usize, usize); 4]; 4] = [
+    [(0, 0), (0, 1), (1, 0), (1, 1)], // 0: RGGB
+    [(1, 1), (0, 1), (1, 0), (0, 0)], // 1: BGGR
+    [(0, 1), (0, 0), (1, 1), (1, 0)], // 2: GRBG
+    [(1, 0), (0, 0), (1, 1), (0, 1)], // 3: GBRG
+];
+
 pub(crate) fn bayer_colors(pattern: usize) -> Option<[usize; 4]> {
     PATTERNS.get(pattern).copied()
+}
+
+pub(crate) fn cfa_offsets(pattern: usize) -> Option<[(usize, usize); 4]> {
+    CFA_OFFSETS.get(pattern).copied()
 }
 
 pub(crate) trait Sample: Copy + Default + Send + Sync {
@@ -59,20 +71,15 @@ impl Sample for u8 {
         if !use_simd || inner_px < 16 {
             return 0;
         }
-        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        {
-            unsafe {
+        crate::simd_dispatch!(use_simd;
+            avx2 => unsafe {
                 ea_demosaic::demosaic_row_u8_avx2(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            return unsafe {
+            },
+            neon => unsafe {
                 ea_demosaic::demosaic_row_u8_neon(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
-            };
-        }
-        #[cfg(not(any(all(target_arch = "x86_64", not(target_os = "android")), target_arch = "aarch64")))]
-        0
+            },
+            fallback => 0,
+        )
     }
     #[inline(always)]
     fn malvar_row_simd(
@@ -87,16 +94,18 @@ impl Sample for u8 {
         first_is_green: bool,
         use_simd: bool,
     ) -> usize {
-        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if use_simd && width >= 12 {
-            return unsafe { malvar_demosaic::malvar_row_u8_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
-        }
-        #[cfg(target_arch = "aarch64")]
-        if width >= 8 {
-            return unsafe { malvar_demosaic::malvar_row_u8_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
-        }
-        let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green, use_simd);
-        0
+        crate::simd_dispatch!(use_simd && width >= 12;
+            avx2 => unsafe { malvar_demosaic::malvar_row_u8_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) },
+            neon => if width >= 8 {
+                unsafe { malvar_demosaic::malvar_row_u8_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) }
+            } else {
+                0
+            },
+            fallback => {
+                let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green);
+                0
+            },
+        )
     }
 }
 
@@ -123,20 +132,15 @@ impl Sample for u16 {
         if !use_simd || inner_px < 16 {
             return 0;
         }
-        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        {
-            unsafe {
+        crate::simd_dispatch!(use_simd;
+            avx2 => unsafe {
                 ea_demosaic::demosaic_row_u16_avx2(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            return unsafe {
+            },
+            neon => unsafe {
                 ea_demosaic::demosaic_row_u16_neon(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
-            };
-        }
-        #[cfg(not(any(all(target_arch = "x86_64", not(target_os = "android")), target_arch = "aarch64")))]
-        0
+            },
+            fallback => 0,
+        )
     }
     #[inline(always)]
     fn malvar_row_simd(
@@ -151,16 +155,18 @@ impl Sample for u16 {
         first_is_green: bool,
         use_simd: bool,
     ) -> usize {
-        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if use_simd && width >= 12 {
-            return unsafe { malvar_demosaic::malvar_row_u16_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
-        }
-        #[cfg(target_arch = "aarch64")]
-        if width >= 8 {
-            return unsafe { malvar_demosaic::malvar_row_u16_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) };
-        }
-        let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green, use_simd);
-        0
+        crate::simd_dispatch!(use_simd && width >= 12;
+            avx2 => unsafe { malvar_demosaic::malvar_row_u16_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) },
+            neon => if width >= 8 {
+                unsafe { malvar_demosaic::malvar_row_u16_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) }
+            } else {
+                0
+            },
+            fallback => {
+                let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green);
+                0
+            },
+        )
     }
 }
 

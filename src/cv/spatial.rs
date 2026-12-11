@@ -1,4 +1,4 @@
-use super::ops::clamp_idx;
+use crate::clamp_idx;
 use crate::{
     checked_samples, ffi_slice, ffi_slice_mut, parallel_for, parallel_rows_mut,
     parallel_threads,

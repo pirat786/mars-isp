@@ -53,36 +53,6 @@ pub unsafe extern "C" fn mars_isp_srgb_lut_v1(
     }
 }
 
-fn flip_rgb_typed<T: Copy + Send + Sync>(
-    src: &[T],
-    dst: &mut [T],
-    width: usize,
-    height: usize,
-    hflip: bool,
-    vflip: bool,
-) {
-    let row_elems = width * 3;
-    let pixels = width * height;
-    parallel_rows_mut(dst, row_elems, height, pixels, 131_072, |y0, chunk| {
-        for (dy, dst_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
-            let y = y0 + dy;
-            let sy = if vflip { height - 1 - y } else { y };
-            let src_row = &src[sy * row_elems..(sy + 1) * row_elems];
-            if hflip {
-                for x in 0..width {
-                    let sx = (width - 1 - x) * 3;
-                    let dx = x * 3;
-                    dst_row[dx] = src_row[sx];
-                    dst_row[dx + 1] = src_row[sx + 1];
-                    dst_row[dx + 2] = src_row[sx + 2];
-                }
-            } else {
-                dst_row.copy_from_slice(src_row);
-            }
-        }
-    });
-}
-
 /// Flip contiguous RGB8 or RGB16 buffer horizontally and/or vertically.
 ///
 /// # Safety
@@ -97,24 +67,10 @@ pub unsafe extern "C" fn mars_isp_flip_rgb_v1(
     vflip: i32,
     sample_bytes: usize,
 ) -> i32 {
-    let Some(samples) = crate::checked_samples(width, height, 3) else {
+    if !matches!(sample_bytes, 1 | 2) {
         return -1;
-    };
-    let hf = hflip != 0;
-    let vf = vflip != 0;
-    match sample_bytes {
-        1 => {
-            let (Some(s), Some(d)) = (unsafe { crate::ffi_slice(src, samples) }, unsafe { crate::ffi_slice_mut(dst, samples) }) else { return -1; };
-            flip_rgb_typed(s, d, width, height, hf, vf);
-            0
-        }
-        2 => {
-            let (Some(s), Some(d)) = (unsafe { crate::ffi_slice(src.cast::<u16>(), samples) }, unsafe { crate::ffi_slice_mut(dst.cast::<u16>(), samples) }) else { return -1; };
-            flip_rgb_typed(s, d, width, height, hf, vf);
-            0
-        }
-        _ => -1,
     }
+    unsafe { crate::mars_isp_flip_v1(src, dst, width, height, 3, sample_bytes, hflip, vflip) }
 }
 
 /// Configurable parameters for `mars_isp_auto_wb_lift_v3` and `mars_isp_auto_wb_lift_u16_v2`.

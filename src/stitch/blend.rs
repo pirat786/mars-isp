@@ -194,7 +194,14 @@ impl TwoBandBlender {
     }
 }
 
-fn box_blur_1d_into(src: &[u8], overlap_pixels: usize, channels: usize, radius: usize, out: &mut Vec<f32>, prefix: &mut Vec<f32>) {
+fn box_blur_1d_into<T: crate::SampleConvert>(
+    src: &[T],
+    overlap_pixels: usize,
+    channels: usize,
+    radius: usize,
+    out: &mut Vec<f32>,
+    prefix: &mut Vec<f32>,
+) {
     let needed = overlap_pixels * channels;
     out.resize(needed, 0.0);
     if overlap_pixels == 0 {
@@ -206,7 +213,7 @@ fn box_blur_1d_into(src: &[u8], overlap_pixels: usize, channels: usize, radius: 
         prefix.push(0.0f32);
         let mut acc = 0.0f32;
         for x in 0..overlap_pixels {
-            acc += src[x * channels + c] as f32;
+            acc += src[x * channels + c].to_f32();
             prefix.push(acc);
         }
         for x in 0..overlap_pixels {
@@ -323,30 +330,6 @@ impl Blender for TwoBandBlender {
     }
 }
 
-/// Smooths a 1D row of `width * channels` f32 values using a symmetric prefix-sum box blur.
-fn box_blur_1d_f32(src: &[f32], width: usize, channels: usize, radius: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; width * channels];
-    if width == 0 {
-        return out;
-    }
-    let r = radius.max(1);
-    for c in 0..channels {
-        let mut prefix = Vec::with_capacity(width + 1);
-        prefix.push(0.0f32);
-        let mut acc = 0.0f32;
-        for x in 0..width {
-            acc += src[x * channels + c];
-            prefix.push(acc);
-        }
-        for x in 0..width {
-            let lo = x.saturating_sub(r);
-            let hi = (x + r + 1).min(width);
-            out[x * channels + c] = (prefix[hi] - prefix[lo]) / ((hi - lo) as f32);
-        }
-    }
-    out
-}
-
 /// Equalizes a vertical radial brightness gradient across `strip` (`width * height * channels`)
 /// so its bottom `tail_rows` match the smoothed per-column brightness of `tail` (`width * tail_rows * channels`).
 ///
@@ -388,8 +371,11 @@ pub fn equalize_vertical_ramp(
         mean_top[i] *= inv_m;
     }
 
-    let smooth_bot = box_blur_1d_f32(&mean_bot, width, channels, smooth_radius);
-    let smooth_top = box_blur_1d_f32(&mean_top, width, channels, smooth_radius);
+    let mut smooth_bot = Vec::new();
+    let mut smooth_top = Vec::new();
+    let mut prefix = Vec::with_capacity(width + 1);
+    box_blur_1d_into(&mean_bot, width, channels, smooth_radius, &mut smooth_bot, &mut prefix);
+    box_blur_1d_into(&mean_top, width, channels, smooth_radius, &mut smooth_top, &mut prefix);
 
     let (g_min, g_max) = (gain_clamp.0.min(gain_clamp.1), gain_clamp.0.max(gain_clamp.1));
     let mut gain = vec![1.0f32; row_bytes];

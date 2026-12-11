@@ -1,21 +1,6 @@
 use core::slice;
 
-#[inline(always)]
-fn reflect_idx(i: isize, len: usize) -> usize {
-    if len <= 1 {
-        return 0;
-    }
-    if i < 0 {
-        ((-i - 1) as usize) % len
-    } else if i as usize >= len {
-        let over = i as usize - len;
-        (len - 1).saturating_sub(over % len)
-    } else {
-        i as usize
-    }
-}
-
-use crate::{median9_f32 as median9, median9_u16};
+use crate::{median9_f32 as median9, median9_u16, reflect_idx};
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]

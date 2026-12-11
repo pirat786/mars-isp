@@ -299,3 +299,40 @@ pub(crate) fn parallel_zip_rows<S: Sync, D: Send, F: Fn(usize, &[S], &mut [D]) +
         f(0, src, dst);
     }
 }
+
+pub(crate) fn parallel_zip2_mut<D1: Send, D2: Send, F: Fn(usize, &mut [D1], &mut [D2]) + Sync>(
+    dst1: &mut [D1],
+    dst2: &mut [D2],
+    row_elems: usize,
+    rows: usize,
+    pixels: usize,
+    min_pixels: usize,
+    f: F,
+) {
+    let threads = parallel_threads(rows, pixels, min_pixels);
+    if threads > 1 && row_elems > 0 {
+        let rows_per = rows.div_ceil(threads);
+        let chunks: Vec<(usize, SendMutPtr<D1>, usize, SendMutPtr<D2>, usize)> = dst1
+            .chunks_mut(rows_per * row_elems)
+            .zip(dst2.chunks_mut(rows_per * row_elems))
+            .enumerate()
+            .map(|(t_idx, (c1, c2))| {
+                (
+                    t_idx * rows_per,
+                    SendMutPtr(c1.as_mut_ptr()),
+                    c1.len(),
+                    SendMutPtr(c2.as_mut_ptr()),
+                    c2.len(),
+                )
+            })
+            .collect();
+        parallel_for(chunks.len(), threads, |i| {
+            let (y0, p1, l1, p2, l2) = &chunks[i];
+            let c1 = unsafe { core::slice::from_raw_parts_mut(p1.0, *l1) };
+            let c2 = unsafe { core::slice::from_raw_parts_mut(p2.0, *l2) };
+            f(*y0, c1, c2);
+        });
+    } else {
+        f(0, dst1, dst2);
+    }
+}

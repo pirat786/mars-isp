@@ -21,31 +21,7 @@ fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
     k
 }
 
-trait BlurSample: Copy + Send + Sync {
-    fn to_f32(self) -> f32;
-    fn from_f32(v: f32) -> Self;
-}
-
-impl BlurSample for u8 {
-    #[inline(always)]
-    fn to_f32(self) -> f32 { self as f32 }
-    #[inline(always)]
-    fn from_f32(v: f32) -> Self { (v + 0.5).clamp(0.0, 255.0) as u8 }
-}
-
-impl BlurSample for u16 {
-    #[inline(always)]
-    fn to_f32(self) -> f32 { self as f32 }
-    #[inline(always)]
-    fn from_f32(v: f32) -> Self { (v + 0.5).clamp(0.0, 65535.0) as u16 }
-}
-
-impl BlurSample for f32 {
-    #[inline(always)]
-    fn to_f32(self) -> f32 { self }
-    #[inline(always)]
-    fn from_f32(v: f32) -> Self { v }
-}
+use crate::SampleConvert as BlurSample;
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 #[target_feature(enable = "avx2")]
@@ -415,26 +391,7 @@ fn sobel_3x3_f32(src: &[f32], gx: &mut [f32], gy: &mut [f32], w: usize, h: usize
         }
     };
 
-    let threads = crate::parallel_threads(h, w * h, 16_384);
-    if threads > 1 && w > 0 {
-        let rows_per = h.div_ceil(threads);
-        let n_chunks = h.div_ceil(rows_per);
-        let gx_addr = gx.as_mut_ptr() as usize;
-        let gy_addr = gy.as_mut_ptr() as usize;
-        crate::parallel_for(n_chunks, threads, |t| {
-            let y0 = t * rows_per;
-            let cnt_rows = (h - y0).min(rows_per);
-            let off = y0 * w;
-            let len = cnt_rows * w;
-            unsafe {
-                let gxb = std::slice::from_raw_parts_mut((gx_addr as *mut f32).add(off), len);
-                let gyb = std::slice::from_raw_parts_mut((gy_addr as *mut f32).add(off), len);
-                run_band(y0, gxb, gyb);
-            }
-        });
-    } else {
-        run_band(0, gx, gy);
-    }
+    crate::parallel_zip2_mut(gx, gy, w, h, w * h, 16_384, run_band);
 }
 
 /// 3x3 Sobel gradients (`gx`, `gy` as `f32`) on 2D grayscale image (`u8`/`u16`/`f32`).

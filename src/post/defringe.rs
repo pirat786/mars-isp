@@ -759,19 +759,20 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
         return 0;
     }
 
-    if sample_bytes != 1 || samples > isize::MAX as usize {
+    if sample_bytes != 1 {
         return -1;
     }
 
-    let s = unsafe { slice::from_raw_parts(src, samples) };
-    let d = unsafe { slice::from_raw_parts_mut(dst, samples) };
+    let (Some(s), Some(d)) = (
+        unsafe { crate::ffi_slice(src, samples) },
+        unsafe { crate::ffi_slice_mut(dst, samples) },
+    ) else {
+        return -1;
+    };
     let planes = super::chroma_denoise::compute_chroma_planes(s, width, height, strength_nr, 1.0, 128.0, nr_config);
     if strength_df <= 0.0 {
         let stride = width * 3;
-        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
-        let use_avx2 = false;
+        let use_avx2 = crate::has_avx2();
         crate::parallel_rows_mut(d, stride, height, pixels, 131_072, |y_start, dst_chunk| {
             let mut csc = super::chroma_denoise::ChromaRowScratch::new(planes.sw, width);
             for (dy, dst_row) in dst_chunk.chunks_exact_mut(stride).enumerate() {

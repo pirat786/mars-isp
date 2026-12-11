@@ -5,11 +5,6 @@ use crate::{
     parallel_threads, parallel_zip_rows,
 };
 
-#[inline(always)]
-pub(super) fn clamp_idx(i: isize, len: usize) -> usize {
-    i.clamp(0, (len - 1) as isize) as usize
-}
-
 // ============================================================================
 // 1. CLAHE (Contrast Limited Adaptive Histogram Equalization)
 // ============================================================================

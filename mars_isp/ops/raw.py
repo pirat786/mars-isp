@@ -8,6 +8,8 @@ from mars_isp._ffi import (
     _C_FLOAT,
     _C_PTR,
     _C_SIZE,
+    _alloc_out_buf,
+    _bayer_pattern_id,
     _check_bayer_out,
     _isp_function,
     _load_stream_isp,
@@ -17,7 +19,6 @@ from mars_isp._ffi import (
 if TYPE_CHECKING:
     import numpy as np
 
-_BAYER_PATTERNS = {"RGGB": 0, "BGGR": 1, "GRBG": 2, "GBRG": 3}
 _BAYER_ARGS = (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE)
 _DEMOSAIC_SYMBOLS = {
     "ea": "mars_isp_demosaic_v1",
@@ -57,7 +58,7 @@ def demosaic(raw: np.ndarray, pattern: str, *, out: np.ndarray | None = None, me
     """
     import numpy as np
 
-    code = _BAYER_PATTERNS.get(pattern.upper())
+    code = _bayer_pattern_id(pattern)
     if code is None or raw.ndim != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         raise ValueError("Expected a uint8 or uint16 Bayer plane and an RGGB/BGGR/GRBG/GBRG pattern")
     shape = (*raw.shape, 3)
@@ -102,7 +103,7 @@ def bayer_cells(raw: np.ndarray, pattern: str, cell_step: int = 1, *, out: np.nd
     """Downsample 2x2 Bayer cells to RGB with step ``cell_step``, or return None if unavailable."""
     import numpy as np
 
-    code = _BAYER_PATTERNS.get(pattern.upper())
+    code = _bayer_pattern_id(pattern)
     if code is None or raw.ndim != 2 or raw.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
         raise ValueError("Expected a uint8 or uint16 Bayer plane and an RGGB/BGGR/GRBG/GBRG pattern")
     h, w = raw.shape
@@ -168,17 +169,7 @@ def correct_defect_pixels(
     h, w = src.shape
     if h == 0 or w == 0:
         return src.copy(), 0
-    if (
-        out is None
-        or out.shape != (h, w)
-        or out.dtype != target_dtype
-        or not out.flags.c_contiguous
-        or not out.flags.writeable
-        or np.shares_memory(src, out)
-    ):
-        dst = np.empty((h, w), dtype=target_dtype)
-    else:
-        dst = out
+    dst = _alloc_out_buf(out, (h, w), target_dtype, src)
     dys_ptr = dxs_ptr = None
     dcount = 0
     if defect_map is not None:
@@ -294,7 +285,7 @@ def estimate_cfa_black(
 
     if raw is None or getattr(raw, "ndim", 0) != 2:
         return None
-    pat_code = _BAYER_PATTERNS.get(str(pattern).upper())
+    pat_code = _bayer_pattern_id(str(pattern))
     if pat_code is None:
         return None
     arr = np.asarray(raw)
