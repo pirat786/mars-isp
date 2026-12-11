@@ -98,18 +98,20 @@ pub(super) fn cfa_subplanes_process<T, S, F, G, H>(
         (sw, sh, process_sub(&sub, sw, sh))
     };
 
-    let results = std::thread::scope(|scope| {
-        let h0 = scope.spawn(|| process_phase(0, 0));
-        let h1 = scope.spawn(|| process_phase(0, 1));
-        let h2 = scope.spawn(|| process_phase(1, 0));
-        let r3 = process_phase(1, 1);
-        let r0 = h0.join().unwrap_or_else(|_| process_phase(0, 0));
-        let r1 = h1.join().unwrap_or_else(|_| process_phase(0, 1));
-        let r2 = h2.join().unwrap_or_else(|_| process_phase(1, 0));
-        [r0, r1, r2, r3]
+    let phases = [(0usize, 0usize), (0, 1), (1, 0), (1, 1)];
+    let slots: [std::sync::Mutex<Option<(usize, usize, Vec<S>)>>; 4] = Default::default();
+    crate::parallel_for(4, 4, |idx| {
+        let (oy, ox) = phases[idx];
+        let res = process_phase(oy, ox);
+        if let Ok(mut g) = slots[idx].lock() {
+            *g = Some(res);
+        }
     });
 
-    for ((oy, ox), (sw, sh, clean)) in [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().zip(results) {
+    for ((oy, ox), slot) in phases.into_iter().zip(slots) {
+        let Some((sw, sh, clean)) = slot.into_inner().ok().flatten() else {
+            continue;
+        };
         let mut it = clean.into_iter();
         for sy in 0..sh {
             let row = &mut buf[(oy + sy * 2) * width..];

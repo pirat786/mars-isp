@@ -101,16 +101,11 @@ fn downscale_view(view: ImageView<'_>, factor: usize) -> Result<ImageBuf, Stitch
     let channels = view.format.channels();
     let mut out = ImageBuf::new(new_w, new_h, view.format)?;
     let row_bytes = new_w * channels;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
-        .min(new_h);
-    if threads <= 1 || new_h < 32 {
-        for y in 0..new_h {
+    let run_rows = |y_start: usize, chunk: &mut [u8]| {
+        for (dy, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let y = y_start + dy;
             let sy0 = (y * f).min(view.height - 1);
             let sy1 = ((y + 1) * f).min(view.height).max(sy0 + 1);
-            let dst_row = &mut out.data[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..new_w {
                 let sx0 = (x * f).min(view.width - 1);
                 let sx1 = ((x + 1) * f).min(view.width).max(sx0 + 1);
@@ -128,36 +123,11 @@ fn downscale_view(view: ImageView<'_>, factor: usize) -> Result<ImageBuf, Stitch
                 }
             }
         }
+    };
+    if new_h < 32 {
+        run_rows(0, &mut out.data);
     } else {
-        let rows_per = new_h.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (t_idx, chunk) in out.data.chunks_mut(rows_per * row_bytes).enumerate() {
-                let y_start = t_idx * rows_per;
-                scope.spawn(move || {
-                    for (dy, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-                        let y = y_start + dy;
-                        let sy0 = (y * f).min(view.height - 1);
-                        let sy1 = ((y + 1) * f).min(view.height).max(sy0 + 1);
-                        for x in 0..new_w {
-                            let sx0 = (x * f).min(view.width - 1);
-                            let sx1 = ((x + 1) * f).min(view.width).max(sx0 + 1);
-                            let count = ((sy1 - sy0) * (sx1 - sx0)) as u32;
-                            let d_idx = x * channels;
-                            for c in 0..channels {
-                                let mut sum = 0u32;
-                                for sy in sy0..sy1 {
-                                    let src_row = view.row(sy);
-                                    for sx in sx0..sx1 {
-                                        sum += src_row[sx * channels + c] as u32;
-                                    }
-                                }
-                                dst_row[d_idx + c] = (sum / count) as u8;
-                            }
-                        }
-                    }
-                });
-            }
-        });
+        crate::parallel_rows_mut(&mut out.data, row_bytes, new_h, new_w * new_h, 32 * 32, run_rows);
     }
     Ok(out)
 }
@@ -180,20 +150,18 @@ fn search_sad_parallel(
     }
 
     let margin = roi_margin.clamp(0.0, 0.45);
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(overlaps.len())
-        .max(1);
+    let threads = crate::resolve_max_threads().min(overlaps.len()).max(1);
     let chunk_size = overlaps.len().div_ceil(threads);
+    let n_chunks = overlaps.len().div_ceil(chunk_size);
+    let global_best = std::sync::Mutex::new((min_ov, 0isize, u64::MAX));
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for chunk in overlaps.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut best_sad = u64::MAX;
-                let mut best_ov = chunk[0];
-                let mut best_dy = 0isize;
+    crate::parallel_for(n_chunks, threads, |t_idx| {
+        let start = t_idx * chunk_size;
+        let end = (start + chunk_size).min(overlaps.len());
+        let chunk = &overlaps[start..end];
+        let mut best_sad = u64::MAX;
+        let mut best_ov = chunk[0];
+        let mut best_dy = 0isize;
 
                 for &overlap in chunk {
                     let prev_x0 = prev.width - overlap;
@@ -355,20 +323,13 @@ fn search_sad_parallel(
                         }
                     }
                 }
-                (best_ov, best_dy, best_sad)
-            }));
-        }
-
-        let mut global_best = (min_ov, 0isize, u64::MAX);
-        for h in handles {
-            if let Ok(res) = h.join() {
-                if res.2 < global_best.2 {
-                    global_best = res;
-                }
+        if let Ok(mut g) = global_best.lock() {
+            if best_sad < g.2 {
+                *g = (best_ov, best_dy, best_sad);
             }
         }
-        global_best
-    })
+    });
+    global_best.into_inner().unwrap_or((min_ov, 0, u64::MAX))
 }
 
 /// Transposes an `ImageView` (`H x W` -> `W x H`) into an owned `ImageBuf` using cache-friendly 32x32 tiles in parallel.
@@ -378,11 +339,7 @@ pub fn transpose_view(view: ImageView<'_>) -> Result<ImageBuf, StitchError> {
     let w = view.width;
     let h = view.height;
     let dst_stride = h * channels;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
-        .min(w.max(1));
+    let threads = crate::resolve_max_threads().min(w.max(1));
 
     const TILE: usize = 32;
     if threads <= 1 || w * h < 16384 {
@@ -403,27 +360,31 @@ pub fn transpose_view(view: ImageView<'_>) -> Result<ImageBuf, StitchError> {
         }
     } else {
         let cols_per = w.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (t_idx, dst_chunk) in out.data.chunks_mut(cols_per * dst_stride).enumerate() {
-                let x_start = t_idx * cols_per;
-                let x_end = (x_start + cols_per).min(w);
-                scope.spawn(move || {
-                    for y0 in (0..h).step_by(TILE) {
-                        let y1 = (y0 + TILE).min(h);
-                        for x0 in (x_start..x_end).step_by(TILE) {
-                            let x1 = (x0 + TILE).min(x_end);
-                            for y in y0..y1 {
-                                let src_row = view.row(y);
-                                for x in x0..x1 {
-                                    let s_idx = x * channels;
-                                    let d_idx = (x - x_start) * dst_stride + y * channels;
-                                    dst_chunk[d_idx..d_idx + channels]
-                                        .copy_from_slice(&src_row[s_idx..s_idx + channels]);
-                                }
-                            }
+        let slots: Vec<std::sync::Mutex<Option<(usize, &mut [u8])>>> = out
+            .data
+            .chunks_mut(cols_per * dst_stride)
+            .enumerate()
+            .map(|(t_idx, dst_chunk)| std::sync::Mutex::new(Some((t_idx * cols_per, dst_chunk))))
+            .collect();
+        crate::parallel_for(slots.len(), threads, |t_idx| {
+            let Some((x_start, dst_chunk)) = slots[t_idx].lock().ok().and_then(|mut g| g.take()) else {
+                return;
+            };
+            let x_end = (x_start + cols_per).min(w);
+            for y0 in (0..h).step_by(TILE) {
+                let y1 = (y0 + TILE).min(h);
+                for x0 in (x_start..x_end).step_by(TILE) {
+                    let x1 = (x0 + TILE).min(x_end);
+                    for y in y0..y1 {
+                        let src_row = view.row(y);
+                        for x in x0..x1 {
+                            let s_idx = x * channels;
+                            let d_idx = (x - x_start) * dst_stride + y * channels;
+                            dst_chunk[d_idx..d_idx + channels]
+                                .copy_from_slice(&src_row[s_idx..s_idx + channels]);
                         }
                     }
-                });
+                }
             }
         });
     }
@@ -547,22 +508,22 @@ pub fn align_vertical_sectors_ncc(
     let n_shifts = end_row - start_row + 1;
     let n_elem = (h_tpl * sector_w) as f64;
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(sectors)
-        .max(1);
+    let threads = crate::resolve_max_threads().min(sectors).max(1);
     let chunk_sec = sectors.div_ceil(threads);
+    let slots: Vec<std::sync::Mutex<Option<(usize, &mut [f32], &mut [f32])>>> = out_shifts
+        .chunks_mut(chunk_sec)
+        .zip(out_nccs.chunks_mut(chunk_sec))
+        .enumerate()
+        .map(|(t_idx, (sh_chunk, ncc_chunk))| {
+            std::sync::Mutex::new(Some((t_idx * chunk_sec, sh_chunk, ncc_chunk)))
+        })
+        .collect();
 
-    std::thread::scope(|scope| {
-        for (t_idx, (sh_chunk, ncc_chunk)) in out_shifts
-            .chunks_mut(chunk_sec)
-            .zip(out_nccs.chunks_mut(chunk_sec))
-            .enumerate()
-        {
-            let q_base = t_idx * chunk_sec;
-            scope.spawn(move || {
-                let mut scores = vec![-1.0f32; n_shifts];
+    crate::parallel_for(slots.len(), threads, |t_idx| {
+        let Some((q_base, sh_chunk, ncc_chunk)) = slots[t_idx].lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        let mut scores = vec![-1.0f32; n_shifts];
                 for local_q in 0..sh_chunk.len() {
                     let q = q_base + local_q;
                     let c0 = q * sector_w;
@@ -637,8 +598,6 @@ pub fn align_vertical_sectors_ncc(
                     ncc_chunk[local_q] = best_val;
                     sh_chunk[local_q] = (start_row as f32) + subpixel_peak_1d(&scores, best_idx);
                 }
-            });
-        }
     });
 
     (out_shifts, out_nccs)
@@ -668,22 +627,22 @@ pub fn align_horizontal_sectors_ncc(
     let n_shifts = 2 * limit + 1;
     let n_elem = (band * sector_w) as f64;
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(sectors)
-        .max(1);
+    let threads = crate::resolve_max_threads().min(sectors).max(1);
     let chunk_sec = sectors.div_ceil(threads);
+    let slots: Vec<std::sync::Mutex<Option<(usize, &mut [f32], &mut [f32])>>> = out_dx
+        .chunks_mut(chunk_sec)
+        .zip(out_nccs.chunks_mut(chunk_sec))
+        .enumerate()
+        .map(|(t_idx, (dx_chunk, ncc_chunk))| {
+            std::sync::Mutex::new(Some((t_idx * chunk_sec, dx_chunk, ncc_chunk)))
+        })
+        .collect();
 
-    std::thread::scope(|scope| {
-        for (t_idx, (dx_chunk, ncc_chunk)) in out_dx
-            .chunks_mut(chunk_sec)
-            .zip(out_nccs.chunks_mut(chunk_sec))
-            .enumerate()
-        {
-            let q_base = t_idx * chunk_sec;
-            scope.spawn(move || {
-                let mut scores = vec![-1.0f32; n_shifts];
+    crate::parallel_for(slots.len(), threads, |t_idx| {
+        let Some((q_base, dx_chunk, ncc_chunk)) = slots[t_idx].lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        let mut scores = vec![-1.0f32; n_shifts];
                 for local_q in 0..dx_chunk.len() {
                     let q = q_base + local_q;
                     let c0 = q * sector_w;
@@ -721,9 +680,19 @@ pub fn align_horizontal_sectors_ncc(
                                     dot += va * vb;
                                 }
                             } else {
-                                for x in 0..sector_w {
+                                let part1 = cols - shift_c;
+                                let rb1 = &rb[shift_c..cols];
+                                let rb2 = &rb[..sector_w - part1];
+                                for x in 0..part1 {
                                     let va = ra[x] as f64;
-                                    let vb = rb[(shift_c + x) % cols] as f64;
+                                    let vb = rb1[x] as f64;
+                                    sum_b += vb;
+                                    sum_bb += vb * vb;
+                                    dot += va * vb;
+                                }
+                                for (x, &vb_raw) in rb2.iter().enumerate() {
+                                    let va = ra[part1 + x] as f64;
+                                    let vb = vb_raw as f64;
                                     sum_b += vb;
                                     sum_bb += vb * vb;
                                     dot += va * vb;
@@ -747,8 +716,6 @@ pub fn align_horizontal_sectors_ncc(
                     ncc_chunk[local_q] = best_val;
                     dx_chunk[local_q] = subpixel_peak_1d(&scores, best_idx) - (limit as f32);
                 }
-            });
-        }
     });
 
     (out_dx, out_nccs)

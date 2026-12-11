@@ -185,17 +185,11 @@ fn morph_box_t<T: Copy + PartialOrd + Send + Sync>(
 
         if threads > 1 {
             let per = strips.div_ceil(threads);
-            std::thread::scope(|scope| {
-                for t in 0..threads {
-                    let s0 = t * per;
-                    let s1 = ((t + 1) * per).min(strips);
-                    if s0 < s1 {
-                        scope.spawn(move || {
-                            for s in s0..s1 {
-                                process_strip(s);
-                            }
-                        });
-                    }
+            crate::parallel_for(threads, threads, |t| {
+                let s0 = t * per;
+                let s1 = ((t + 1) * per).min(strips);
+                for s in s0..s1 {
+                    process_strip(s);
                 }
             });
         } else {
@@ -347,19 +341,22 @@ pub extern "C" fn mars_isp_noise_sigma_v1(
 
     if threads > 1 {
         let per = inner_rows.div_ceil(threads);
-        let mut locals = vec![[0_u32; 1024]; threads];
-        std::thread::scope(|scope| {
-            for (t, lh) in locals.iter_mut().enumerate() {
-                let y0 = 1 + t * per;
-                let y1 = (1 + (t + 1) * per).min(h - 1);
-                if y0 < y1 {
-                    scope.spawn(move || process_band(y0, y1, lh));
+        let locals: Vec<std::sync::Mutex<[u32; 1024]>> =
+            (0..threads).map(|_| std::sync::Mutex::new([0_u32; 1024])).collect();
+        crate::parallel_for(threads, threads, |t| {
+            let y0 = 1 + t * per;
+            let y1 = (1 + (t + 1) * per).min(h - 1);
+            if y0 < y1 {
+                if let Ok(mut lh) = locals[t].lock() {
+                    process_band(y0, y1, &mut lh);
                 }
             }
         });
-        for lh in &locals {
-            for (d, &s) in hist.iter_mut().zip(lh.iter()) {
-                *d += s;
+        for m in locals {
+            if let Ok(lh) = m.into_inner() {
+                for (d, &s) in hist.iter_mut().zip(lh.iter()) {
+                    *d += s;
+                }
             }
         }
     } else {

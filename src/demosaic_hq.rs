@@ -34,11 +34,17 @@ fn run_banded<T: Sample>(
     if threads > 1 {
         let rows_per = height.div_ceil(threads).max(BAND_ROWS.min(height));
         let band_elems = rows_per * stride;
-        std::thread::scope(|scope| {
-            for (b_idx, chunk) in dst.chunks_mut(band_elems).enumerate() {
-                let y0 = b_idx * rows_per;
-                let y1 = (y0 + chunk.len() / stride).min(height);
-                scope.spawn(move || band_fn(src, chunk, y0, y1, width, height, colors, max_val));
+        let slots: Vec<std::sync::Mutex<Option<(usize, &mut [T])>>> = dst
+            .chunks_mut(band_elems)
+            .enumerate()
+            .map(|(b_idx, chunk)| std::sync::Mutex::new(Some((b_idx * rows_per, chunk))))
+            .collect();
+        crate::parallel_for(slots.len(), threads, |b_idx| {
+            if let Ok(mut g) = slots[b_idx].lock() {
+                if let Some((y0, chunk)) = g.take() {
+                    let y1 = (y0 + chunk.len() / stride).min(height);
+                    band_fn(src, chunk, y0, y1, width, height, colors, max_val);
+                }
             }
         });
         return;

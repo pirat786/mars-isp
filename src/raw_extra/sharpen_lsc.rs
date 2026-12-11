@@ -643,31 +643,31 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v2(
 
         let (mut rim_hist, mut fb_hist) = if threads > 1 && pair_rows >= 64 {
             let chunk = pair_rows.div_ceil(threads);
-            let parts: Vec<_> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for t in 0..threads {
-                    let py0 = t * chunk;
-                    if py0 >= pair_rows {
-                        break;
+            let n_chunks = pair_rows.div_ceil(chunk);
+            let acc: std::sync::Mutex<Option<([Vec<u32>; 4], [Vec<u32>; 4])>> = std::sync::Mutex::new(None);
+            crate::parallel_for(n_chunks, threads, |t| {
+                let py0 = t * chunk;
+                let py1 = (py0 + chunk).min(pair_rows);
+                let (r_p, f_p) = scan_pairs(py0, py1);
+                if let Ok(mut guard) = acc.lock() {
+                    if let Some((ref mut r_acc, ref mut f_acc)) = *guard {
+                        for ch in 0..4 {
+                            for (a, &b) in r_acc[ch].iter_mut().zip(r_p[ch].iter()) {
+                                *a += b;
+                            }
+                            for (a, &b) in f_acc[ch].iter_mut().zip(f_p[ch].iter()) {
+                                *a += b;
+                            }
+                        }
+                    } else {
+                        *guard = Some((r_p, f_p));
                     }
-                    let py1 = (py0 + chunk).min(pair_rows);
-                    handles.push(scope.spawn(move || scan_pairs(py0, py1)));
                 }
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
-            let mut it = parts.into_iter();
-            let (mut r_acc, mut f_acc) = it.next().unwrap_or_else(|| scan_pairs(0, pair_rows));
-            for (r_p, f_p) in it {
-                for ch in 0..4 {
-                    for (a, &b) in r_acc[ch].iter_mut().zip(r_p[ch].iter()) {
-                        *a += b;
-                    }
-                    for (a, &b) in f_acc[ch].iter_mut().zip(f_p[ch].iter()) {
-                        *a += b;
-                    }
-                }
-            }
-            (r_acc, f_acc)
+            acc.into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| scan_pairs(0, pair_rows))
         } else {
             scan_pairs(0, pair_rows)
         };
@@ -816,14 +816,20 @@ pub unsafe extern "C" fn mars_isp_stack_accum_u16_v1(
 
     if threads > 1 {
         let chunk = len.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (((p_c, s_c), n_c), x_c) in p_s
-                .chunks(chunk)
-                .zip(sum_s.chunks_mut(chunk))
-                .zip(mn_s.chunks_mut(chunk))
-                .zip(mx_s.chunks_mut(chunk))
-            {
-                scope.spawn(move || update_chunk(p_c, s_c, n_c, x_c));
+        let n_chunks = len.div_ceil(chunk);
+        let p_addr = p_s.as_ptr() as usize;
+        let sum_addr = sum_s.as_mut_ptr() as usize;
+        let mn_addr = mn_s.as_mut_ptr() as usize;
+        let mx_addr = mx_s.as_mut_ptr() as usize;
+        crate::parallel_for(n_chunks, threads, |t| {
+            let start = t * chunk;
+            let count = (len - start).min(chunk);
+            unsafe {
+                let p_c = slice::from_raw_parts((p_addr as *const u16).add(start), count);
+                let s_c = slice::from_raw_parts_mut((sum_addr as *mut f32).add(start), count);
+                let n_c = slice::from_raw_parts_mut((mn_addr as *mut u16).add(start), count);
+                let x_c = slice::from_raw_parts_mut((mx_addr as *mut u16).add(start), count);
+                update_chunk(p_c, s_c, n_c, x_c);
             }
         });
     } else {
@@ -866,27 +872,22 @@ pub unsafe extern "C" fn mars_isp_defect_map_u16_v1(
 
     let mut hist = if threads > 1 {
         let chunk = pixels.div_ceil(threads);
-        let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for sub in s.chunks(chunk) {
-                handles.push(scope.spawn(move || {
-                    let mut h_loc = vec![0u32; 65_536];
-                    for &v in sub {
-                        h_loc[usize::from(v)] += 1;
-                    }
-                    h_loc
-                }));
+        let n_chunks = pixels.div_ceil(chunk);
+        let acc = std::sync::Mutex::new(vec![0u32; 65_536]);
+        crate::parallel_for(n_chunks, threads, |t| {
+            let start = t * chunk;
+            let end = (start + chunk).min(pixels);
+            let mut h_loc = vec![0u32; 65_536];
+            for &v in &s[start..end] {
+                h_loc[usize::from(v)] += 1;
             }
-            handles.into_iter().filter_map(|jh| jh.join().ok()).collect()
+            if let Ok(mut g) = acc.lock() {
+                for (a, &b) in g.iter_mut().zip(h_loc.iter()) {
+                    *a += b;
+                }
+            }
         });
-        let mut it = parts.into_iter();
-        let mut acc = it.next().unwrap_or_else(|| vec![0u32; 65_536]);
-        for p in it {
-            for (a, &b) in acc.iter_mut().zip(p.iter()) {
-                *a += b;
-            }
-        }
-        acc
+        acc.into_inner().unwrap_or_else(|e| e.into_inner())
     } else {
         let mut h_loc = vec![0u32; 65_536];
         for &v in s {
@@ -950,25 +951,30 @@ pub unsafe extern "C" fn mars_isp_defect_map_u16_v1(
         Vec::new()
     } else if threads > 1 {
         let rows_per = h.div_ceil(threads);
-        let parts: Vec<Vec<(i32, i32)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for (t_idx, chunk) in s.chunks(rows_per * w).enumerate() {
-                let y_base = t_idx * rows_per;
-                handles.push(scope.spawn(move || {
-                    let mut pts = Vec::new();
-                    for (dy, row) in chunk.chunks_exact(w).enumerate() {
-                        let yi = (y_base + dy) as i32;
-                        for (x, &v) in row.iter().enumerate() {
-                            if u32::from(v) >= thr_u32 {
-                                pts.push((yi, x as i32));
-                            }
-                        }
+        let n_chunks = h.div_ceil(rows_per);
+        let slots: Vec<std::sync::Mutex<Vec<(i32, i32)>>> =
+            (0..n_chunks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        crate::parallel_for(n_chunks, threads, |t_idx| {
+            let y_base = t_idx * rows_per;
+            let y_end = (y_base + rows_per).min(h);
+            let mut pts = Vec::new();
+            for y in y_base..y_end {
+                let row = &s[y * w..(y + 1) * w];
+                let yi = y as i32;
+                for (x, &v) in row.iter().enumerate() {
+                    if u32::from(v) >= thr_u32 {
+                        pts.push((yi, x as i32));
                     }
-                    pts
-                }));
+                }
             }
-            handles.into_iter().filter_map(|jh| jh.join().ok()).collect()
+            if let Ok(mut g) = slots[t_idx].lock() {
+                *g = pts;
+            }
         });
+        let parts: Vec<Vec<(i32, i32)>> = slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().ok())
+            .collect();
         let total: usize = parts.iter().map(Vec::len).sum();
         let mut all = Vec::with_capacity(total);
         for mut p in parts {

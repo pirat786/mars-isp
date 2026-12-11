@@ -519,35 +519,31 @@ pub unsafe extern "C" fn mars_isp_align_sad_v1(
         let threads = 1usize;
         if threads > 1 && cands.len() >= 16 {
             let chunk = cands.len().div_ceil(threads);
-            let parts: Vec<(usize, usize, i32, f32)> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for (t_idx, sub) in cands.chunks(chunk).enumerate() {
-                    let base = t_idx * chunk;
-                    handles.push(scope.spawn(move || {
-                        let mut b_idx = usize::MAX;
-                        let mut b_ov = min_ov;
-                        let mut b_dy = 0i32;
-                        let mut b_sad = f32::INFINITY;
-                        for (i, &(ov, dy)) in sub.iter().enumerate() {
-                            let s = eval_sad(ov, dy);
-                            if s < b_sad {
-                                b_sad = s;
-                                b_ov = ov;
-                                b_dy = dy;
-                                b_idx = base + i;
-                            }
-                        }
-                        (b_idx, b_ov, b_dy, b_sad)
-                    }));
+            let n_chunks = cands.len().div_ceil(chunk);
+            let best_slot = std::sync::Mutex::new((usize::MAX, min_ov, 0i32, f32::INFINITY));
+            crate::parallel_for(n_chunks, threads, |t_idx| {
+                let base = t_idx * chunk;
+                let end = (base + chunk).min(cands.len());
+                let mut b_idx = usize::MAX;
+                let mut b_ov = min_ov;
+                let mut b_dy = 0i32;
+                let mut b_sad = f32::INFINITY;
+                for (i, &(ov, dy)) in cands[base..end].iter().enumerate() {
+                    let s = eval_sad(ov, dy);
+                    if s < b_sad {
+                        b_sad = s;
+                        b_ov = ov;
+                        b_dy = dy;
+                        b_idx = base + i;
+                    }
                 }
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                if let Ok(mut best) = best_slot.lock() {
+                    if b_sad < best.3 || (b_sad == best.3 && b_idx < best.0) {
+                        *best = (b_idx, b_ov, b_dy, b_sad);
+                    }
+                }
             });
-            let mut best = (usize::MAX, min_ov, 0i32, f32::INFINITY);
-            for cand in parts {
-                if cand.3 < best.3 || (cand.3 == best.3 && cand.0 < best.0) {
-                    best = cand;
-                }
-            }
+            let best = best_slot.into_inner().unwrap_or((usize::MAX, min_ov, 0, f32::INFINITY));
             (best.1, best.2, best.3)
         } else {
             let mut b_ov = min_ov;

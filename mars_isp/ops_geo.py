@@ -9,6 +9,7 @@ from mars_isp._ffi import (
     _C_INT,
     _C_PTR,
     _C_SIZE,
+    _alloc_out_buf,
     _isp_function,
 )
 
@@ -17,6 +18,19 @@ if TYPE_CHECKING:
 
 _INTERP_MODES = {"nearest": 0, "bilinear": 1, "linear": 1, "bicubic": 2, "cubic": 2}
 _BORDER_MODES = {"constant": 0, "replicate": 1, "reflect": 2}
+
+
+def _parse_2d_3d(arr, *, allowed_ch=(1, 3), allowed_dtypes=("uint8", "uint16")):
+    """Return ``(h, w, ch, tail)`` for a valid 2D/3D array, or ``None``."""
+    if arr is None or arr.dtype.name not in allowed_dtypes:
+        return None
+    if arr.ndim == 2:
+        h, w = arr.shape
+        return h, w, 1, ()
+    if arr.ndim == 3 and arr.shape[2] in allowed_ch:
+        h, w, ch = arr.shape
+        return h, w, ch, (ch,)
+    return None
 
 
 def remap(
@@ -36,17 +50,10 @@ def remap(
         "mars_isp_remap_v1",
         (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_INT, _C_INT, ctypes.c_uint16),
     )
-    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    parsed = _parse_2d_3d(src)
+    if fn is None or parsed is None:
         return None
-    if src.ndim == 2:
-        sh, sw = src.shape
-        ch = 1
-        tail = ()
-    elif src.ndim == 3 and src.shape[2] in (1, 3):
-        sh, sw, ch = src.shape
-        tail = (ch,)
-    else:
-        return None
+    sh, sw, ch, tail = parsed
     interp_i = _INTERP_MODES.get(interpolation.lower())
     border_i = _BORDER_MODES.get(border_mode.lower())
     if interp_i is None or border_i is None:
@@ -57,9 +64,7 @@ def remap(
         return None
     dh, dw = mx.shape
     src_c = np.require(src, requirements=["C", "A"])
-    out_shape = (dh, dw, *tail)
-    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty(out_shape, dtype=src_c.dtype)
+    out = _alloc_out_buf(out, (dh, dw, *tail), src_c.dtype, src_c)
     if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, dw, dh, mx.ctypes.data, my.ctypes.data, ch, int(src_c.itemsize), interp_i, border_i, int(border_value)) != 0:
         return None
     return out
@@ -88,17 +93,10 @@ def polar_unwrap(
         "mars_isp_polar_unwrap_v1",
         (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_SIZE, _C_INT, ctypes.c_uint16),
     )
-    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    parsed = _parse_2d_3d(src)
+    if fn is None or parsed is None:
         return None
-    if src.ndim == 2:
-        sh, sw = src.shape
-        ch = 1
-        tail = ()
-    elif src.ndim == 3 and src.shape[2] in (1, 3):
-        sh, sw, ch = src.shape
-        tail = (ch,)
-    else:
-        return None
+    sh, sw, ch, tail = parsed
     interp_i = _INTERP_MODES.get(interpolation.lower())
     if interp_i is None:
         raise ValueError(f"Unsupported interpolation={interpolation!r}")
@@ -107,9 +105,7 @@ def polar_unwrap(
     if out_h is None:
         out_h = max(1, int(round(abs(r_outer - r_inner))))
     src_c = np.require(src, requirements=["C", "A"])
-    out_shape = (int(out_h), int(out_w), *tail)
-    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty(out_shape, dtype=src_c.dtype)
+    out = _alloc_out_buf(out, (int(out_h), int(out_w), *tail), src_c.dtype, src_c)
     if fn(
         src_c.ctypes.data, sw, sh, out.ctypes.data, int(out_w), int(out_h),
         float(cx), float(cy), float(r_inner), float(r_outer),
@@ -146,21 +142,14 @@ def resize(
             from mars_isp._ffi import NativeUnavailableError
             raise NativeUnavailableError("mars_isp_resize_v1 is unavailable")
         return None
-    if src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    parsed = _parse_2d_3d(src, allowed_ch=(1, 3, 4))
+    if parsed is None:
         if strict:
-            raise ValueError("Expected uint8 or uint16 array")
-        return None
-    if src.ndim == 2:
-        sh, sw = src.shape
-        ch = 1
-        tail = ()
-    elif src.ndim == 3 and src.shape[2] in (1, 3, 4):
-        sh, sw, ch = src.shape
-        tail = (ch,)
-    else:
-        if strict:
+            if src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+                raise ValueError("Expected uint8 or uint16 array")
             raise ValueError("Expected 2D or 3D (1, 3, or 4 channels) array")
         return None
+    sh, sw, ch, tail = parsed
     if dsize is not None:
         width, height = dsize
     elif width is None or height is None:
@@ -171,9 +160,7 @@ def resize(
         width = max(1, int(round(sw * sx)))
         height = max(1, int(round(sh * sy)))
     src_c = np.require(src, requirements=["C", "A"])
-    out_shape = (int(height), int(width), *tail)
-    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty(out_shape, dtype=src_c.dtype)
+    out = _alloc_out_buf(out, (int(height), int(width), *tail), src_c.dtype, src_c)
     mode_i = 1 if chosen == "area" else 0
     rc = fn(src_c.ctypes.data, sw, sh, out.ctypes.data, int(width), int(height), ch, int(src_c.itemsize), mode_i)
     if rc != 0:
@@ -206,27 +193,18 @@ def rotate(
             from mars_isp._ffi import NativeUnavailableError
             raise NativeUnavailableError("mars_isp_rotate_v1 is unavailable")
         return None
-    if src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    parsed = _parse_2d_3d(src, allowed_ch=(1, 3, 4))
+    if parsed is None:
         if strict:
-            raise ValueError("Expected uint8 or uint16 array")
-        return None
-    if src.ndim == 2:
-        sh, sw = src.shape
-        ch = 1
-        tail = ()
-    elif src.ndim == 3 and src.shape[2] in (1, 3, 4):
-        sh, sw, ch = src.shape
-        tail = (ch,)
-    else:
-        if strict:
+            if src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+                raise ValueError("Expected uint8 or uint16 array")
             raise ValueError("Expected 2D or 3D (1, 3, or 4 channels) array")
         return None
+    sh, sw, ch, tail = parsed
     dw, dh = dsize if dsize is not None else (sw, sh)
     cx, cy = center if center is not None else ((sw - 1) * 0.5, (sh - 1) * 0.5)
     src_c = np.require(src, requirements=["C", "A"])
-    out_shape = (int(dh), int(dw), *tail)
-    if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty(out_shape, dtype=src_c.dtype)
+    out = _alloc_out_buf(out, (int(dh), int(dw), *tail), src_c.dtype, src_c)
     rc = fn(
         src_c.ctypes.data, sw, sh, out.ctypes.data, int(dw), int(dh),
         float(angle_deg), float(cx), float(cy), float(scale),
@@ -301,9 +279,7 @@ def blend_feather(
     rc = np.require(right, requirements=["C", "A"])
     dw = max(lw, int(dx) + rw)
     dh = max(lh, max(0, int(dy)) + rh)
-    out_shape = (dh, dw, *tail)
-    if out is None or out.shape != out_shape or out.dtype != np.dtype("uint8") or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty(out_shape, dtype=np.uint8)
+    out = _alloc_out_buf(out, (dh, dw, *tail), np.dtype("uint8"), lc, rc)
     if fn(lc.ctypes.data, lw, lh, rc.ctypes.data, rw, rh, out.ctypes.data, dw, dh, int(dx), int(dy), ch, int(bool(cosine))) != 0:
         return None
     return out
@@ -314,18 +290,12 @@ def gaussian_blur(src: np.ndarray, sigma: float, *, out: np.ndarray | None = Non
     import numpy as np
 
     fn = _isp_function("mars_isp_gaussian_blur_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_FLOAT, _C_SIZE))
-    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("float32")):
+    parsed = _parse_2d_3d(src, allowed_dtypes=("uint8", "uint16", "float32"))
+    if fn is None or parsed is None:
         return None
-    if src.ndim == 2:
-        h, w = src.shape
-        ch = 1
-    elif src.ndim == 3 and src.shape[2] in (1, 3):
-        h, w, ch = src.shape
-    else:
-        return None
+    h, w, ch, _ = parsed
     src_c = np.require(src, requirements=["C", "A"])
-    if out is None or out.shape != src_c.shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty_like(src_c)
+    out = _alloc_out_buf(out, src_c.shape, src_c.dtype, src_c)
     if fn(src_c.ctypes.data, out.ctypes.data, w, h, ch, float(sigma), int(src_c.itemsize)) != 0:
         return None
     return out
@@ -345,10 +315,8 @@ def sobel(
         return None
     h, w = src.shape
     src_c = np.require(src, requirements=["C", "A"])
-    if out_gx is None or out_gx.shape != (h, w) or out_gx.dtype != np.dtype("float32") or not out_gx.flags.c_contiguous or not out_gx.flags.writeable:
-        out_gx = np.empty((h, w), dtype=np.float32)
-    if out_gy is None or out_gy.shape != (h, w) or out_gy.dtype != np.dtype("float32") or not out_gy.flags.c_contiguous or not out_gy.flags.writeable:
-        out_gy = np.empty((h, w), dtype=np.float32)
+    out_gx = _alloc_out_buf(out_gx, (h, w), np.dtype("float32"), src_c)
+    out_gy = _alloc_out_buf(out_gy, (h, w), np.dtype("float32"), src_c, out_gx)
     if fn(src_c.ctypes.data, out_gx.ctypes.data, out_gy.ctypes.data, w, h, int(src_c.itemsize)) != 0:
         return None
     return out_gx, out_gy
@@ -362,8 +330,7 @@ def _morph(src: np.ndarray, ksize: int, op: int, out: np.ndarray | None = None) 
         return None
     h, w = src.shape
     src_c = np.require(src, requirements=["C", "A"])
-    if out is None or out.shape != (h, w) or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty_like(src_c)
+    out = _alloc_out_buf(out, (h, w), src_c.dtype, src_c)
     if fn(src_c.ctypes.data, out.ctypes.data, w, h, max(1, int(ksize)), int(op), int(src_c.itemsize)) != 0:
         return None
     return out
@@ -394,8 +361,7 @@ def richardson_lucy(
         return None
     h, w = src.shape
     src_f = np.require(src, dtype=np.float32, requirements=["C", "A"])
-    if out is None or out.shape != (h, w) or out.dtype != np.dtype("float32") or not out.flags.c_contiguous or not out.flags.writeable:
-        out = np.empty((h, w), dtype=np.float32)
+    out = _alloc_out_buf(out, (h, w), np.dtype("float32"), src_f)
     if fn(src_f.ctypes.data, out.ctypes.data, w, h, float(sigma), max(0, int(iterations))) != 0:
         return None
     return out
@@ -406,15 +372,10 @@ def noise_sigma(src: np.ndarray) -> float | None:
     import numpy as np
 
     fn = _isp_function("mars_isp_noise_sigma_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR))
-    if fn is None or src is None or src.dtype != np.dtype("uint8"):
+    parsed = _parse_2d_3d(src, allowed_dtypes=("uint8",))
+    if fn is None or parsed is None:
         return None
-    if src.ndim == 2:
-        h, w = src.shape
-        ch = 1
-    elif src.ndim == 3 and src.shape[2] in (1, 3):
-        h, w, ch = src.shape
-    else:
-        return None
+    h, w, ch, _ = parsed
     src_c = np.require(src, requirements=["C", "A"])
     out = _C_FLOAT(0.0)
     if fn(src_c.ctypes.data, w, h, ch, 1, ctypes.byref(out)) != 0:
@@ -446,14 +407,7 @@ def temporal_denoise_bgra(
     h, w, _ = cur.shape
     cur_c = np.require(cur, requirements=["C", "A"])
     prev_c = np.require(prev, requirements=["C", "A"])
-    if (
-        out is None
-        or out.shape != cur.shape
-        or out.dtype != np.dtype("uint8")
-        or not out.flags.c_contiguous
-        or not out.flags.writeable
-    ):
-        out = np.empty_like(cur_c)
+    out = _alloc_out_buf(out, cur.shape, np.dtype("uint8"), cur_c, prev_c)
     thr = max(0, min(255, int(motion_threshold)))
     if fn(cur_c.ctypes.data, prev_c.ctypes.data, out.ctypes.data, w, h, float(alpha), thr) != 0:
         return None

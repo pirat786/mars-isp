@@ -23,20 +23,40 @@ unsafe fn apply_chroma_u8_avx2(
 
     let width = cr_row.len();
     let mut x = 0usize;
-    while x + 8 <= width {
+    let r_mask = _mm256_setr_epi8(
+        0, -1, -1, -1, 3, -1, -1, -1, 6, -1, -1, -1, 9, -1, -1, -1,
+        0, -1, -1, -1, 3, -1, -1, -1, 6, -1, -1, -1, 9, -1, -1, -1,
+    );
+    let g_mask = _mm256_setr_epi8(
+        1, -1, -1, -1, 4, -1, -1, -1, 7, -1, -1, -1, 10, -1, -1, -1,
+        1, -1, -1, -1, 4, -1, -1, -1, 7, -1, -1, -1, 10, -1, -1, -1,
+    );
+    let b_mask = _mm256_setr_epi8(
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+        2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+    );
+    let pack_r = _mm256_setr_epi8(
+        0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1, -1,
+        0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1, -1,
+    );
+    let pack_g = _mm256_setr_epi8(
+        -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1,
+        -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1, -1,
+    );
+    let pack_b = _mm256_setr_epi8(
+        -1, -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1,
+        -1, -1, 0, -1, -1, 4, -1, -1, 8, -1, -1, 12, -1, -1, -1, -1,
+    );
+    while x + 10 <= width {
         unsafe {
-            let mut ra = [0.0f32; 8];
-            let mut ga = [0.0f32; 8];
-            let mut ba = [0.0f32; 8];
             let sp = src_row.as_ptr().add(x * 3);
-            for i in 0..8 {
-                ra[i] = *sp.add(i * 3) as f32;
-                ga[i] = *sp.add(i * 3 + 1) as f32;
-                ba[i] = *sp.add(i * 3 + 2) as f32;
-            }
-            let r = _mm256_loadu_ps(ra.as_ptr());
-            let g = _mm256_loadu_ps(ga.as_ptr());
-            let b = _mm256_loadu_ps(ba.as_ptr());
+            let v0 = _mm_loadu_si128(sp.cast());
+            let v1 = _mm_loadu_si128(sp.add(12).cast());
+            let v = _mm256_set_m128i(v1, v0);
+            let r = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, r_mask));
+            let g = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, g_mask));
+            let b = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(v, b_mask));
+
             let yv = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(kr, r), _mm256_mul_ps(kg, g)), _mm256_mul_ps(kb, b));
             let cr = _mm256_loadu_ps(cr_row.as_ptr().add(x));
             let cb = _mm256_loadu_ps(cb_row.as_ptr().add(x));
@@ -48,18 +68,13 @@ unsafe fn apply_chroma_u8_avx2(
             let ri = _mm256_cvttps_epi32(_mm256_add_ps(r_out, half));
             let gi = _mm256_cvttps_epi32(_mm256_add_ps(g_out, half));
             let bi = _mm256_cvttps_epi32(_mm256_add_ps(b_out, half));
-            let mut ro = [0i32; 8];
-            let mut go = [0i32; 8];
-            let mut bo = [0i32; 8];
-            _mm256_storeu_si256(ro.as_mut_ptr().cast::<__m256i>(), ri);
-            _mm256_storeu_si256(go.as_mut_ptr().cast::<__m256i>(), gi);
-            _mm256_storeu_si256(bo.as_mut_ptr().cast::<__m256i>(), bi);
+            let packed = _mm256_or_si256(
+                _mm256_or_si256(_mm256_shuffle_epi8(ri, pack_r), _mm256_shuffle_epi8(gi, pack_g)),
+                _mm256_shuffle_epi8(bi, pack_b),
+            );
             let dp = dst_row.as_mut_ptr().add(x * 3);
-            for i in 0..8 {
-                *dp.add(i * 3) = ro[i] as u8;
-                *dp.add(i * 3 + 1) = go[i] as u8;
-                *dp.add(i * 3 + 2) = bo[i] as u8;
-            }
+            _mm_storeu_si128(dp.cast(), _mm256_castsi256_si128(packed));
+            _mm_storeu_si128(dp.add(12).cast(), _mm256_extracti128_si256(packed, 1));
         }
         x += 8;
     }
@@ -183,111 +198,117 @@ use crate::median9_f32;
 fn median_and_blur_plane(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     let n = w * h;
     let mut med = vec![0.0f32; n];
-    for y in 0..h {
-        let ym = clamp_idx(y as isize - 1, h);
-        let yp = clamp_idx(y as isize + 1, h);
-        let r_m = &src[ym * w..(ym + 1) * w];
-        let r_0 = &src[y * w..(y + 1) * w];
-        let r_p = &src[yp * w..(yp + 1) * w];
-        let out_m = &mut med[y * w..(y + 1) * w];
-        if w > 2 {
-            out_m[0] = median9_f32([
-                r_m[0], r_m[0], r_m[1],
-                r_0[0], r_0[0], r_0[1],
-                r_p[0], r_p[0], r_p[1],
-            ]);
-            for x in 1..w - 1 {
-                out_m[x] = median9_f32([
-                    r_m[x - 1], r_m[x], r_m[x + 1],
-                    r_0[x - 1], r_0[x], r_0[x + 1],
-                    r_p[x - 1], r_p[x], r_p[x + 1],
+    crate::parallel_rows_mut(&mut med, w, h, n, 16_384, |y0, chunk| {
+        for (dy, out_m) in chunk.chunks_exact_mut(w).enumerate() {
+            let y = y0 + dy;
+            let ym = clamp_idx(y as isize - 1, h);
+            let yp = clamp_idx(y as isize + 1, h);
+            let r_m = &src[ym * w..(ym + 1) * w];
+            let r_0 = &src[y * w..(y + 1) * w];
+            let r_p = &src[yp * w..(yp + 1) * w];
+            if w > 2 {
+                out_m[0] = median9_f32([
+                    r_m[0], r_m[0], r_m[1],
+                    r_0[0], r_0[0], r_0[1],
+                    r_p[0], r_p[0], r_p[1],
                 ]);
-            }
-            let lx = w - 1;
-            out_m[lx] = median9_f32([
-                r_m[lx - 1], r_m[lx], r_m[lx],
-                r_0[lx - 1], r_0[lx], r_0[lx],
-                r_p[lx - 1], r_p[lx], r_p[lx],
-            ]);
-        } else {
-            for x in 0..w {
-                let xm = clamp_idx(x as isize - 1, w);
-                let xp = clamp_idx(x as isize + 1, w);
-                out_m[x] = median9_f32([
-                    r_m[xm], r_m[x], r_m[xp],
-                    r_0[xm], r_0[x], r_0[xp],
-                    r_p[xm], r_p[x], r_p[xp],
+                for x in 1..w - 1 {
+                    out_m[x] = median9_f32([
+                        r_m[x - 1], r_m[x], r_m[x + 1],
+                        r_0[x - 1], r_0[x], r_0[x + 1],
+                        r_p[x - 1], r_p[x], r_p[x + 1],
+                    ]);
+                }
+                let lx = w - 1;
+                out_m[lx] = median9_f32([
+                    r_m[lx - 1], r_m[lx], r_m[lx],
+                    r_0[lx - 1], r_0[lx], r_0[lx],
+                    r_p[lx - 1], r_p[lx], r_p[lx],
                 ]);
+            } else {
+                for x in 0..w {
+                    let xm = clamp_idx(x as isize - 1, w);
+                    let xp = clamp_idx(x as isize + 1, w);
+                    out_m[x] = median9_f32([
+                        r_m[xm], r_m[x], r_m[xp],
+                        r_0[xm], r_0[x], r_0[xp],
+                        r_p[xm], r_p[x], r_p[xp],
+                    ]);
+                }
             }
         }
-    }
+    });
     // Separable Gaussian sigma=1.0 (radius 3)
     const GK: [f32; 7] = [0.004433, 0.054006, 0.242036, 0.399050, 0.242036, 0.054006, 0.004433];
     let mut tmp = vec![0.0f32; n];
-    for y in 0..h {
-        let m_row = &med[y * w..(y + 1) * w];
-        let t_row = &mut tmp[y * w..(y + 1) * w];
-        if w > 6 {
-            for x in 0..3 {
-                let mut acc = 0.0f32;
-                for (ki, &kw) in GK.iter().enumerate() {
-                    acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+    crate::parallel_rows_mut(&mut tmp, w, h, n, 16_384, |y0, chunk| {
+        for (dy, t_row) in chunk.chunks_exact_mut(w).enumerate() {
+            let y = y0 + dy;
+            let m_row = &med[y * w..(y + 1) * w];
+            if w > 6 {
+                for x in 0..3 {
+                    let mut acc = 0.0f32;
+                    for (ki, &kw) in GK.iter().enumerate() {
+                        acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+                    }
+                    t_row[x] = acc;
                 }
-                t_row[x] = acc;
-            }
-            for x in 3..w - 3 {
-                t_row[x] = m_row[x - 3] * GK[0]
-                    + m_row[x - 2] * GK[1]
-                    + m_row[x - 1] * GK[2]
-                    + m_row[x] * GK[3]
-                    + m_row[x + 1] * GK[4]
-                    + m_row[x + 2] * GK[5]
-                    + m_row[x + 3] * GK[6];
-            }
-            for x in w - 3..w {
-                let mut acc = 0.0f32;
-                for (ki, &kw) in GK.iter().enumerate() {
-                    acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+                for x in 3..w - 3 {
+                    t_row[x] = m_row[x - 3] * GK[0]
+                        + m_row[x - 2] * GK[1]
+                        + m_row[x - 1] * GK[2]
+                        + m_row[x] * GK[3]
+                        + m_row[x + 1] * GK[4]
+                        + m_row[x + 2] * GK[5]
+                        + m_row[x + 3] * GK[6];
                 }
-                t_row[x] = acc;
+                for x in w - 3..w {
+                    let mut acc = 0.0f32;
+                    for (ki, &kw) in GK.iter().enumerate() {
+                        acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+                    }
+                    t_row[x] = acc;
+                }
+            } else {
+                for x in 0..w {
+                    let mut acc = 0.0f32;
+                    for (ki, &kw) in GK.iter().enumerate() {
+                        acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
+                    }
+                    t_row[x] = acc;
+                }
             }
-        } else {
+        }
+    });
+    // Reuse `med` as output buffer to avoid a 3rd full-plane allocation
+    crate::parallel_rows_mut(&mut med, w, h, n, 16_384, |y0, chunk| {
+        for (dy, o_row) in chunk.chunks_exact_mut(w).enumerate() {
+            let y = y0 + dy;
+            let ym3 = clamp_idx(y as isize - 3, h);
+            let ym2 = clamp_idx(y as isize - 2, h);
+            let ym1 = clamp_idx(y as isize - 1, h);
+            let yp1 = clamp_idx(y as isize + 1, h);
+            let yp2 = clamp_idx(y as isize + 2, h);
+            let yp3 = clamp_idx(y as isize + 3, h);
+            let r_m3 = &tmp[ym3 * w..(ym3 + 1) * w];
+            let r_m2 = &tmp[ym2 * w..(ym2 + 1) * w];
+            let r_m1 = &tmp[ym1 * w..(ym1 + 1) * w];
+            let r_0 = &tmp[y * w..(y + 1) * w];
+            let r_p1 = &tmp[yp1 * w..(yp1 + 1) * w];
+            let r_p2 = &tmp[yp2 * w..(yp2 + 1) * w];
+            let r_p3 = &tmp[yp3 * w..(yp3 + 1) * w];
             for x in 0..w {
-                let mut acc = 0.0f32;
-                for (ki, &kw) in GK.iter().enumerate() {
-                    acc += m_row[clamp_idx(x as isize + ki as isize - 3, w)] * kw;
-                }
-                t_row[x] = acc;
+                o_row[x] = r_m3[x] * GK[0]
+                    + r_m2[x] * GK[1]
+                    + r_m1[x] * GK[2]
+                    + r_0[x] * GK[3]
+                    + r_p1[x] * GK[4]
+                    + r_p2[x] * GK[5]
+                    + r_p3[x] * GK[6];
             }
         }
-    }
-    let mut out = vec![0.0f32; n];
-    for y in 0..h {
-        let ym3 = clamp_idx(y as isize - 3, h);
-        let ym2 = clamp_idx(y as isize - 2, h);
-        let ym1 = clamp_idx(y as isize - 1, h);
-        let yp1 = clamp_idx(y as isize + 1, h);
-        let yp2 = clamp_idx(y as isize + 2, h);
-        let yp3 = clamp_idx(y as isize + 3, h);
-        let r_m3 = &tmp[ym3 * w..(ym3 + 1) * w];
-        let r_m2 = &tmp[ym2 * w..(ym2 + 1) * w];
-        let r_m1 = &tmp[ym1 * w..(ym1 + 1) * w];
-        let r_0 = &tmp[y * w..(y + 1) * w];
-        let r_p1 = &tmp[yp1 * w..(yp1 + 1) * w];
-        let r_p2 = &tmp[yp2 * w..(yp2 + 1) * w];
-        let r_p3 = &tmp[yp3 * w..(yp3 + 1) * w];
-        let o_row = &mut out[y * w..(y + 1) * w];
-        for x in 0..w {
-            o_row[x] = r_m3[x] * GK[0]
-                + r_m2[x] * GK[1]
-                + r_m1[x] * GK[2]
-                + r_0[x] * GK[3]
-                + r_p1[x] * GK[4]
-                + r_p2[x] * GK[5]
-                + r_p3[x] * GK[6];
-        }
-    }
-    out
+    });
+    med
 }
 
 /// Configurable parameters for `mars_isp_denoise_chroma_v3`.
@@ -454,42 +475,26 @@ fn denoise_chroma_impl<T: ChromaSample>(
         downsample_chunk(0, &mut sy_buf, &mut scr_buf, &mut scb_buf);
     }
 
-    let (mut cr_clean, mut cb_clean) = if sn >= 16_384 && threads > 1 {
-        let cr_slot = std::sync::Mutex::new(Vec::new());
-        let cb_slot = std::sync::Mutex::new(Vec::new());
-        crate::parallel_for(2, 2, |idx| {
-            if idx == 0 {
-                let v = median_and_blur_plane(&scr_buf, sw, sh);
-                if let Ok(mut g) = cr_slot.lock() {
-                    *g = v;
-                }
-            } else {
-                let v = median_and_blur_plane(&scb_buf, sw, sh);
-                if let Ok(mut g) = cb_slot.lock() {
-                    *g = v;
-                }
-            }
-        });
-        (
-            cr_slot.into_inner().unwrap_or_default(),
-            cb_slot.into_inner().unwrap_or_default(),
-        )
-    } else {
-        (
-            median_and_blur_plane(&scr_buf, sw, sh),
-            median_and_blur_plane(&scb_buf, sw, sh),
-        )
-    };
+    let mut cr_clean = median_and_blur_plane(&scr_buf, sw, sh);
+    let mut cb_clean = median_and_blur_plane(&scb_buf, sw, sh);
 
     if cfg.gray_floor != 0 {
         let y_lo = cfg.gray_y_lo * k_scale;
         let inv_y_span = 1.0 / (cfg.gray_y_span * k_scale).max(1e-3);
-        for i in 0..sn {
-            let t = ((sy_buf[i] - y_lo) * inv_y_span).clamp(0.0, 1.0);
-            let smooth = t * t * (3.0 - 2.0 * t);
-            cr_clean[i] = mid + (cr_clean[i] - mid) * smooth;
-            cb_clean[i] = mid + (cb_clean[i] - mid) * smooth;
-        }
+        crate::parallel_zip_rows(&sy_buf, &mut cr_clean, sw, sw, sh, sn, 16_384, |_, sy_c, cr_c| {
+            for (y_v, cr_v) in sy_c.iter().zip(cr_c.iter_mut()) {
+                let t = ((*y_v - y_lo) * inv_y_span).clamp(0.0, 1.0);
+                let smooth = t * t * (3.0 - 2.0 * t);
+                *cr_v = mid + (*cr_v - mid) * smooth;
+            }
+        });
+        crate::parallel_zip_rows(&sy_buf, &mut cb_clean, sw, sw, sh, sn, 16_384, |_, sy_c, cb_c| {
+            for (y_v, cb_v) in sy_c.iter().zip(cb_c.iter_mut()) {
+                let t = ((*y_v - y_lo) * inv_y_span).clamp(0.0, 1.0);
+                let smooth = t * t * (3.0 - 2.0 * t);
+                *cb_v = mid + (*cb_v - mid) * smooth;
+            }
+        });
     }
 
     let scale_y = sh as f32 / height as f32;

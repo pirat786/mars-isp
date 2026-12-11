@@ -143,11 +143,7 @@ pub unsafe extern "C" fn mars_isp_fisheye_maps_v1(
     };
 
     if threads > 1 {
-        std::thread::scope(|scope| {
-            for t in 0..threads {
-                scope.spawn(move || work(t));
-            }
-        });
+        crate::parallel_for(threads, threads, work);
     } else {
         work(0);
     }
@@ -212,11 +208,7 @@ pub unsafe extern "C" fn mars_isp_polar_maps_v1(
     };
 
     if threads > 1 {
-        std::thread::scope(|scope| {
-            for t in 0..threads {
-                scope.spawn(move || work(t));
-            }
-        });
+        crate::parallel_for(threads, threads, work);
     } else {
         work(0);
     }

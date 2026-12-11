@@ -408,13 +408,7 @@ pub fn equalize_vertical_ramp(
 
     let denom = (height - 1) as f32;
     let delta: Vec<f32> = gain.iter().map(|&g| g - 1.0).collect();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
-        .min(height);
-
-    if threads <= 1 || height < 32 {
+    if height < 32 {
         for y in 0..height {
             let w = (y as f32) / denom;
             let row = &mut strip[y * row_bytes..(y + 1) * row_bytes];
@@ -424,21 +418,22 @@ pub fn equalize_vertical_ramp(
             }
         }
     } else {
-        let rows_per = height.div_ceil(threads);
         let delta_ref = &delta;
-        std::thread::scope(|scope| {
-            for (t_idx, chunk) in strip[..height * row_bytes].chunks_mut(rows_per * row_bytes).enumerate() {
-                let y_start = t_idx * rows_per;
-                scope.spawn(move || {
-                    for (dy, row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-                        let w = ((y_start + dy) as f32) / denom;
-                        for i in 0..row_bytes {
-                            let scale = 1.0 + w * delta_ref[i];
-                            row[i] = (row[i] as f32 * scale).round().clamp(0.0, 255.0) as u8;
-                        }
+        crate::parallel_rows_mut(
+            &mut strip[..height * row_bytes],
+            row_bytes,
+            height,
+            height * row_bytes,
+            32 * row_bytes,
+            |y_start, chunk| {
+                for (dy, row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                    let w = ((y_start + dy) as f32) / denom;
+                    for i in 0..row_bytes {
+                        let scale = 1.0 + w * delta_ref[i];
+                        row[i] = (row[i] as f32 * scale).round().clamp(0.0, 255.0) as u8;
                     }
-                });
-            }
-        });
+                }
+            },
+        );
     }
 }

@@ -342,10 +342,12 @@ pub extern "C" fn mars_isp_gaussian_blur_v1(
 }
 
 fn sobel_3x3_f32(src: &[f32], gx: &mut [f32], gy: &mut [f32], w: usize, h: usize) {
-    // Horizontal derivative pass + vertical smoothing can also be done directly in 3x3
-    // since we have 3 rows in cache; direct 3x3 is fast and avoids temporary buffer.
-    parallel_rows_mut(gx, w, h, w * h, 16_384, |y0, chunk| {
-        for (dy, out_gx) in chunk.chunks_exact_mut(w).enumerate() {
+    let run_band = |y0: usize, gx_band: &mut [f32], gy_band: &mut [f32]| {
+        for (dy, (out_gx, out_gy)) in gx_band
+            .chunks_exact_mut(w)
+            .zip(gy_band.chunks_exact_mut(w))
+            .enumerate()
+        {
             let y = y0 + dy;
             let ym1 = reflect_idx(y as isize - 1, h);
             let yp1 = reflect_idx(y as isize + 1, h);
@@ -356,58 +358,55 @@ fn sobel_3x3_f32(src: &[f32], gx: &mut [f32], gy: &mut [f32], w: usize, h: usize
             if w >= 3 {
                 let x0 = reflect_idx(-1, w);
                 out_gx[0] = (r0[1] - r0[x0]) + 2.0 * (r1[1] - r1[x0]) + (r2[1] - r2[x0]);
+                out_gy[0] = (r2[x0] - r0[x0]) + 2.0 * (r2[0] - r0[0]) + (r2[1] - r0[1]);
 
                 for x in 1..w - 1 {
                     out_gx[x] = (r0[x + 1] - r0[x - 1])
                         + 2.0 * (r1[x + 1] - r1[x - 1])
                         + (r2[x + 1] - r2[x - 1]);
-                }
-
-                let x1 = reflect_idx(w as isize, w);
-                out_gx[w - 1] =
-                    (r0[x1] - r0[w - 2]) + 2.0 * (r1[x1] - r1[w - 2]) + (r2[x1] - r2[w - 2]);
-            } else {
-                for x in 0..w {
-                    let xm1 = reflect_idx(x as isize - 1, w);
-                    let xp1 = reflect_idx(x as isize + 1, w);
-                    out_gx[x] =
-                        (r0[xp1] - r0[xm1]) + 2.0 * (r1[xp1] - r1[xm1]) + (r2[xp1] - r2[xm1]);
-                }
-            }
-        }
-    });
-
-    parallel_rows_mut(gy, w, h, w * h, 16_384, |y0, chunk| {
-        for (dy, out_gy) in chunk.chunks_exact_mut(w).enumerate() {
-            let y = y0 + dy;
-            let ym1 = reflect_idx(y as isize - 1, h);
-            let yp1 = reflect_idx(y as isize + 1, h);
-            let r0 = &src[ym1 * w..(ym1 + 1) * w];
-            let r2 = &src[yp1 * w..(yp1 + 1) * w];
-
-            if w >= 3 {
-                let x0 = reflect_idx(-1, w);
-                out_gy[0] = (r2[x0] - r0[x0]) + 2.0 * (r2[0] - r0[0]) + (r2[1] - r0[1]);
-
-                for x in 1..w - 1 {
                     out_gy[x] = (r2[x - 1] - r0[x - 1])
                         + 2.0 * (r2[x] - r0[x])
                         + (r2[x + 1] - r0[x + 1]);
                 }
 
                 let x1 = reflect_idx(w as isize, w);
+                out_gx[w - 1] =
+                    (r0[x1] - r0[w - 2]) + 2.0 * (r1[x1] - r1[w - 2]) + (r2[x1] - r2[w - 2]);
                 out_gy[w - 1] =
                     (r2[w - 2] - r0[w - 2]) + 2.0 * (r2[w - 1] - r0[w - 1]) + (r2[x1] - r0[x1]);
             } else {
                 for x in 0..w {
                     let xm1 = reflect_idx(x as isize - 1, w);
                     let xp1 = reflect_idx(x as isize + 1, w);
+                    out_gx[x] =
+                        (r0[xp1] - r0[xm1]) + 2.0 * (r1[xp1] - r1[xm1]) + (r2[xp1] - r2[xm1]);
                     out_gy[x] =
                         (r2[xm1] - r0[xm1]) + 2.0 * (r2[x] - r0[x]) + (r2[xp1] - r0[xp1]);
                 }
             }
         }
-    });
+    };
+
+    let threads = crate::parallel_threads(h, w * h, 16_384);
+    if threads > 1 && w > 0 {
+        let rows_per = h.div_ceil(threads);
+        let n_chunks = h.div_ceil(rows_per);
+        let gx_addr = gx.as_mut_ptr() as usize;
+        let gy_addr = gy.as_mut_ptr() as usize;
+        crate::parallel_for(n_chunks, threads, |t| {
+            let y0 = t * rows_per;
+            let cnt_rows = (h - y0).min(rows_per);
+            let off = y0 * w;
+            let len = cnt_rows * w;
+            unsafe {
+                let gxb = std::slice::from_raw_parts_mut((gx_addr as *mut f32).add(off), len);
+                let gyb = std::slice::from_raw_parts_mut((gy_addr as *mut f32).add(off), len);
+                run_band(y0, gxb, gyb);
+            }
+        });
+    } else {
+        run_band(0, gx, gy);
+    }
 }
 
 /// 3x3 Sobel gradients (`gx`, `gy` as `f32`) on 2D grayscale image (`u8`/`u16`/`f32`).
