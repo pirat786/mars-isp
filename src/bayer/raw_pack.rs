@@ -188,6 +188,49 @@ fn reflect_idx(i: isize, len: usize) -> usize {
 }
 
 #[inline(always)]
+fn median9_u16(mut v: [u16; 9]) -> u16 {
+    #[inline(always)]
+    fn cs(v: &mut [u16; 9], a: usize, b: usize) {
+        let lo = v[a].min(v[b]);
+        let hi = v[a].max(v[b]);
+        v[a] = lo;
+        v[b] = hi;
+    }
+    cs(&mut v, 0, 1); cs(&mut v, 3, 4); cs(&mut v, 6, 7);
+    cs(&mut v, 1, 2); cs(&mut v, 4, 5); cs(&mut v, 7, 8);
+    cs(&mut v, 0, 1); cs(&mut v, 3, 4); cs(&mut v, 6, 7);
+    cs(&mut v, 0, 3); cs(&mut v, 3, 6); cs(&mut v, 0, 3);
+    cs(&mut v, 1, 4); cs(&mut v, 4, 7); cs(&mut v, 1, 4);
+    cs(&mut v, 2, 5); cs(&mut v, 5, 8); cs(&mut v, 2, 5);
+    cs(&mut v, 1, 3); cs(&mut v, 5, 7);
+    cs(&mut v, 2, 6); cs(&mut v, 4, 6); cs(&mut v, 2, 4);
+    v[4]
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dpc_pixel_u16(
+    n0: u16, n1: u16, n2: u16,
+    n3: u16, c: u16,  n5: u16,
+    n6: u16, n7: u16, n8: u16,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> (u16, bool) {
+    let mn = n0.min(n1).min(n2).min(n3).min(n5).min(n6).min(n7).min(n8);
+    let mx = n0.max(n1).max(n2).max(n3).max(n5).max(n6).max(n7).max(n8);
+    let mn_f = f32::from(mn);
+    let mx_f = f32::from(mx);
+    let c_f = f32::from(c);
+    let thr_hi = abs_thr.max(rel_thr * mx_f);
+    let thr_lo = abs_thr.max(rel_thr * mn_f);
+    if c_f > mx_f + thr_hi || c_f < mn_f - thr_lo {
+        (median9_u16([n0, n1, n2, n3, c, n5, n6, n7, n8]), true)
+    } else {
+        (c, false)
+    }
+}
+
+#[inline(always)]
 fn median9(mut v: [f32; 9]) -> f32 {
     for i in 1..9 {
         let key = v[i];
@@ -720,6 +763,183 @@ pub unsafe extern "C" fn mars_isp_dpc_u16_to_f32_v1(
     0
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dpc_row_u16_to_u16_avx2(
+    r_top: &[u16],
+    r_mid: &[u16],
+    r_bot: &[u16],
+    out_row: &mut [u16],
+    width: usize,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> (usize, usize) {
+    use core::arch::x86_64::*;
+
+    let mut fixed = 0usize;
+    let mut x = 2usize;
+    let abs_u16 = abs_thr.floor().clamp(0.0, 65535.0) as u16;
+    let rel_q16 = (rel_thr * 65536.0).floor().clamp(0.0, 65535.0) as u16;
+    let abs_v = _mm256_set1_epi16(abs_u16 as i16);
+    let rel_v = _mm256_set1_epi16(rel_q16 as i16);
+    let limit = width.saturating_sub(2);
+
+    while x + 16 <= limit {
+        unsafe {
+            let t_ptr = r_top.as_ptr().add(x);
+            let m_ptr = r_mid.as_ptr().add(x);
+            let b_ptr = r_bot.as_ptr().add(x);
+
+            let n0 = _mm256_loadu_si256(t_ptr.sub(2).cast());
+            let n1 = _mm256_loadu_si256(t_ptr.cast());
+            let n2 = _mm256_loadu_si256(t_ptr.add(2).cast());
+            let n3 = _mm256_loadu_si256(m_ptr.sub(2).cast());
+            let center = _mm256_loadu_si256(m_ptr.cast());
+            let n5 = _mm256_loadu_si256(m_ptr.add(2).cast());
+            let n6 = _mm256_loadu_si256(b_ptr.sub(2).cast());
+            let n7 = _mm256_loadu_si256(b_ptr.cast());
+            let n8 = _mm256_loadu_si256(b_ptr.add(2).cast());
+
+            let mn01 = _mm256_min_epu16(n0, n1);
+            let mn23 = _mm256_min_epu16(n2, n3);
+            let mn56 = _mm256_min_epu16(n5, n6);
+            let mn78 = _mm256_min_epu16(n7, n8);
+            let mn = _mm256_min_epu16(_mm256_min_epu16(mn01, mn23), _mm256_min_epu16(mn56, mn78));
+
+            let mx01 = _mm256_max_epu16(n0, n1);
+            let mx23 = _mm256_max_epu16(n2, n3);
+            let mx56 = _mm256_max_epu16(n5, n6);
+            let mx78 = _mm256_max_epu16(n7, n8);
+            let mx = _mm256_max_epu16(_mm256_max_epu16(mx01, mx23), _mm256_max_epu16(mx56, mx78));
+
+            let thr_hi = _mm256_max_epu16(abs_v, _mm256_mulhi_epu16(mx, rel_v));
+            let thr_lo = _mm256_max_epu16(abs_v, _mm256_mulhi_epu16(mn, rel_v));
+
+            let hi_bound = _mm256_adds_epu16(mx, thr_hi);
+            let lo_bound = _mm256_subs_epu16(mn, thr_lo);
+            let hi_bad = _mm256_subs_epu16(center, hi_bound);
+            let lo_bad = _mm256_subs_epu16(lo_bound, center);
+            let any = _mm256_or_si256(hi_bad, lo_bad);
+
+            if _mm256_testz_si256(any, any) != 0 {
+                _mm256_storeu_si256(out_row.as_mut_ptr().add(x).cast(), center);
+            } else {
+                _mm256_storeu_si256(out_row.as_mut_ptr().add(x).cast(), center);
+                let mut lanes = [0u16; 16];
+                _mm256_storeu_si256(lanes.as_mut_ptr().cast(), any);
+                for (k, &flag) in lanes.iter().enumerate() {
+                    if flag != 0 {
+                        let xi = x + k;
+                        let (val, hit) = dpc_pixel_u16(
+                            r_top[xi - 2], r_top[xi], r_top[xi + 2],
+                            r_mid[xi - 2], r_mid[xi], r_mid[xi + 2],
+                            r_bot[xi - 2], r_bot[xi], r_bot[xi + 2],
+                            abs_thr, rel_thr,
+                        );
+                        out_row[xi] = val;
+                        fixed += usize::from(hit);
+                    }
+                }
+            }
+        }
+        x += 16;
+    }
+    (x, fixed)
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dpc_row_u16_to_u16_neon(
+    r_top: &[u16],
+    r_mid: &[u16],
+    r_bot: &[u16],
+    out_row: &mut [u16],
+    width: usize,
+    abs_thr: f32,
+    rel_thr: f32,
+) -> (usize, usize) {
+    use core::arch::aarch64::*;
+
+    let mut fixed = 0usize;
+    let mut x = 2usize;
+    let abs_u16 = abs_thr.floor().clamp(0.0, 65535.0) as u16;
+    let rel_q16 = (rel_thr * 65536.0).floor().clamp(0.0, 65535.0) as u16;
+    let abs_v = unsafe { vdupq_n_u16(abs_u16) };
+    let rel_v = unsafe { vdupq_n_u16(rel_q16) };
+    let limit = width.saturating_sub(2);
+
+    #[inline(always)]
+    unsafe fn mulhi_u16(a: uint16x8_t, b_low: uint16x4_t) -> uint16x8_t {
+        unsafe {
+            let lo = vshrn_n_u32::<16>(vmull_u16(vget_low_u16(a), b_low));
+            let hi = vshrn_n_u32::<16>(vmull_u16(vget_high_u16(a), b_low));
+            vcombine_u16(lo, hi)
+        }
+    }
+
+    while x + 8 <= limit {
+        unsafe {
+            let t_ptr = r_top.as_ptr().add(x);
+            let m_ptr = r_mid.as_ptr().add(x);
+            let b_ptr = r_bot.as_ptr().add(x);
+
+            let n0 = vld1q_u16(t_ptr.sub(2));
+            let n1 = vld1q_u16(t_ptr);
+            let n2 = vld1q_u16(t_ptr.add(2));
+            let n3 = vld1q_u16(m_ptr.sub(2));
+            let center = vld1q_u16(m_ptr);
+            let n5 = vld1q_u16(m_ptr.add(2));
+            let n6 = vld1q_u16(b_ptr.sub(2));
+            let n7 = vld1q_u16(b_ptr);
+            let n8 = vld1q_u16(b_ptr.add(2));
+
+            let mn01 = vminq_u16(n0, n1);
+            let mn23 = vminq_u16(n2, n3);
+            let mn56 = vminq_u16(n5, n6);
+            let mn78 = vminq_u16(n7, n8);
+            let mn = vminq_u16(vminq_u16(mn01, mn23), vminq_u16(mn56, mn78));
+
+            let mx01 = vmaxq_u16(n0, n1);
+            let mx23 = vmaxq_u16(n2, n3);
+            let mx56 = vmaxq_u16(n5, n6);
+            let mx78 = vmaxq_u16(n7, n8);
+            let mx = vmaxq_u16(vmaxq_u16(mx01, mx23), vmaxq_u16(mx56, mx78));
+
+            let thr_hi = vmaxq_u16(abs_v, mulhi_u16(mx, vget_low_u16(rel_v)));
+            let thr_lo = vmaxq_u16(abs_v, mulhi_u16(mn, vget_low_u16(rel_v)));
+
+            let hi_bound = vqaddq_u16(mx, thr_hi);
+            let lo_bound = vqsubq_u16(mn, thr_lo);
+            let hi_bad = vqsubq_u16(center, hi_bound);
+            let lo_bad = vqsubq_u16(lo_bound, center);
+            let any = vorrq_u16(hi_bad, lo_bad);
+
+            if vmaxvq_u16(any) == 0 {
+                vst1q_u16(out_row.as_mut_ptr().add(x), center);
+            } else {
+                vst1q_u16(out_row.as_mut_ptr().add(x), center);
+                let mut lanes = [0u16; 8];
+                vst1q_u16(lanes.as_mut_ptr(), any);
+                for (k, &flag) in lanes.iter().enumerate() {
+                    if flag != 0 {
+                        let xi = x + k;
+                        let (val, hit) = dpc_pixel_u16(
+                            r_top[xi - 2], r_top[xi], r_top[xi + 2],
+                            r_mid[xi - 2], r_mid[xi], r_mid[xi + 2],
+                            r_bot[xi - 2], r_bot[xi], r_bot[xi + 2],
+                            abs_thr, rel_thr,
+                        );
+                        out_row[xi] = val;
+                        fixed += usize::from(hit);
+                    }
+                }
+            }
+        }
+        x += 8;
+    }
+    (x, fixed)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dpc_rows_u16_to_u16(
     src: &[u16],
     dst_rows: &mut [u16],
@@ -730,15 +950,11 @@ fn dpc_rows_u16_to_u16(
     rel_thr: f32,
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
-    #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
+    let int_ok = (0.0..1.0).contains(&rel_thr) && (0.0..=65535.0).contains(&abs_thr);
 
     let mut fixed = 0usize;
     let row_count = dst_rows.len() / width;
-    #[cfg(target_arch = "x86_64")]
-    let mut row_f32 = if use_avx2 { vec![0.0f32; width] } else { Vec::new() };
     for dy_local in 0..row_count {
         let y = y_start + dy_local;
         let py = y % 2;
@@ -758,29 +974,35 @@ fn dpc_rows_u16_to_u16(
             let ch_w = (width - px).div_ceil(2);
             let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
             let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
-            let (val, hit) = dpc_pixel(
-                f32::from(r_top[rx_m1]), f32::from(r_top[x]), f32::from(r_top[rx_p1]),
-                f32::from(r_mid[rx_m1]), f32::from(r_mid[x]), f32::from(r_mid[rx_p1]),
-                f32::from(r_bot[rx_m1]), f32::from(r_bot[x]), f32::from(r_bot[rx_p1]),
+            let (val, hit) = dpc_pixel_u16(
+                r_top[rx_m1], r_top[x], r_top[rx_p1],
+                r_mid[rx_m1], r_mid[x], r_mid[rx_p1],
+                r_bot[rx_m1], r_bot[x], r_bot[rx_p1],
                 abs_thr, rel_thr,
             );
-            out_row[x] = (val + 0.5).clamp(0.0, 65535.0) as u16;
+            out_row[x] = val;
             fixed += usize::from(hit);
         }
 
         let inner_end = width.saturating_sub(2);
         let mut x = 2usize;
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 && inner_end > 2 {
+        if use_avx2 && int_ok && inner_end > 2 {
             let (next_x, avx_fixed) = unsafe {
-                dpc_row_u16_avx2(r_top, r_mid, r_bot, &mut row_f32, width, abs_thr, rel_thr)
+                dpc_row_u16_to_u16_avx2(r_top, r_mid, r_bot, out_row, width, abs_thr, rel_thr)
             };
-            for (dst_px, &v) in out_row[2..next_x].iter_mut().zip(row_f32[2..next_x].iter()) {
-                *dst_px = (v + 0.5).clamp(0.0, 65535.0) as u16;
-            }
             x = next_x;
             fixed += avx_fixed;
         }
+        #[cfg(target_arch = "aarch64")]
+        if int_ok && inner_end > 2 {
+            let (next_x, neon_fixed) = unsafe {
+                dpc_row_u16_to_u16_neon(r_top, r_mid, r_bot, out_row, width, abs_thr, rel_thr)
+            };
+            x = next_x;
+            fixed += neon_fixed;
+        }
+        let _ = int_ok;
 
         while x < inner_end {
             let (val, hit) = dpc_pixel(
@@ -800,13 +1022,13 @@ fn dpc_rows_u16_to_u16(
             let ch_w = (width - px).div_ceil(2);
             let rx_m1 = reflect_idx(cx as isize - 1, ch_w) * 2 + px;
             let rx_p1 = reflect_idx(cx as isize + 1, ch_w) * 2 + px;
-            let (val, hit) = dpc_pixel(
-                f32::from(r_top[rx_m1]), f32::from(r_top[x]), f32::from(r_top[rx_p1]),
-                f32::from(r_mid[rx_m1]), f32::from(r_mid[x]), f32::from(r_mid[rx_p1]),
-                f32::from(r_bot[rx_m1]), f32::from(r_bot[x]), f32::from(r_bot[rx_p1]),
+            let (val, hit) = dpc_pixel_u16(
+                r_top[rx_m1], r_top[x], r_top[rx_p1],
+                r_mid[rx_m1], r_mid[x], r_mid[rx_p1],
+                r_bot[rx_m1], r_bot[x], r_bot[rx_p1],
                 abs_thr, rel_thr,
             );
-            out_row[x] = (val + 0.5).clamp(0.0, 65535.0) as u16;
+            out_row[x] = val;
             fixed += usize::from(hit);
         }
     }

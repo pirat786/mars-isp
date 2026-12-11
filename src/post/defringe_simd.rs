@@ -17,6 +17,8 @@ pub(super) unsafe fn sobel_row_avx2(
     let lo = _mm256_set1_ps(contrast_lo);
     let ig = _mm256_set1_ps(inv_gain);
     let is = _mm256_set1_ps(inv_span);
+    let thr = contrast_lo / inv_gain;
+    let thr2_v = _mm256_set1_ps(thr * thr);
     let mut any_v = zero;
     let mut x = 1usize;
     while x + 8 <= bw - 1 {
@@ -38,11 +40,16 @@ pub(super) unsafe fn sobel_row_avx2(
                 _mm256_add_ps(_mm256_add_ps(rb_m, rb_p), _mm256_mul_ps(two, rb_0)),
                 _mm256_add_ps(_mm256_add_ps(rt_m, rt_p), _mm256_mul_ps(two, rt_0)),
             );
-            let mag = _mm256_sqrt_ps(_mm256_add_ps(_mm256_mul_ps(gx, gx), _mm256_mul_ps(gy, gy)));
-            let e = _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(mag, ig), lo), is);
-            let ec = _mm256_min_ps(_mm256_max_ps(e, zero), one);
-            any_v = _mm256_max_ps(any_v, ec);
-            _mm256_storeu_ps(e_row.as_mut_ptr().add(x), ec);
+            let g2 = _mm256_add_ps(_mm256_mul_ps(gx, gx), _mm256_mul_ps(gy, gy));
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(g2, thr2_v)) == 0 {
+                _mm256_storeu_ps(e_row.as_mut_ptr().add(x), zero);
+            } else {
+                let mag = _mm256_sqrt_ps(g2);
+                let e = _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(mag, ig), lo), is);
+                let ec = _mm256_min_ps(_mm256_max_ps(e, zero), one);
+                any_v = _mm256_max_ps(any_v, ec);
+                _mm256_storeu_ps(e_row.as_mut_ptr().add(x), ec);
+            }
         }
         x += 8;
     }

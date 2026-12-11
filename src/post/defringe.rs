@@ -126,20 +126,6 @@ fn process_defringe_band(
 ) -> bool {
     let n = bh * bw;
     let lum = &sc.lum[..n];
-    let m_buf = &sc.m_buf[..n];
-    let mut max_lum = 0.0f32;
-    let mut has_magenta = false;
-    for (&l, &m) in lum.iter().zip(m_buf.iter()) {
-        if l > max_lum {
-            max_lum = l;
-        }
-        if m > 0.0 {
-            has_magenta = true;
-        }
-    }
-    if !has_magenta || max_lum < cfg.bright_lo * top {
-        return false;
-    }
 
     let edge = &mut sc.edge[..n];
     edge.fill(0.0);
@@ -515,15 +501,14 @@ fn process_defringe_band(
     true
 }
 
-fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
+fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig, sc: &mut DefringeScratch) {
     let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
     let pad = 8usize;
     const TILE_W: usize = 256;
     let total_rows = local_src.len() / (width * 3);
-    let max_bw = (TILE_W + 2 * pad).min(width);
-    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, max_bw);
     let stride = width * 3;
     let bright_thr = cfg.bright_lo * 255.0;
+    let bright_u8 = bright_thr.floor().clamp(0.0, 255.0) as u8;
     let mut y0 = y0_band;
     while y0 < y1_band {
         let y1 = (y0 + sub_rows).min(y1_band);
@@ -536,6 +521,29 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
             let xa = x0.saturating_sub(pad);
             let xb = (x1 + pad).min(width);
             let bw = xb - xa;
+
+            let mut pre_mag = false;
+            let mut pre_bright = false;
+            'pre: for r_off in 0..bh {
+                let row_slice = &local_src[(a - a_base + r_off) * stride + xa * 3..(a - a_base + r_off) * stride + xb * 3];
+                for px in row_slice.chunks_exact(3) {
+                    let (r, g, bl) = (px[0], px[1], px[2]);
+                    if u16::from(r) + u16::from(bl) > (u16::from(g) << 1) {
+                        pre_mag = true;
+                    }
+                    if r >= bright_u8 || g >= bright_u8 || bl >= bright_u8 {
+                        pre_bright = true;
+                    }
+                    if pre_mag && pre_bright {
+                        break 'pre;
+                    }
+                }
+            }
+            if !(pre_mag && pre_bright) {
+                x0 = x1;
+                continue;
+            }
+
             let mut max_lum = 0.0f32;
             let mut has_magenta = false;
             for r_off in 0..bh {
@@ -560,7 +568,7 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
                 }
             }
             if has_magenta && max_lum >= bright_thr
-                && process_defringe_band(bw, bh, y0, y1, a, 255.0, strength, cfg, &mut sc)
+                && process_defringe_band(bw, bh, y0, y1, a, 255.0, strength, cfg, sc)
             {
                 let x_in_tile = x0 - xa;
                 let tile_w = x1 - x0;
@@ -586,13 +594,11 @@ fn defringe_band_u8(band_out: &mut [u8], local_src: &[u8], y0_band: usize, y1_ba
     }
 }
 
-fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig) {
+fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1_band: usize, a_base: usize, width: usize, strength: f32, cfg: DefringeConfig, sc: &mut DefringeScratch) {
     let sub_rows = (y1_band - y0_band).min(DEFRINGE_BAND_ROWS).max(1);
     let pad = 8usize;
     const TILE_W: usize = 256;
     let total_rows = local_src.len() / (width * 3);
-    let max_bw = (TILE_W + 2 * pad).min(width);
-    let mut sc = DefringeScratch::new(sub_rows + 2 * pad, sub_rows, max_bw);
     let stride = width * 3;
     let bright_thr = cfg.bright_lo * 65535.0;
     let mut y0 = y0_band;
@@ -626,7 +632,7 @@ fn defringe_band_u16(band_out: &mut [u16], local_src: &[u16], y0_band: usize, y1
                 }
             }
             if has_magenta && max_lum >= bright_thr
-                && process_defringe_band(bw, bh, y0, y1, a, 65535.0, strength, cfg, &mut sc)
+                && process_defringe_band(bw, bh, y0, y1, a, 65535.0, strength, cfg, sc)
             {
                 let x_in_tile = x0 - xa;
                 let tile_w = x1 - x0;
@@ -700,12 +706,13 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
         pixels: usize,
         strength: f32,
         cfg: DefringeConfig,
-        band_fn: fn(&mut [T], &[T], usize, usize, usize, usize, f32, DefringeConfig),
+        band_fn: fn(&mut [T], &[T], usize, usize, usize, usize, f32, DefringeConfig, &mut DefringeScratch),
     ) {
         let pad = 8usize;
         let stride = width * 3;
         let band_bytes = band_rows * stride;
         let num_bands = height.div_ceil(band_rows);
+        let max_bw = (256 + 2 * pad).min(width);
         if num_bands > 1 && pixels >= 131_072 {
             // Pre-copy only the small boundary halos (2 * pad rows per band) and process in L2-sized sub-strips
             let mut halos: Vec<(usize, Vec<T>, Vec<T>)> = Vec::with_capacity(num_bands);
@@ -731,6 +738,7 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
                 let y0 = b_idx * band_rows;
                 let y1 = (y0 + band_rows).min(height);
                 let band_h = y1 - y0;
+                let mut sc = DefringeScratch::new(sub_h + 2 * pad, sub_h, max_bw);
                 let mut local_src = Vec::with_capacity((sub_h + 2 * pad) * stride);
                 let mut prev_tail = top_halo.clone();
                 for sy in (0..band_h).step_by(sub_h) {
@@ -769,16 +777,17 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
                     prev_tail.clear();
                     prev_tail.extend_from_slice(&sub_chunk[(sy1 - sy - keep_rows) * stride..]);
 
-                    band_fn(sub_chunk, &local_src, abs_sy0, abs_sy1, sub_a, width, strength, cfg);
+                    band_fn(sub_chunk, &local_src, abs_sy0, abs_sy1, sub_a, width, strength, cfg, &mut sc);
                 }
                 let _ = a_base;
             });
         } else {
             let src_copy = buf.to_vec();
+            let mut sc = DefringeScratch::new(band_rows + 2 * pad, band_rows, max_bw);
             for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
                 let y0 = b_idx * band_rows;
                 let y1 = (y0 + band_rows).min(height);
-                band_fn(chunk, &src_copy, y0, y1, 0, width, strength, cfg);
+                band_fn(chunk, &src_copy, y0, y1, 0, width, strength, cfg, &mut sc);
             }
         }
     }

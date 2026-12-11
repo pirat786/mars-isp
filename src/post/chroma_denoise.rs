@@ -359,6 +359,7 @@ fn denoise_chroma_impl<T: ChromaSample>(
         x_bounds.push((x0, x1.clamp(x0 + 1, width)));
     }
 
+    let fast_4x4 = width == sw * 4 && height == sh * 4;
     let downsample_chunk = |oy_start: usize, sy_c: &mut [f32], scr_c: &mut [f32], scb_c: &mut [f32]| {
         let rows_in_chunk = sy_c.len() / sw;
         let mut row_r = vec![0u32; sw];
@@ -366,39 +367,62 @@ fn denoise_chroma_impl<T: ChromaSample>(
         let mut row_b = vec![0u32; sw];
         for dy in 0..rows_in_chunk {
             let oy = oy_start + dy;
-            let y0 = ((oy as f32) * step_y) as usize;
-            let y1 = (((oy + 1) as f32) * step_y).ceil() as usize;
-            let y1 = y1.clamp(y0 + 1, height);
-            let y_cnt = (y1 - y0) as u32;
             row_r.fill(0);
             row_g.fill(0);
             row_b.fill(0);
-            for y in y0..y1 {
-                let row = &src[y * width * 3..(y + 1) * width * 3];
-                for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
-                    let mut sr = 0u32;
-                    let mut sg = 0u32;
-                    let mut sb = 0u32;
-                    for px in row[x0 * 3..x1 * 3].chunks_exact(3) {
-                        sr += px[0].to_u32();
-                        sg += px[1].to_u32();
-                        sb += px[2].to_u32();
+            if fast_4x4 {
+                let y0 = oy * 4;
+                for y in y0..y0 + 4 {
+                    let row = &src[y * width * 3..(y + 1) * width * 3];
+                    for (ox, grp) in row.chunks_exact(12).enumerate() {
+                        row_r[ox] += grp[0].to_u32() + grp[3].to_u32() + grp[6].to_u32() + grp[9].to_u32();
+                        row_g[ox] += grp[1].to_u32() + grp[4].to_u32() + grp[7].to_u32() + grp[10].to_u32();
+                        row_b[ox] += grp[2].to_u32() + grp[5].to_u32() + grp[8].to_u32() + grp[11].to_u32();
                     }
-                    row_r[ox] += sr;
-                    row_g[ox] += sg;
-                    row_b[ox] += sb;
                 }
-            }
-            let base = dy * sw;
-            for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
-                let inv_cnt = 1.0 / (y_cnt * (x1 - x0) as u32) as f32;
-                let r = row_r[ox] as f32 * inv_cnt;
-                let g = row_g[ox] as f32 * inv_cnt;
-                let b = row_b[ox] as f32 * inv_cnt;
-                let y_val = 0.299 * r + 0.587 * g + 0.114 * b;
-                sy_c[base + ox] = y_val;
-                scr_c[base + ox] = (r - y_val) * 0.713 + mid;
-                scb_c[base + ox] = (b - y_val) * 0.564 + mid;
+                let base = dy * sw;
+                let inv_16 = 1.0f32 / 16.0f32;
+                for ox in 0..sw {
+                    let r = row_r[ox] as f32 * inv_16;
+                    let g = row_g[ox] as f32 * inv_16;
+                    let b = row_b[ox] as f32 * inv_16;
+                    let y_val = 0.299 * r + 0.587 * g + 0.114 * b;
+                    sy_c[base + ox] = y_val;
+                    scr_c[base + ox] = (r - y_val) * 0.713 + mid;
+                    scb_c[base + ox] = (b - y_val) * 0.564 + mid;
+                }
+            } else {
+                let y0 = ((oy as f32) * step_y) as usize;
+                let y1 = (((oy + 1) as f32) * step_y).ceil() as usize;
+                let y1 = y1.clamp(y0 + 1, height);
+                let y_cnt = (y1 - y0) as u32;
+                for y in y0..y1 {
+                    let row = &src[y * width * 3..(y + 1) * width * 3];
+                    for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
+                        let mut sr = 0u32;
+                        let mut sg = 0u32;
+                        let mut sb = 0u32;
+                        for px in row[x0 * 3..x1 * 3].chunks_exact(3) {
+                            sr += px[0].to_u32();
+                            sg += px[1].to_u32();
+                            sb += px[2].to_u32();
+                        }
+                        row_r[ox] += sr;
+                        row_g[ox] += sg;
+                        row_b[ox] += sb;
+                    }
+                }
+                let base = dy * sw;
+                for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
+                    let inv_cnt = 1.0 / (y_cnt * (x1 - x0) as u32) as f32;
+                    let r = row_r[ox] as f32 * inv_cnt;
+                    let g = row_g[ox] as f32 * inv_cnt;
+                    let b = row_b[ox] as f32 * inv_cnt;
+                    let y_val = 0.299 * r + 0.587 * g + 0.114 * b;
+                    sy_c[base + ox] = y_val;
+                    scr_c[base + ox] = (r - y_val) * 0.713 + mid;
+                    scb_c[base + ox] = (b - y_val) * 0.564 + mid;
+                }
             }
         }
     };
@@ -484,10 +508,13 @@ fn denoise_chroma_impl<T: ChromaSample>(
     #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
     let use_avx2 = false;
 
+    let fast_upsample_4x = width == sw * 4 && sw >= 2;
     let process_rows = |y_start: usize, dst_chunk: &mut [T]| {
         let cr_ref = &cr_clean;
         let cb_ref = &cb_clean;
         let x_map = &x_sample;
+        let mut cr_y = vec![0.0f32; sw];
+        let mut cb_y = vec![0.0f32; sw];
         let mut cr_row = vec![0.0f32; width];
         let mut cb_row = vec![0.0f32; width];
         for (dy, dst_row) in dst_chunk.chunks_exact_mut(row_samples).enumerate() {
@@ -500,15 +527,42 @@ fn denoise_chroma_impl<T: ChromaSample>(
             let cr_r1 = &cr_ref[y1 * sw..(y1 + 1) * sw];
             let cb_r0 = &cb_ref[y0 * sw..(y0 + 1) * sw];
             let cb_r1 = &cb_ref[y1 * sw..(y1 + 1) * sw];
-            let src_row = &src[y * row_samples..(y + 1) * row_samples];
-            for (x, &(x0, x1, wx)) in x_map.iter().enumerate() {
-                let cr_t = cr_r0[x0] + (cr_r0[x1] - cr_r0[x0]) * wx;
-                let cr_b = cr_r1[x0] + (cr_r1[x1] - cr_r1[x0]) * wx;
-                cr_row[x] = (cr_t + (cr_b - cr_t) * wy) - mid;
-                let cb_t = cb_r0[x0] + (cb_r0[x1] - cb_r0[x0]) * wx;
-                let cb_b = cb_r1[x0] + (cb_r1[x1] - cb_r1[x0]) * wx;
-                cb_row[x] = (cb_t + (cb_b - cb_t) * wy) - mid;
+            for ox in 0..sw {
+                cr_y[ox] = (cr_r0[ox] + (cr_r1[ox] - cr_r0[ox]) * wy) - mid;
+                cb_y[ox] = (cb_r0[ox] + (cb_r1[ox] - cb_r0[ox]) * wy) - mid;
             }
+            if fast_upsample_4x {
+                cr_row[0] = cr_y[0];
+                cr_row[1] = cr_y[0];
+                cb_row[0] = cb_y[0];
+                cb_row[1] = cb_y[0];
+                for ox in 0..sw - 1 {
+                    let base = ox * 4 + 2;
+                    let cr0 = cr_y[ox];
+                    let dcr = cr_y[ox + 1] - cr0;
+                    cr_row[base] = cr0 + dcr * 0.125;
+                    cr_row[base + 1] = cr0 + dcr * 0.375;
+                    cr_row[base + 2] = cr0 + dcr * 0.625;
+                    cr_row[base + 3] = cr0 + dcr * 0.875;
+
+                    let cb0 = cb_y[ox];
+                    let dcb = cb_y[ox + 1] - cb0;
+                    cb_row[base] = cb0 + dcb * 0.125;
+                    cb_row[base + 1] = cb0 + dcb * 0.375;
+                    cb_row[base + 2] = cb0 + dcb * 0.625;
+                    cb_row[base + 3] = cb0 + dcb * 0.875;
+                }
+                cr_row[width - 2] = cr_y[sw - 1];
+                cr_row[width - 1] = cr_y[sw - 1];
+                cb_row[width - 2] = cb_y[sw - 1];
+                cb_row[width - 1] = cb_y[sw - 1];
+            } else {
+                for (x, &(x0, x1, wx)) in x_map.iter().enumerate() {
+                    cr_row[x] = cr_y[x0] + (cr_y[x1] - cr_y[x0]) * wx;
+                    cb_row[x] = cb_y[x0] + (cb_y[x1] - cb_y[x0]) * wx;
+                }
+            }
+            let src_row = &src[y * row_samples..(y + 1) * row_samples];
             let done = T::apply_chroma_row_simd(src_row, dst_row, &cr_row, &cb_row, use_avx2);
             for x in done..width {
                 let sp = &src_row[x * 3..x * 3 + 3];
