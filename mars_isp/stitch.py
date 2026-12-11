@@ -624,7 +624,7 @@ def estimate_halves_tilt(
                 axis="vertical",
                 metric="zmsad",
             )
-        except Exception:
+        except ValueError:
             continue
         if conf >= 0.85:
             pts.append((sx + (ex - sx) * 0.5, float(s_dy)))
@@ -644,7 +644,7 @@ def estimate_halves_tilt(
     return math.degrees(math.atan(slopes[len(slopes) // 2]))
 
 
-def stitch_halves(
+def stitch_halves_with_report(
     top: npt.NDArray[np.uint8],
     bottom: npt.NDArray[np.uint8],
     *,
@@ -663,13 +663,15 @@ def stitch_halves(
     auto_rotate: bool = True,
     use_dp_seam: bool = True,
     feather_radius: int = 2,
-) -> tuple[npt.NDArray[np.uint8], tuple[int, int]]:
-    """Align and stitch two core halves into a single image array, returning ``(stitched, (dy, dx))``."""
+) -> tuple[npt.NDArray[np.uint8], dict[str, Any]]:
+    """Align and stitch two core halves, returning ``(stitched, report)`` with ``dy, dx, confidence, tilt_deg, method``."""
     top_arr = np.ascontiguousarray(top, dtype=np.uint8)
     bot_arr = np.ascontiguousarray(bottom, dtype=np.uint8)
     if rotate_bottom_180:
         bot_arr = flip_180(bot_arr)
 
+    confidence = 1.0
+    tilt_deg = 0.0
     if offset is None:
         dy, dx, base_conf = align_halves(
             top_arr,
@@ -679,6 +681,7 @@ def stitch_halves(
             max_overlap=max_overlap,
             max_drift_x=max_drift_x,
         )
+        confidence = float(base_conf)
         if auto_rotate:
             tilt = estimate_halves_tilt(top_arr, bot_arr, dy, dx)
             if 0.08 <= abs(tilt) <= 2.5:
@@ -695,6 +698,8 @@ def stitch_halves(
                     )
                     if r_conf >= base_conf - 0.002:
                         bot_arr, dy, dx = rot_bot, r_dy, r_dx
+                        confidence = float(r_conf)
+                        tilt_deg = float(tilt)
     else:
         dy, dx = int(offset[0]), int(offset[1])
 
@@ -728,7 +733,13 @@ def stitch_halves(
             feather_radius=feather_radius,
             gain_match=gain_match,
         )
-        return out, (dy, dx)
+        return out, {
+            "dy": int(dy),
+            "dx": int(dx),
+            "confidence": float(confidence),
+            "tilt_deg": float(tilt_deg),
+            "method": "dp_seam",
+        }
 
     if seam_overlap is not None and actual_overlap > seam_overlap and dy + bot_arr.shape[0] > top_arr.shape[0]:
         trim_top = actual_overlap - seam_overlap
@@ -766,7 +777,56 @@ def stitch_halves(
         gain_mode=gain_mode,
         axis="vertical",
     )
-    return out, (dy, dx)
+    return out, {
+        "dy": int(dy),
+        "dx": int(dx),
+        "confidence": float(confidence),
+        "tilt_deg": float(tilt_deg),
+        "method": "fixed",
+    }
+
+
+def stitch_halves(
+    top: npt.NDArray[np.uint8],
+    bottom: npt.NDArray[np.uint8],
+    *,
+    rotate_bottom_180: bool = True,
+    offset: tuple[int, int] | None = None,
+    min_overlap: int = 150,
+    max_overlap: int | None = None,
+    max_drift_x: int = 120,
+    seam_overlap: int | None = 140,
+    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
+    blend_width: int | None = 6,
+    low_band_width: int | None = 48,
+    gain_match: bool = True,
+    gain_mode: Literal["luma", "rgb"] = "rgb",
+    crop_margins: bool = True,
+    auto_rotate: bool = True,
+    use_dp_seam: bool = True,
+    feather_radius: int = 2,
+) -> tuple[npt.NDArray[np.uint8], tuple[int, int]]:
+    """Align and stitch two core halves into a single image array, returning ``(stitched, (dy, dx))``."""
+    out, report = stitch_halves_with_report(
+        top,
+        bottom,
+        rotate_bottom_180=rotate_bottom_180,
+        offset=offset,
+        min_overlap=min_overlap,
+        max_overlap=max_overlap,
+        max_drift_x=max_drift_x,
+        seam_overlap=seam_overlap,
+        curve=curve,
+        blend_width=blend_width,
+        low_band_width=low_band_width,
+        gain_match=gain_match,
+        gain_mode=gain_mode,
+        crop_margins=crop_margins,
+        auto_rotate=auto_rotate,
+        use_dp_seam=use_dp_seam,
+        feather_radius=feather_radius,
+    )
+    return out, (report["dy"], report["dx"])
 
 
 __all__ = [
@@ -781,6 +841,7 @@ __all__ = [
     "stitch_fixed_to_png",
     "stitch_fixed_to_raw",
     "stitch_halves",
+    "stitch_halves_with_report",
     "stitch_placed",
     "stitch_sad",
     "stitch_sad_with_report",

@@ -653,10 +653,10 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v2(
                     let py1 = (py0 + chunk).min(pair_rows);
                     handles.push(scope.spawn(move || scan_pairs(py0, py1)));
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
             let mut it = parts.into_iter();
-            let (mut r_acc, mut f_acc) = it.next().unwrap();
+            let (mut r_acc, mut f_acc) = it.next().unwrap_or_else(|| scan_pairs(0, pair_rows));
             for (r_p, f_p) in it {
                 for ch in 0..4 {
                     for (a, &b) in r_acc[ch].iter_mut().zip(r_p[ch].iter()) {
@@ -877,10 +877,10 @@ pub unsafe extern "C" fn mars_isp_defect_map_u16_v1(
                     h_loc
                 }));
             }
-            handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+            handles.into_iter().filter_map(|jh| jh.join().ok()).collect()
         });
         let mut it = parts.into_iter();
-        let mut acc = it.next().unwrap();
+        let mut acc = it.next().unwrap_or_else(|| vec![0u32; 65_536]);
         for p in it {
             for (a, &b) in acc.iter_mut().zip(p.iter()) {
                 *a += b;
@@ -967,7 +967,7 @@ pub unsafe extern "C" fn mars_isp_defect_map_u16_v1(
                     pts
                 }));
             }
-            handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+            handles.into_iter().filter_map(|jh| jh.join().ok()).collect()
         });
         let total: usize = parts.iter().map(Vec::len).sum();
         let mut all = Vec::with_capacity(total);

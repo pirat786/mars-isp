@@ -75,3 +75,17 @@ def test_align_and_stitch_halves():
     assert s_dy == 40
     assert s_dx == 0
     assert out.shape == (120, 60, 3)
+
+
+def test_stitch_halves_with_report():
+    rng = np.random.default_rng(123)
+    full = rng.integers(30, 220, (240, 120, 3), dtype=np.uint8)
+    top = full[:150]
+    bot = stitch.flip_180(full[90:])
+    out, report = stitch.stitch_halves_with_report(
+        top, bot, rotate_bottom_180=True, min_overlap=40, auto_rotate=False,
+    )
+    assert out.shape[1] == 120 and out.shape[0] >= 220
+    assert report["method"] in ("dp_seam", "fixed")
+    assert report["confidence"] > 0.8
+    assert isinstance(report["tilt_deg"], float)

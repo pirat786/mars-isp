@@ -51,6 +51,11 @@ def main() -> None:
     bench("remap (u8, fast Q8)", lambda: mars_isp.remap(rgb8, mx, my))
     bench("polar_unwrap (4096x1400 u8, fast Q8)", lambda: mars_isp.polar_unwrap(rgb8, w / 2, h / 2, 400.0, 1800.0, 4096, 1400))
     bench("resize (20MP -> 1080p u8)", lambda: mars_isp.resize(rgb8, 1920, 1080))
+    rgb4k = np.ascontiguousarray(rgb8[:2160, :3840])
+    bench("encode_png (4K u8, level=1)", lambda: mars_isp.encode_png(rgb4k, level=1))
+    bench("encode_png (4K u8, level=9)", lambda: mars_isp.encode_png(rgb4k, level=9))
+    bench("encode_jpeg (4K u8, q=85)", lambda: mars_isp.encode_jpeg(rgb4k, quality=85))
+    bench("compress_strip_bgr (4K u8, level=1)", lambda: mars_isp.compress_strip_bgr(rgb4k, 1, 1))
 
 
 if __name__ == "__main__":

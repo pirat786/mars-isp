@@ -65,43 +65,51 @@ pub fn stitch_vertical_dp_seam(
         }
     }
 
-    // 2. Build per-pixel seam cost map: color difference + mild vertical gradient penalty.
+    // 2. Build per-pixel seam cost map in column-major layout (parallel across column bands).
     let margin = feather_radius.min(overlap / 4);
     let y_lo = margin;
     let y_hi = overlap.saturating_sub(1 + margin).max(y_lo);
     let band_h = y_hi - y_lo + 1;
 
-    let mut prev_cost = vec![0.0f32; band_h];
-    let mut curr_cost = vec![0.0f32; band_h];
-    let mut backtrack = vec![0i8; w * band_h];
-
-    let pixel_cost = |y_ov: usize, x: usize| -> f32 {
-        let tr = top.row(dy + y_ov);
-        let br = bottom.row(y_ov);
-        let o = x * ch;
-        let mut diff = 0.0f32;
-        for c in 0..ch.min(3) {
-            let tv = f32::from(tr[o + c]);
-            let bv = (f32::from(br[o + c]) * gains[c]).clamp(0.0, 255.0);
-            diff += (tv - bv).abs();
-        }
-        let mut grad = 0.0f32;
-        if y_ov + 1 < overlap {
-            let tr2 = top.row(dy + y_ov + 1);
-            for c in 0..ch.min(3) {
-                grad += (f32::from(tr[o + c]) - f32::from(tr2[o + c])).abs();
+    let mut costs = vec![0.0f32; w * band_h];
+    let threads = crate::parallel_threads(band_h, w * band_h, 32_768).min(w);
+    let cols_per = w.div_ceil(threads);
+    crate::parallel_rows_mut(&mut costs, band_h, w, w * band_h, 32_768, |x0, c_chunk| {
+        for (dx, col_costs) in c_chunk.chunks_exact_mut(band_h).enumerate() {
+            let x = x0 + dx;
+            let o = x * ch;
+            for (i, slot) in col_costs.iter_mut().enumerate() {
+                let y_ov = y_lo + i;
+                let tr = top.row(dy + y_ov);
+                let br = bottom.row(y_ov);
+                let mut diff = 0.0f32;
+                for c in 0..ch.min(3) {
+                    let tv = f32::from(tr[o + c]);
+                    let bv = (f32::from(br[o + c]) * gains[c]).clamp(0.0, 255.0);
+                    diff += (tv - bv).abs();
+                }
+                let mut grad = 0.0f32;
+                if y_ov + 1 < overlap {
+                    let tr2 = top.row(dy + y_ov + 1);
+                    for c in 0..ch.min(3) {
+                        grad += (f32::from(tr[o + c]) - f32::from(tr2[o + c])).abs();
+                    }
+                }
+                *slot = diff + 0.15 * grad;
             }
         }
-        diff + 0.15 * grad
-    };
+    });
+    let _ = cols_per;
 
-    for i in 0..band_h {
-        prev_cost[i] = pixel_cost(y_lo + i, 0);
-    }
+    let mut prev_cost = vec![0.0f32; band_h];
+    prev_cost.copy_from_slice(&costs[..band_h]);
+    let mut curr_cost = vec![0.0f32; band_h];
+    let mut backtrack = vec![0i8; w * band_h];
 
     let step_pen = 6.0f32;
     for x in 1..w {
         let col_off = x * band_h;
+        let col_costs = &costs[col_off..col_off + band_h];
         for i in 0..band_h {
             let mut best = prev_cost[i];
             let mut dir = 0i8;
@@ -119,7 +127,7 @@ pub fn stitch_vertical_dp_seam(
                     dir = 1;
                 }
             }
-            curr_cost[i] = best + pixel_cost(y_lo + i, x);
+            curr_cost[i] = best + col_costs[i];
             backtrack[col_off + i] = dir;
         }
         core::mem::swap(&mut prev_cost, &mut curr_cost);
@@ -144,76 +152,103 @@ pub fn stitch_vertical_dp_seam(
         }
     }
 
-    // 4. Composite output image.
+    // 4. Composite output image in parallel across rows.
     let row_bytes = w * ch;
-    for y in 0..dy {
-        let dst = &mut out.data[y * row_bytes..(y + 1) * row_bytes];
-        dst.copy_from_slice(&top.row(y)[..row_bytes]);
-    }
-    for y in overlap..bottom.height {
-        let dst = &mut out.data[(dy + y) * row_bytes..(dy + y + 1) * row_bytes];
-        let br = bottom.row(y);
-        if gain_match {
-            for x in 0..w {
-                let o = x * ch;
-                for c in 0..ch.min(3) {
-                    dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
-                }
-                if ch == 4 {
-                    dst[o + 3] = br[o + 3];
-                }
-            }
-        } else {
-            dst.copy_from_slice(&br[..row_bytes]);
+    let top_tail = dy * row_bytes;
+    crate::parallel_rows_mut(&mut out.data[..top_tail], row_bytes, dy, dy * w, 65_536, |y0, chunk| {
+        for (ly, dst) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            dst.copy_from_slice(&top.row(y0 + ly)[..row_bytes]);
         }
+    });
+
+    let bot_rem = bottom.height.saturating_sub(overlap);
+    if bot_rem > 0 {
+        let bot_start = (dy + overlap) * row_bytes;
+        let bot_end = (dy + bottom.height) * row_bytes;
+        crate::parallel_rows_mut(
+            &mut out.data[bot_start..bot_end],
+            row_bytes,
+            bot_rem,
+            bot_rem * w,
+            65_536,
+            |y0, chunk| {
+                for (ly, dst) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                    let br = bottom.row(overlap + y0 + ly);
+                    if gain_match {
+                        for x in 0..w {
+                            let o = x * ch;
+                            for c in 0..ch.min(3) {
+                                dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
+                            }
+                            if ch == 4 {
+                                dst[o + 3] = br[o + 3];
+                            }
+                        }
+                    } else {
+                        dst.copy_from_slice(&br[..row_bytes]);
+                    }
+                }
+            },
+        );
     }
 
     let r = feather_radius as f32;
-    for y_ov in 0..overlap {
-        let dst = &mut out.data[(dy + y_ov) * row_bytes..(dy + y_ov + 1) * row_bytes];
-        let tr = top.row(dy + y_ov);
-        let br = bottom.row(y_ov);
-        for x in 0..w {
-            let o = x * ch;
-            let sy = seam_y[x];
-            if feather_radius == 0 {
-                if y_ov < sy {
-                    dst[o..o + ch].copy_from_slice(&tr[o..o + ch]);
-                } else {
-                    for c in 0..ch.min(3) {
-                        dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
-                    }
-                    if ch == 4 {
-                        dst[o + 3] = br[o + 3];
-                    }
-                }
-            } else {
-                let delta = y_ov as f32 - sy as f32;
-                if delta <= -r {
-                    dst[o..o + ch].copy_from_slice(&tr[o..o + ch]);
-                } else if delta >= r {
-                    for c in 0..ch.min(3) {
-                        dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
-                    }
-                    if ch == 4 {
-                        dst[o + 3] = br[o + 3];
-                    }
-                } else {
-                    let t = (delta + r) / (2.0 * r);
-                    let w_bot = 0.5 * (1.0 - (core::f32::consts::PI * t).cos());
-                    let w_top = 1.0 - w_bot;
-                    for c in 0..ch.min(3) {
-                        let tv = f32::from(tr[o + c]);
-                        let bv = (f32::from(br[o + c]) * gains[c]).clamp(0.0, 255.0);
-                        dst[o + c] = (tv * w_top + bv * w_bot).round().clamp(0.0, 255.0) as u8;
-                    }
-                    if ch == 4 {
-                        dst[o + 3] = tr[o + 3];
+    let ov_start = dy * row_bytes;
+    let ov_end = (dy + overlap) * row_bytes;
+    crate::parallel_rows_mut(
+        &mut out.data[ov_start..ov_end],
+        row_bytes,
+        overlap,
+        overlap * w,
+        65_536,
+        |y0, chunk| {
+            for (ly, dst) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                let y_ov = y0 + ly;
+                let tr = top.row(dy + y_ov);
+                let br = bottom.row(y_ov);
+                for x in 0..w {
+                    let o = x * ch;
+                    let sy = seam_y[x];
+                    if feather_radius == 0 {
+                        if y_ov < sy {
+                            dst[o..o + ch].copy_from_slice(&tr[o..o + ch]);
+                        } else {
+                            for c in 0..ch.min(3) {
+                                dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
+                            }
+                            if ch == 4 {
+                                dst[o + 3] = br[o + 3];
+                            }
+                        }
+                    } else {
+                        let delta = y_ov as f32 - sy as f32;
+                        if delta <= -r {
+                            dst[o..o + ch].copy_from_slice(&tr[o..o + ch]);
+                        } else if delta >= r {
+                            for c in 0..ch.min(3) {
+                                dst[o + c] = (f32::from(br[o + c]) * gains[c]).round().clamp(0.0, 255.0) as u8;
+                            }
+                            if ch == 4 {
+                                dst[o + 3] = br[o + 3];
+                            }
+                        } else {
+                            let t = (delta + r) / (2.0 * r);
+                            let w_bot = 0.5 * (1.0 - (core::f32::consts::PI * t).cos());
+                            let w_top = 1.0 - w_bot;
+                            for c in 0..ch.min(3) {
+                                let tv = f32::from(tr[o + c]);
+                                let bv = (f32::from(br[o + c]) * gains[c]).clamp(0.0, 255.0);
+                                dst[o + c] = (tv * w_top + bv * w_bot).round().clamp(0.0, 255.0) as u8;
+                            }
+                            if ch == 4 {
+                                dst[o + 3] = tr[o + 3];
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
+        },
+    );
 
     Ok(out)
 }

@@ -605,23 +605,12 @@ pub unsafe extern "C" fn mars_isp_dpc_v1(
     let dst_slice = unsafe { slice::from_raw_parts_mut(dst, pixels) };
     let abs_thr = abs_thr_10bit * white_level / 1023.0;
 
-    let threads = crate::parallel_threads(height, pixels, 262_144);
-    let mut fixed = if threads > 1 {
-        let rows_per = height.div_ceil(threads);
-        let counts: std::vec::Vec<usize> = std::thread::scope(|scope| {
-            let mut handles = std::vec::Vec::with_capacity(threads);
-            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * width).enumerate() {
-                let y_start = t_idx * rows_per;
-                handles.push(scope.spawn(move || {
-                    dpc_rows(src_slice, chunk, y_start, width, height, abs_thr, rel_thr)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
-        });
-        counts.into_iter().sum()
-    } else {
-        dpc_rows(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr)
-    };
+    let fixed_acc = core::sync::atomic::AtomicUsize::new(0);
+    crate::parallel_rows_mut(dst_slice, width, height, pixels, 262_144, |y_start, chunk| {
+        let n = dpc_rows(src_slice, chunk, y_start, width, height, abs_thr, rel_thr);
+        fixed_acc.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+    });
+    let mut fixed = fixed_acc.into_inner();
 
     if defect_count > 0 && !defect_ys.is_null() && !defect_xs.is_null() {
         let ys = unsafe { slice::from_raw_parts(defect_ys, defect_count) };
@@ -684,23 +673,12 @@ pub unsafe extern "C" fn mars_isp_dpc_u16_to_f32_v1(
     let dst_slice = unsafe { slice::from_raw_parts_mut(dst, pixels) };
     let abs_thr = abs_thr_10bit * white_level / 1023.0;
 
-    let threads = crate::parallel_threads(height, pixels, 262_144);
-    let mut fixed = if threads > 1 {
-        let rows_per = height.div_ceil(threads);
-        let counts: std::vec::Vec<usize> = std::thread::scope(|scope| {
-            let mut handles = std::vec::Vec::with_capacity(threads);
-            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * width).enumerate() {
-                let y_start = t_idx * rows_per;
-                handles.push(scope.spawn(move || {
-                    dpc_rows_u16(src_slice, chunk, y_start, width, height, abs_thr, rel_thr)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
-        });
-        counts.into_iter().sum()
-    } else {
-        dpc_rows_u16(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr)
-    };
+    let fixed_acc = core::sync::atomic::AtomicUsize::new(0);
+    crate::parallel_rows_mut(dst_slice, width, height, pixels, 262_144, |y_start, chunk| {
+        let n = dpc_rows_u16(src_slice, chunk, y_start, width, height, abs_thr, rel_thr);
+        fixed_acc.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+    });
+    let mut fixed = fixed_acc.into_inner();
 
     if defect_count > 0 && !defect_ys.is_null() && !defect_xs.is_null() {
         let ys = unsafe { slice::from_raw_parts(defect_ys, defect_count) };
@@ -752,12 +730,14 @@ fn dpc_rows_u16_to_u16(
     rel_thr: f32,
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
     let mut fixed = 0usize;
     let row_count = dst_rows.len() / width;
+    #[cfg(target_arch = "x86_64")]
     let mut row_f32 = if use_avx2 { vec![0.0f32; width] } else { Vec::new() };
     for dy_local in 0..row_count {
         let y = y_start + dy_local;
@@ -870,23 +850,12 @@ pub unsafe extern "C" fn mars_isp_dpc_u16_v1(
     let dst_slice = unsafe { slice::from_raw_parts_mut(dst, pixels) };
     let abs_thr = abs_thr_10bit * white_level / 1023.0;
 
-    let threads = crate::parallel_threads(height, pixels, 262_144);
-    let mut fixed = if threads > 1 {
-        let rows_per = height.div_ceil(threads);
-        let counts: std::vec::Vec<usize> = std::thread::scope(|scope| {
-            let mut handles = std::vec::Vec::with_capacity(threads);
-            for (t_idx, chunk) in dst_slice.chunks_mut(rows_per * width).enumerate() {
-                let y_start = t_idx * rows_per;
-                handles.push(scope.spawn(move || {
-                    dpc_rows_u16_to_u16(src_slice, chunk, y_start, width, height, abs_thr, rel_thr)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
-        });
-        counts.into_iter().sum()
-    } else {
-        dpc_rows_u16_to_u16(src_slice, dst_slice, 0, width, height, abs_thr, rel_thr)
-    };
+    let fixed_acc = core::sync::atomic::AtomicUsize::new(0);
+    crate::parallel_rows_mut(dst_slice, width, height, pixels, 262_144, |y_start, chunk| {
+        let n = dpc_rows_u16_to_u16(src_slice, chunk, y_start, width, height, abs_thr, rel_thr);
+        fixed_acc.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+    });
+    let mut fixed = fixed_acc.into_inner();
 
     if defect_count > 0 && !defect_ys.is_null() && !defect_xs.is_null() {
         let ys = unsafe { slice::from_raw_parts(defect_ys, defect_count) };

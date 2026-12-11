@@ -707,7 +707,7 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
         let band_bytes = band_rows * stride;
         let num_bands = height.div_ceil(band_rows);
         if num_bands > 1 && pixels >= 131_072 {
-            // Pre-copy only the small boundary halos (2 * pad rows per band) instead of the entire 60 MB frame
+            // Pre-copy only the small boundary halos (2 * pad rows per band) and process in L2-sized sub-strips
             let mut halos: Vec<(usize, Vec<T>, Vec<T>)> = Vec::with_capacity(num_bands);
             for b_idx in 0..num_bands {
                 let y0 = b_idx * band_rows;
@@ -718,18 +718,60 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
                 let bot = buf[y1 * stride..b * stride].to_vec();
                 halos.push((a, top, bot));
             }
-            std::thread::scope(|scope| {
-                for ((b_idx, chunk), (a_base, top_halo, bot_halo)) in buf.chunks_mut(band_bytes).enumerate().zip(halos.iter()) {
-                    let y0 = b_idx * band_rows;
-                    let y1 = (y0 + band_rows).min(height);
-                    scope.spawn(move || {
-                        let mut local_src = Vec::with_capacity(top_halo.len() + chunk.len() + bot_halo.len());
-                        local_src.extend_from_slice(top_halo);
-                        local_src.extend_from_slice(chunk);
-                        local_src.extend_from_slice(bot_halo);
-                        band_fn(chunk, &local_src, y0, y1, *a_base, width, strength, cfg);
-                    });
+            let chunk_slots: Vec<std::sync::Mutex<Option<&mut [T]>>> = buf
+                .chunks_mut(band_bytes)
+                .map(|c| std::sync::Mutex::new(Some(c)))
+                .collect();
+            let sub_h = DEFRINGE_BAND_ROWS;
+            let threads = crate::parallel_threads(height, pixels, 131_072);
+            crate::parallel_for(num_bands, threads, |b_idx| {
+                let Ok(mut guard) = chunk_slots[b_idx].lock() else { return; };
+                let Some(chunk) = guard.take() else { return; };
+                let (a_base, ref top_halo, ref bot_halo) = halos[b_idx];
+                let y0 = b_idx * band_rows;
+                let y1 = (y0 + band_rows).min(height);
+                let band_h = y1 - y0;
+                let mut local_src = Vec::with_capacity((sub_h + 2 * pad) * stride);
+                let mut prev_tail = top_halo.clone();
+                for sy in (0..band_h).step_by(sub_h) {
+                    let sy1 = (sy + sub_h).min(band_h);
+                    let abs_sy0 = y0 + sy;
+                    let abs_sy1 = y0 + sy1;
+                    let sub_a = abs_sy0.saturating_sub(pad);
+                    let sub_b = (abs_sy1 + pad).min(height);
+                    let top_rows = abs_sy0 - sub_a;
+                    let bot_rows = sub_b - abs_sy1;
+
+                    local_src.clear();
+                    if top_rows > 0 {
+                        let tail_avail = prev_tail.len() / stride;
+                        let use_tail = top_rows.min(tail_avail);
+                        let tail_start = (tail_avail - use_tail) * stride;
+                        local_src.extend_from_slice(&prev_tail[tail_start..]);
+                    }
+                    local_src.extend_from_slice(&chunk[sy * stride..sy1 * stride]);
+                    if bot_rows > 0 {
+                        if sy1 < band_h {
+                            let avail_in_chunk = (band_h - sy1).min(bot_rows);
+                            local_src.extend_from_slice(&chunk[sy1 * stride..(sy1 + avail_in_chunk) * stride]);
+                            if avail_in_chunk < bot_rows {
+                                let rem = bot_rows - avail_in_chunk;
+                                local_src.extend_from_slice(&bot_halo[..rem * stride]);
+                            }
+                        } else {
+                            local_src.extend_from_slice(&bot_halo[..bot_rows * stride]);
+                        }
+                    }
+
+                    let sub_chunk = &mut chunk[sy * stride..sy1 * stride];
+                    // Save unmodified tail of current sub_chunk before in-place modification
+                    let keep_rows = pad.min(sy1 - sy);
+                    prev_tail.clear();
+                    prev_tail.extend_from_slice(&sub_chunk[(sy1 - sy - keep_rows) * stride..]);
+
+                    band_fn(sub_chunk, &local_src, abs_sy0, abs_sy1, sub_a, width, strength, cfg);
                 }
+                let _ = a_base;
             });
         } else {
             let src_copy = buf.to_vec();

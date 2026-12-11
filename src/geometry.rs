@@ -109,13 +109,13 @@ pub(super) fn bilinear_u8_fast(
     let i01 = row1 + x0 * ch;
     let i11 = row1 + x1 * ch;
     unsafe {
-        if ch == 3 {
+        if ch == 3 || ch == 4 {
             let p00 = src.as_ptr().add(i00);
             let p10 = src.as_ptr().add(i10);
             let p01 = src.as_ptr().add(i01);
             let p11 = src.as_ptr().add(i11);
             let dp = out.as_mut_ptr();
-            for c in 0..3 {
+            for c in 0..ch {
                 let s = u32::from(*p00.add(c)) * w00
                     + u32::from(*p10.add(c)) * w10
                     + u32::from(*p01.add(c)) * w01

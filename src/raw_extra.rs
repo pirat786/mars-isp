@@ -103,7 +103,10 @@ pub(super) fn cfa_subplanes_process<T, S, F, G, H>(
         let h1 = scope.spawn(|| process_phase(0, 1));
         let h2 = scope.spawn(|| process_phase(1, 0));
         let r3 = process_phase(1, 1);
-        [h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap(), r3]
+        let r0 = h0.join().unwrap_or_else(|_| process_phase(0, 0));
+        let r1 = h1.join().unwrap_or_else(|_| process_phase(0, 1));
+        let r2 = h2.join().unwrap_or_else(|_| process_phase(1, 0));
+        [r0, r1, r2, r3]
     });
 
     for ((oy, ox), (sw, sh, clean)) in [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().zip(results) {

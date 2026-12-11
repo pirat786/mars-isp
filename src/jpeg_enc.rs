@@ -1,8 +1,8 @@
 //! Parallel baseline JPEG encoder (ITU-T T.81) with DRI/RST strips.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_os = "android"))]
 use core::ffi::{c_int, c_void};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_os = "android"))]
 pub type JpegVisitor = Option<unsafe extern "C" fn(data: *const u8, size: usize, context: *mut c_void)>;
 
 const ZIGZAG: [usize; 64] = [
@@ -538,12 +538,20 @@ fn write_header(
     dqt_c: &[u8; 64],
     full_chroma: bool,
     restart_interval: u16,
+    dpi_x: u16,
+    dpi_y: u16,
 ) {
     // SOI + APP0 (JFIF 1.01)
+    let (units, x_dens, y_dens) = if dpi_x > 0 && dpi_y > 0 {
+        (1u8, dpi_x.to_be_bytes(), dpi_y.to_be_bytes())
+    } else {
+        (0u8, 1u16.to_be_bytes(), 1u16.to_be_bytes())
+    };
     out.extend_from_slice(&[
         0xFF, 0xD8,
         0xFF, 0xE0, 0x00, 0x10,
-        b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, units,
+        x_dens[0], x_dens[1], y_dens[0], y_dens[1], 0x00, 0x00,
     ]);
     // DQT Y (id 0) and C (id 1)
     out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
@@ -583,13 +591,15 @@ fn write_header(
     ]);
 }
 
-pub(crate) fn encode_jpeg_parallel(
+pub(crate) fn encode_jpeg_parallel_with_dpi(
     src: &[u8],
     width: usize,
     height: usize,
     quality: i32,
     bgr: bool,
     full_chroma: bool,
+    dpi_x: u16,
+    dpi_y: u16,
 ) -> Option<Vec<u8>> {
     if width == 0 || height == 0 || width > 65535 || height > 65535 {
         return None;
@@ -618,24 +628,22 @@ pub(crate) fn encode_jpeg_parallel(
     };
 
     let strips: Vec<Vec<u8>> = if n_threads > 1 {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for t in 0..n_threads {
-                let y0 = t * strip_mcu_rows;
-                if y0 >= mcus_y {
-                    break;
-                }
-                let y1 = (y0 + strip_mcu_rows).min(mcus_y);
-                handles.push(scope.spawn(move || {
-                    if full_chroma {
-                        encode_strip_444(src, width, height, bgr, y0, y1, &inv_qy, &inv_qc, tbl)
-                    } else {
-                        encode_strip_420(src, width, height, bgr, y0, y1, &inv_qy, &inv_qc, tbl)
-                    }
-                }));
+        let actual_tasks = mcus_y.div_ceil(strip_mcu_rows);
+        let slots: Vec<std::sync::Mutex<Vec<u8>>> =
+            (0..actual_tasks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        crate::parallel_for(actual_tasks, n_threads, |t| {
+            let y0 = t * strip_mcu_rows;
+            let y1 = (y0 + strip_mcu_rows).min(mcus_y);
+            let s = if full_chroma {
+                encode_strip_444(src, width, height, bgr, y0, y1, &inv_qy, &inv_qc, tbl)
+            } else {
+                encode_strip_420(src, width, height, bgr, y0, y1, &inv_qy, &inv_qc, tbl)
+            };
+            if let Ok(mut g) = slots[t].lock() {
+                *g = s;
             }
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        })
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap_or_default()).collect()
     } else if full_chroma {
         vec![encode_strip_444(src, width, height, bgr, 0, mcus_y, &inv_qy, &inv_qc, tbl)]
     } else {
@@ -644,7 +652,7 @@ pub(crate) fn encode_jpeg_parallel(
 
     let total_payload: usize = strips.iter().map(Vec::len).sum();
     let mut out = Vec::with_capacity(700 + total_payload + strips.len() * 2);
-    write_header(&mut out, width, height, &dqt_y, &dqt_c, full_chroma, restart_interval);
+    write_header(&mut out, width, height, &dqt_y, &dqt_c, full_chroma, restart_interval, dpi_x, dpi_y);
     for (idx, strip) in strips.iter().enumerate() {
         if idx > 0 {
             out.push(0xFF);
@@ -654,6 +662,18 @@ pub(crate) fn encode_jpeg_parallel(
     }
     out.extend_from_slice(&[0xFF, 0xD9]);
     Some(out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn encode_jpeg_parallel(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    quality: i32,
+    bgr: bool,
+    full_chroma: bool,
+) -> Option<Vec<u8>> {
+    encode_jpeg_parallel_with_dpi(src, width, height, quality, bgr, full_chroma, 0, 0)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -668,6 +688,27 @@ pub unsafe extern "C" fn mars_isp_encode_jpeg_v1(
     visitor: JpegVisitor,
     context: *mut c_void,
 ) -> c_int {
+    unsafe { mars_isp_encode_jpeg_v2(src, width, height, quality, bgr, full_chroma, 0, 0, visitor, context) }
+}
+
+/// Encode RGB8/BGR8 to JPEG with optional JFIF DPI metadata.
+///
+/// # Safety
+/// `src` must be valid for `width * height * 3` bytes.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_encode_jpeg_v2(
+    src: *const u8,
+    width: c_int,
+    height: c_int,
+    quality: c_int,
+    bgr: c_int,
+    full_chroma: c_int,
+    dpi_x: u16,
+    dpi_y: u16,
+    visitor: JpegVisitor,
+    context: *mut c_void,
+) -> c_int {
     let Some(visit) = visitor else { return -3 };
     if src.is_null() || width <= 0 || height <= 0 || !(1..=100).contains(&quality) {
         return -3;
@@ -678,10 +719,54 @@ pub unsafe extern "C" fn mars_isp_encode_jpeg_v1(
         return -3;
     };
     let slice = unsafe { core::slice::from_raw_parts(src, bytes) };
-    let Some(jpeg) = encode_jpeg_parallel(slice, w, h, quality, bgr != 0, full_chroma != 0) else {
+    let Some(jpeg) = encode_jpeg_parallel_with_dpi(slice, w, h, quality, bgr != 0, full_chroma != 0, dpi_x, dpi_y) else {
         return -5;
     };
     unsafe { visit(jpeg.as_ptr(), jpeg.len(), context) };
+    0
+}
+
+/// Encode RGB8/BGR8 to JPEG and write directly to a UTF-8 file path.
+///
+/// # Safety
+/// `path_utf8` must be valid for `path_len` bytes, and `src` must be valid for `width * height * 3` bytes.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_save_jpeg_v1(
+    path_utf8: *const u8,
+    path_len: usize,
+    src: *const u8,
+    width: c_int,
+    height: c_int,
+    quality: c_int,
+    bgr: c_int,
+    full_chroma: c_int,
+    dpi_x: u16,
+    dpi_y: u16,
+) -> c_int {
+    if path_utf8.is_null() || path_len == 0 || path_len > isize::MAX as usize || src.is_null() || width <= 0 || height <= 0 || !(1..=100).contains(&quality) {
+        return -3;
+    }
+    let path_slice = unsafe { core::slice::from_raw_parts(path_utf8, path_len) };
+    let Ok(path_str) = core::str::from_utf8(path_slice) else {
+        return -3;
+    };
+    let w = width as usize;
+    let h = height as usize;
+    let Some(bytes) = w.checked_mul(h).and_then(|p| p.checked_mul(3)) else {
+        return -3;
+    };
+    let slice = unsafe { core::slice::from_raw_parts(src, bytes) };
+    let Some(jpeg) = encode_jpeg_parallel_with_dpi(slice, w, h, quality, bgr != 0, full_chroma != 0, dpi_x, dpi_y) else {
+        return -5;
+    };
+    let Ok(file) = std::fs::File::create(std::path::Path::new(path_str)) else {
+        return -4;
+    };
+    let mut writer = std::io::BufWriter::new(file);
+    if std::io::Write::write_all(&mut writer, &jpeg).is_err() || std::io::Write::flush(&mut writer).is_err() {
+        return -4;
+    }
     0
 }
 
@@ -709,5 +794,9 @@ mod tests {
                 assert!(out.len() > 200);
             }
         }
+        let src_dpi = vec![120u8; 16 * 16 * 3];
+        let out_dpi = encode_jpeg_parallel_with_dpi(&src_dpi, 16, 16, 85, false, false, 300, 300).expect("jpeg dpi");
+        assert_eq!(out_dpi[13], 1); // JFIF units = DPI
+        assert_eq!(u16::from_be_bytes([out_dpi[14], out_dpi[15]]), 300);
     }
 }

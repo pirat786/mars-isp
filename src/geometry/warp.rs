@@ -213,7 +213,7 @@ pub unsafe extern "C" fn mars_isp_polar_unwrap_v1(
     border_val: u16,
 ) -> i32 {
     if src.is_null() || dst.is_null() || sw == 0 || sh == 0 || ow == 0 || oh == 0
-        || (channels != 1 && channels != 3) || !cx.is_finite() || !cy.is_finite()
+        || (channels != 1 && channels != 3 && channels != 4) || !cx.is_finite() || !cy.is_finite()
         || !r_inner.is_finite() || !r_outer.is_finite()
         || !start_angle_rad.is_finite() || !sweep_rad.is_finite()
     {
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn mars_isp_rotate_v1(
     border_val: u16,
 ) -> i32 {
     if src.is_null() || dst.is_null() || sw == 0 || sh == 0 || dw == 0 || dh == 0
-        || (channels != 1 && channels != 3) || !angle_deg.is_finite()
+        || (channels != 1 && channels != 3 && channels != 4) || !angle_deg.is_finite()
         || !cx.is_finite() || !cy.is_finite() || !scale.is_finite() || scale <= 0.0
     {
         return -1;

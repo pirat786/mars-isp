@@ -111,3 +111,38 @@ def test_dng_2x2_black_pool_optics_and_cti(tmp_path):
 
     mars_isp.register_cti_dirs(str(tmp_path))
     assert isinstance(mars_isp.discover_cti_files(), list)
+
+
+def test_png_jpeg_formats_dpi_direct_save_and_strict(tmp_path):
+    rng = np.random.default_rng(7)
+    rgb = rng.integers(0, 255, (64, 96, 3), dtype=np.uint8)
+    b1 = mars_isp.encode_png(rgb, level=1)
+    b9 = mars_isp.encode_png(rgb, level=9, dpi=300)
+    assert b1 is not None and b9 is not None
+    assert b9.startswith(b"\x89PNG\r\n\x1a\n") and b"pHYs" in b9
+
+    gray8 = np.full((24, 32), 123, dtype=np.uint8)
+    rgba8 = np.full((24, 32, 4), 210, dtype=np.uint8)
+    assert mars_isp.encode_png(gray8, level=6) is not None
+    assert mars_isp.encode_png(rgba8, level=6) is not None
+
+    png_path = tmp_path / "тест_керн.png"
+    jpg_path = tmp_path / "тест_керн.jpg"
+    assert mars_isp.save_png(png_path, rgb, level=9, dpi=300) is True
+    assert mars_isp.save_jpeg(jpg_path, rgb, quality=85, dpi=300) is True
+    png_bytes = png_path.read_bytes()
+    jpg_bytes = jpg_path.read_bytes()
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n") and b"pHYs" in png_bytes
+    assert jpg_bytes.startswith(b"\xff\xd8\xff\xe0") and jpg_bytes[13] == 1
+
+    import pytest
+    with pytest.raises(ValueError):
+        mars_isp.encode_png(np.zeros((4, 4, 2), dtype=np.uint8), strict=True)
+    with pytest.raises(ValueError):
+        mars_isp.resize(rgb, 32, 32, interpolation="invalid")
+
+    resized_rgba = mars_isp.resize(rgba8, 12, 10, interpolation="area")
+    assert resized_rgba is not None and resized_rgba.shape == (10, 12, 4)
+    assert np.all(resized_rgba == 210)
+    rotated_rgba = mars_isp.rotate(rgba8, 15.0)
+    assert rotated_rgba is not None and rotated_rgba.shape == (24, 32, 4)

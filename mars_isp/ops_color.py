@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from functools import lru_cache
+import os
 import sys
 import threading
 from typing import TYPE_CHECKING, Any
@@ -13,8 +14,10 @@ from mars_isp._ffi import (
     _C_PTR,
     _C_SIZE,
     _JpegVisitor,
+    NativeUnavailableError,
     _isp_function,
     _load_stream_isp,
+    _make_bytes_visitor,
     _require_rgb3d,
 )
 
@@ -302,43 +305,212 @@ def apply_preview(src, dst, matrix, gains, *, lift=1.0, gamma=1.0, curve=None, c
     return try_apply(cv, src, dst, matrix, wb, tone, log=log)
 
 
-def encode_jpeg(frame: np.ndarray, quality: int = 70, *, bgr: bool = False, full_chroma: bool = False) -> bytes | None:
-    """Encode a contiguous RGB8/BGR8 frame via TurboJPEG, or return None if unavailable."""
-    encode = _isp_function("mars_isp_encode_jpeg_v1", (_C_PTR, *([_C_INT] * 5), _JpegVisitor, _C_PTR))
-    if encode is None:
+def _resolve_dpi(dpi: float | tuple[float, float] | None) -> tuple[int, int]:
+    if dpi is None:
+        return (0, 0)
+    if isinstance(dpi, (tuple, list)):
+        dx, dy = float(dpi[0]), float(dpi[1])
+    else:
+        dx = dy = float(dpi)
+    if dx <= 0 or dy <= 0:
+        raise ValueError("dpi must be positive")
+    return (min(65535, max(1, int(round(dx)))), min(65535, max(1, int(round(dy)))))
+
+
+def _resolve_ppm(
+    dpi: float | tuple[float, float] | None,
+    px_per_meter: int | tuple[int, int] | None,
+) -> tuple[int, int]:
+    if px_per_meter is not None:
+        if isinstance(px_per_meter, (tuple, list)):
+            px, py = int(px_per_meter[0]), int(px_per_meter[1])
+        else:
+            px = py = int(px_per_meter)
+        if px <= 0 or py <= 0:
+            raise ValueError("px_per_meter must be positive")
+        return (px, py)
+    if dpi is not None:
+        dx, dy = _resolve_dpi(dpi)
+        return (max(1, int(round(dx / 0.0254))), max(1, int(round(dy / 0.0254))))
+    return (0, 0)
+
+
+def _prepare_png_array(frame: np.ndarray, *, strict: bool = False):
+    if frame is None or getattr(frame, "ndim", 0) not in (2, 3):
+        if strict:
+            raise ValueError("Expected 2D or 3D NumPy array for PNG encoding")
         return None
-    if (frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype.name != "uint8"
+    if frame.dtype.name not in ("uint8", "uint16"):
+        if strict:
+            raise ValueError(f"Unsupported PNG dtype {frame.dtype}; expected uint8 or uint16")
+        return None
+    if frame.ndim == 2:
+        h, w = frame.shape
+        ch = 1
+    else:
+        h, w, ch = frame.shape
+        if ch not in (1, 3, 4):
+            if strict:
+                raise ValueError(f"Unsupported PNG channel count {ch}; expected 1, 3, or 4")
+            return None
+    if not frame.flags.c_contiguous:
+        if strict:
+            import numpy as np
+            frame = np.ascontiguousarray(frame)
+        else:
+            return None
+    return frame, w, h, ch
+
+
+def encode_jpeg(
+    frame: np.ndarray,
+    quality: int = 70,
+    *,
+    bgr: bool = False,
+    full_chroma: bool = False,
+    dpi: float | tuple[float, float] | None = None,
+    strict: bool = False,
+) -> bytes | None:
+    """Encode a contiguous RGB8/BGR8 frame to JPEG, or return None if unavailable."""
+    dpi_x, dpi_y = _resolve_dpi(dpi)
+    if (frame is None or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype.name != "uint8"
             or not frame.flags.c_contiguous or not 1 <= quality <= 100):
         raise ValueError("Expected contiguous RGB8 or BGR8 and JPEG quality 1 to 100")
-    height, width = frame.shape[:2]
-    result = None
 
-    @_JpegVisitor
-    def receive(data, size, _context):
-        nonlocal result
-        result = ctypes.string_at(data, size)
+    encode_v2 = _isp_function(
+        "mars_isp_encode_jpeg_v2",
+        (_C_PTR, *([_C_INT] * 5), ctypes.c_uint16, ctypes.c_uint16, _JpegVisitor, _C_PTR),
+    ) if (dpi_x > 0 or dpi_y > 0) else None
+    encode_v1 = _isp_function("mars_isp_encode_jpeg_v1", (_C_PTR, *([_C_INT] * 5), _JpegVisitor, _C_PTR))
 
-    status = encode(frame.ctypes.data, width, height, quality, bgr, full_chroma, receive, None)
-    return result if status == 0 else None
-
-
-def encode_png(frame: np.ndarray, level: int = 1) -> bytes | None:
-    """Encode a contiguous RGB8 or RGB16 frame to PNG via native libz, or return None if unavailable."""
-    encode = _isp_function("mars_isp_encode_png_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _JpegVisitor, _C_PTR))
-    if encode is None or frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] != 3:
+    if encode_v2 is None and encode_v1 is None:
+        if strict:
+            raise NativeUnavailableError("mars_isp_encode_jpeg is unavailable")
         return None
-    if frame.dtype.name not in ("uint8", "uint16") or not frame.flags.c_contiguous:
-        return None
+
     height, width = frame.shape[:2]
-    result = None
+    receive, get_bytes = _make_bytes_visitor()
+    if encode_v2 is not None:
+        status = encode_v2(frame.ctypes.data, width, height, quality, bgr, full_chroma, dpi_x, dpi_y, receive, None)
+    else:
+        status = encode_v1(frame.ctypes.data, width, height, quality, bgr, full_chroma, receive, None)
+    data = get_bytes() if status == 0 else None
+    if data is None and strict:
+        raise RuntimeError(f"mars_isp_encode_jpeg failed with status={status}")
+    return data
 
-    @_JpegVisitor
-    def receive(data, size, _context):
-        nonlocal result
-        result = ctypes.string_at(data, size)
 
-    status = encode(frame.ctypes.data, width, height, int(frame.itemsize), int(level), receive, None)
-    return result if status == 0 else None
+def save_jpeg(
+    path: str | os.PathLike[str],
+    frame: np.ndarray,
+    quality: int = 70,
+    *,
+    bgr: bool = False,
+    full_chroma: bool = False,
+    dpi: float | tuple[float, float] | None = None,
+    strict: bool = False,
+) -> bool:
+    """Encode and write a contiguous RGB8/BGR8 frame directly to a JPEG file."""
+    dpi_x, dpi_y = _resolve_dpi(dpi)
+    if (frame is None or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype.name != "uint8"
+            or not frame.flags.c_contiguous or not 1 <= quality <= 100):
+        raise ValueError("Expected contiguous RGB8 or BGR8 and JPEG quality 1 to 100")
+    fn = _isp_function(
+        "mars_isp_save_jpeg_v1",
+        (_C_PTR, _C_SIZE, _C_PTR, *([_C_INT] * 5), ctypes.c_uint16, ctypes.c_uint16),
+    )
+    if fn is None:
+        if strict:
+            raise NativeUnavailableError("mars_isp_save_jpeg_v1 is unavailable")
+        return False
+    path_bytes = os.fspath(path).encode("utf-8")
+    height, width = frame.shape[:2]
+    status = fn(path_bytes, len(path_bytes), frame.ctypes.data, width, height, quality, bgr, full_chroma, dpi_x, dpi_y)
+    if status != 0:
+        if strict:
+            raise RuntimeError(f"mars_isp_save_jpeg_v1 failed with status={status}")
+        return False
+    return True
+
+
+def encode_png(
+    frame: np.ndarray,
+    level: int = 1,
+    *,
+    dpi: float | tuple[float, float] | None = None,
+    px_per_meter: int | tuple[int, int] | None = None,
+    strict: bool = False,
+) -> bytes | None:
+    """Encode a contiguous Gray/RGB/RGBA (uint8/uint16) frame to PNG, or return None if unavailable."""
+    ppm_x, ppm_y = _resolve_ppm(dpi, px_per_meter)
+    prepared = _prepare_png_array(frame, strict=strict)
+    if prepared is None:
+        return None
+    buf, width, height, ch = prepared
+
+    encode_v2 = _isp_function(
+        "mars_isp_encode_png_v2",
+        (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, ctypes.c_uint32, ctypes.c_uint32, _JpegVisitor, _C_PTR),
+    )
+    if encode_v2 is not None:
+        receive, get_bytes = _make_bytes_visitor()
+        status = encode_v2(
+            buf.ctypes.data, width, height, ch, int(buf.itemsize), int(level), ppm_x, ppm_y, receive, None,
+        )
+        data = get_bytes() if status == 0 else None
+        if data is None and strict:
+            raise RuntimeError(f"mars_isp_encode_png_v2 failed with status={status}")
+        return data
+
+    encode_v1 = _isp_function("mars_isp_encode_png_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, _JpegVisitor, _C_PTR))
+    if encode_v1 is None or ch != 3:
+        if strict:
+            raise NativeUnavailableError("mars_isp_encode_png is unavailable for this format")
+        return None
+    receive, get_bytes = _make_bytes_visitor()
+    status = encode_v1(buf.ctypes.data, width, height, int(buf.itemsize), int(level), receive, None)
+    data = get_bytes() if status == 0 else None
+    if data is None and strict:
+        raise RuntimeError(f"mars_isp_encode_png_v1 failed with status={status}")
+    return data
+
+
+def save_png(
+    path: str | os.PathLike[str],
+    frame: np.ndarray,
+    level: int = 1,
+    *,
+    dpi: float | tuple[float, float] | None = None,
+    px_per_meter: int | tuple[int, int] | None = None,
+    strict: bool = False,
+) -> bool:
+    """Stream-encode a Gray/RGB/RGBA (uint8/uint16) frame directly to a PNG file."""
+    import numpy as np
+
+    ppm_x, ppm_y = _resolve_ppm(dpi, px_per_meter)
+    prepared = _prepare_png_array(frame, strict=strict)
+    if prepared is None:
+        return False
+    buf, width, height, ch = prepared
+    buf = np.ascontiguousarray(buf)
+    fn = _isp_function(
+        "mars_isp_save_png_v1",
+        (_C_PTR, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT, ctypes.c_uint32, ctypes.c_uint32),
+    )
+    if fn is None:
+        if strict:
+            raise NativeUnavailableError("mars_isp_save_png_v1 is unavailable")
+        return False
+    path_bytes = os.fspath(path).encode("utf-8")
+    status = fn(
+        path_bytes, len(path_bytes), buf.ctypes.data,
+        width, height, ch, int(buf.itemsize), int(level), ppm_x, ppm_y,
+    )
+    if status != 0:
+        if strict:
+            raise RuntimeError(f"mars_isp_save_png_v1 failed with status={status}")
+        return False
+    return True
 
 
 def encode_png16_gray(raw: np.ndarray, level: int = 3) -> bytes | None:
@@ -350,15 +522,9 @@ def encode_png16_gray(raw: np.ndarray, level: int = 3) -> bytes | None:
         return None
     buf = np.ascontiguousarray(raw)
     height, width = buf.shape
-    result = None
-
-    @_JpegVisitor
-    def receive(data, size, _context):
-        nonlocal result
-        result = ctypes.string_at(data, size)
-
+    receive, get_bytes = _make_bytes_visitor()
     status = encode(buf.ctypes.data, width, height, int(level), receive, None)
-    return result if status == 0 else None
+    return get_bytes() if status == 0 else None
 
 
 def compress_strip_bgr(bgr: np.ndarray, adler_in: int = 1, level: int = 1) -> tuple[bytes, int] | None:
@@ -373,15 +539,10 @@ def compress_strip_bgr(bgr: np.ndarray, adler_in: int = 1, level: int = 1) -> tu
         return None
     buf = np.ascontiguousarray(bgr)
     height, width = buf.shape[:2]
-    result = None
     adler_out = ctypes.c_uint32(0)
-
-    @_JpegVisitor
-    def receive(data, size, _context):
-        nonlocal result
-        result = ctypes.string_at(data, size)
-
+    receive, get_bytes = _make_bytes_visitor()
     status = fn(buf.ctypes.data, width, height, int(level), int(adler_in) & 0xFFFFFFFF, ctypes.byref(adler_out), receive, None)
+    result = get_bytes()
     if status != 0 or result is None:
         return None
     return result, int(adler_out.value)

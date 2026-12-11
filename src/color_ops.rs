@@ -637,7 +637,7 @@ pub unsafe extern "C" fn mars_isp_frame_stats_v2(
                     let y1 = (y0 + rows_per).min(h - 1);
                     handles.push(scope.spawn(move || scan_range(y0, y1)));
                 }
-                handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+                handles.into_iter().filter_map(|jh| jh.join().ok()).collect()
             });
             let mut res = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize, 0.0f64, 0usize);
             for p in parts {

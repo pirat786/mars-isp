@@ -361,29 +361,40 @@ fn denoise_chroma_impl<T: ChromaSample>(
 
     let downsample_chunk = |oy_start: usize, sy_c: &mut [f32], scr_c: &mut [f32], scb_c: &mut [f32]| {
         let rows_in_chunk = sy_c.len() / sw;
+        let mut row_r = vec![0u32; sw];
+        let mut row_g = vec![0u32; sw];
+        let mut row_b = vec![0u32; sw];
         for dy in 0..rows_in_chunk {
             let oy = oy_start + dy;
             let y0 = ((oy as f32) * step_y) as usize;
             let y1 = (((oy + 1) as f32) * step_y).ceil() as usize;
             let y1 = y1.clamp(y0 + 1, height);
             let y_cnt = (y1 - y0) as u32;
-            let base = dy * sw;
-            for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
-                let mut sr = 0u32;
-                let mut sg = 0u32;
-                let mut sb = 0u32;
-                for y in y0..y1 {
-                    let row = &src[y * width * 3..(y + 1) * width * 3];
+            row_r.fill(0);
+            row_g.fill(0);
+            row_b.fill(0);
+            for y in y0..y1 {
+                let row = &src[y * width * 3..(y + 1) * width * 3];
+                for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
                     for px in row[x0 * 3..x1 * 3].chunks_exact(3) {
                         sr += px[0].to_u32();
                         sg += px[1].to_u32();
                         sb += px[2].to_u32();
                     }
+                    row_r[ox] += sr;
+                    row_g[ox] += sg;
+                    row_b[ox] += sb;
                 }
+            }
+            let base = dy * sw;
+            for (ox, &(x0, x1)) in x_bounds.iter().enumerate() {
                 let inv_cnt = 1.0 / (y_cnt * (x1 - x0) as u32) as f32;
-                let r = sr as f32 * inv_cnt;
-                let g = sg as f32 * inv_cnt;
-                let b = sb as f32 * inv_cnt;
+                let r = row_r[ox] as f32 * inv_cnt;
+                let g = row_g[ox] as f32 * inv_cnt;
+                let b = row_b[ox] as f32 * inv_cnt;
                 let y_val = 0.299 * r + 0.587 * g + 0.114 * b;
                 sy_c[base + ox] = y_val;
                 scr_c[base + ox] = (r - y_val) * 0.713 + mid;
@@ -397,15 +408,22 @@ fn denoise_chroma_impl<T: ChromaSample>(
     if sh >= 64 && width * height >= 131_072 && threads > 1 {
         let ds_threads = threads.min(sh);
         let rows_per = sh.div_ceil(ds_threads);
-        std::thread::scope(|scope| {
-            for (t_idx, ((sy_c, scr_c), scb_c)) in sy_buf
-                .chunks_mut(rows_per * sw)
-                .zip(scr_buf.chunks_mut(rows_per * sw))
-                .zip(scb_buf.chunks_mut(rows_per * sw))
-                .enumerate()
-            {
-                let oy_start = t_idx * rows_per;
-                scope.spawn(move || downsample_chunk(oy_start, sy_c, scr_c, scb_c));
+        let n_chunks = sh.div_ceil(rows_per);
+        let mut sy_chunks: Vec<&mut [f32]> = sy_buf.chunks_mut(rows_per * sw).collect();
+        let mut cr_chunks: Vec<&mut [f32]> = scr_buf.chunks_mut(rows_per * sw).collect();
+        let mut cb_chunks: Vec<&mut [f32]> = scb_buf.chunks_mut(rows_per * sw).collect();
+        let slots: Vec<std::sync::Mutex<Option<(&mut [f32], &mut [f32], &mut [f32])>>> = sy_chunks
+            .drain(..)
+            .zip(cr_chunks.drain(..))
+            .zip(cb_chunks.drain(..))
+            .map(|((a, b), c)| std::sync::Mutex::new(Some((a, b, c))))
+            .collect();
+        crate::parallel_for(n_chunks, ds_threads, |t_idx| {
+            let oy_start = t_idx * rows_per;
+            if let Ok(mut g) = slots[t_idx].lock() {
+                if let Some((sy_c, scr_c, scb_c)) = g.take() {
+                    downsample_chunk(oy_start, sy_c, scr_c, scb_c);
+                }
             }
         });
     } else {
@@ -413,11 +431,25 @@ fn denoise_chroma_impl<T: ChromaSample>(
     }
 
     let (mut cr_clean, mut cb_clean) = if sn >= 16_384 && threads > 1 {
-        std::thread::scope(|scope| {
-            let h_cr = scope.spawn(|| median_and_blur_plane(&scr_buf, sw, sh));
-            let cb = median_and_blur_plane(&scb_buf, sw, sh);
-            (h_cr.join().unwrap(), cb)
-        })
+        let cr_slot = std::sync::Mutex::new(Vec::new());
+        let cb_slot = std::sync::Mutex::new(Vec::new());
+        crate::parallel_for(2, 2, |idx| {
+            if idx == 0 {
+                let v = median_and_blur_plane(&scr_buf, sw, sh);
+                if let Ok(mut g) = cr_slot.lock() {
+                    *g = v;
+                }
+            } else {
+                let v = median_and_blur_plane(&scb_buf, sw, sh);
+                if let Ok(mut g) = cb_slot.lock() {
+                    *g = v;
+                }
+            }
+        });
+        (
+            cr_slot.into_inner().unwrap_or_default(),
+            cb_slot.into_inner().unwrap_or_default(),
+        )
     } else {
         (
             median_and_blur_plane(&scr_buf, sw, sh),

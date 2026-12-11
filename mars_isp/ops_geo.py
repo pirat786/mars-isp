@@ -131,21 +131,35 @@ def resize(
     mode: str = "area",
     interpolation: str | None = None,
     out: np.ndarray | None = None,
+    strict: bool = False,
 ) -> np.ndarray | None:
     """Multi-threaded resize ('area' or 'bilinear') supporting (w, h), dsize=(w, h), or fx/fy scale."""
     import numpy as np
 
+    chosen = (interpolation or mode).lower()
+    if chosen not in ("area", "bilinear"):
+        raise ValueError(f"Unsupported resize interpolation {chosen!r}; expected 'area' or 'bilinear'")
+
     fn = _isp_function("mars_isp_resize_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, _C_INT))
-    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    if fn is None:
+        if strict:
+            from mars_isp._ffi import NativeUnavailableError
+            raise NativeUnavailableError("mars_isp_resize_v1 is unavailable")
+        return None
+    if src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        if strict:
+            raise ValueError("Expected uint8 or uint16 array")
         return None
     if src.ndim == 2:
         sh, sw = src.shape
         ch = 1
         tail = ()
-    elif src.ndim == 3 and src.shape[2] in (1, 3):
+    elif src.ndim == 3 and src.shape[2] in (1, 3, 4):
         sh, sw, ch = src.shape
         tail = (ch,)
     else:
+        if strict:
+            raise ValueError("Expected 2D or 3D (1, 3, or 4 channels) array")
         return None
     if dsize is not None:
         width, height = dsize
@@ -160,9 +174,11 @@ def resize(
     out_shape = (int(height), int(width), *tail)
     if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
         out = np.empty(out_shape, dtype=src_c.dtype)
-    chosen = (interpolation or mode).lower()
     mode_i = 1 if chosen == "area" else 0
-    if fn(src_c.ctypes.data, sw, sh, out.ctypes.data, int(width), int(height), ch, int(src_c.itemsize), mode_i) != 0:
+    rc = fn(src_c.ctypes.data, sw, sh, out.ctypes.data, int(width), int(height), ch, int(src_c.itemsize), mode_i)
+    if rc != 0:
+        if strict:
+            raise RuntimeError(f"mars_isp_resize_v1 failed with status={rc}")
         return None
     return out
 
@@ -176,24 +192,34 @@ def rotate(
     dsize: tuple[int, int] | None = None,
     border_value: int = 0,
     out: np.ndarray | None = None,
+    strict: bool = False,
 ) -> np.ndarray | None:
-    """Rotate uint8/uint16 1ch or 3ch image around center by angle_deg (CCW)."""
+    """Rotate uint8/uint16 1ch, 3ch, or 4ch image around center by angle_deg (CCW)."""
     import numpy as np
 
     fn = _isp_function(
         "mars_isp_rotate_v1",
         (_C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_SIZE, _C_SIZE, ctypes.c_uint16),
     )
-    if fn is None or src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+    if fn is None:
+        if strict:
+            from mars_isp._ffi import NativeUnavailableError
+            raise NativeUnavailableError("mars_isp_rotate_v1 is unavailable")
+        return None
+    if src is None or src.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
+        if strict:
+            raise ValueError("Expected uint8 or uint16 array")
         return None
     if src.ndim == 2:
         sh, sw = src.shape
         ch = 1
         tail = ()
-    elif src.ndim == 3 and src.shape[2] in (1, 3):
+    elif src.ndim == 3 and src.shape[2] in (1, 3, 4):
         sh, sw, ch = src.shape
         tail = (ch,)
     else:
+        if strict:
+            raise ValueError("Expected 2D or 3D (1, 3, or 4 channels) array")
         return None
     dw, dh = dsize if dsize is not None else (sw, sh)
     cx, cy = center if center is not None else ((sw - 1) * 0.5, (sh - 1) * 0.5)
@@ -201,11 +227,14 @@ def rotate(
     out_shape = (int(dh), int(dw), *tail)
     if out is None or out.shape != out_shape or out.dtype != src_c.dtype or not out.flags.c_contiguous or not out.flags.writeable:
         out = np.empty(out_shape, dtype=src_c.dtype)
-    if fn(
+    rc = fn(
         src_c.ctypes.data, sw, sh, out.ctypes.data, int(dw), int(dh),
         float(angle_deg), float(cx), float(cy), float(scale),
         ch, int(src_c.itemsize), int(border_value),
-    ) != 0:
+    )
+    if rc != 0:
+        if strict:
+            raise RuntimeError(f"mars_isp_rotate_v1 failed with status={rc}")
         return None
     return out
 

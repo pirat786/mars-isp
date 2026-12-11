@@ -81,6 +81,19 @@ def _load_stream_isp():
     return _isp_function("call_camera_isp_apply_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_PTR, _C_PTR, _C_PTR), None)
 
 
+def _make_bytes_visitor():
+    """Create a reusable C callback + getter pair for native buffer-returning functions."""
+    result: bytes | None = None
+
+    @_JpegVisitor
+    def receive(data, size, _context):
+        nonlocal result
+        if data and size:
+            result = ctypes.string_at(data, size)
+
+    return receive, lambda: result
+
+
 def _is_writable_rgb(arr, dtypes=("uint8", "uint16")) -> bool:
     return (
         arr is not None
