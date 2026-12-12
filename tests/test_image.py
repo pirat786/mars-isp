@@ -11,6 +11,15 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_quality(self):
+        a = mars.Image.from_buffer(bytearray(147), 7, 7, 3)
+        b = mars.Image.from_buffer(bytearray([10]*147), 7, 7, 3)
+        self.assertEqual(mars.mse(a, b), 100)
+        self.assertEqual(mars.psnr(a, a), float("inf"))
+        self.assertAlmostEqual(mars.ssim(a, b, data_range=100), 1/101)
+        self.assertAlmostEqual(mars.seam_metrics(a, b)["bias"], 10)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_linear_rgb(self):
         image = mars.Image.from_buffer(bytearray([31, 40, 250]), 1, 1, 3)
         result = mars.apply_linear_rgb(image, (1.5, 1, 2), exposure=0.5)

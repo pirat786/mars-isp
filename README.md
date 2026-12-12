@@ -23,6 +23,12 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Image quality and seam diagnostics
+
+`mars.mse(a, b)`, `mars.psnr(a, b)` and `mars.ssim(a, b)` accept matching uint8, uint16 or float32 images with one to four channels. All channels count equally. PSNR and SSIM default to a data range of 255, 65535 or 1 respectively. Pass `data_range=1023` for 10-bit values stored in uint16. Identical images have infinite PSNR. SSIM averages valid 7×7 uniform windows with sample covariance, K1=0.01 and K2=0.03. Each dimension must be at least seven pixels.
+
+Use `mars.seam_metrics(a, b)` on aligned grayscale or RGB overlap strips. It returns signed brightness bias (b minus a), MAE, RMSE and the mean absolute difference of horizontal and vertical first differences. All values use input units. An RGB sample is converted to 0.299R + 0.587G + 0.114B.
+
 ### Linear RGB before tone mapping
 
 `mars.apply_linear_rgb(rgb, gains, matrix, exposure=0.85, white_level=1023)` returns packed float32 RGB in input units. Supply linear RGB, three gains and a row-major 3×3 matrix. White defaults to 255 for uint8, 65535 for uint16 and 1 for float32. WB, highlight-protected CCM and exposure each clip to the white level. As in still finish, multipliers within 1e-6 of unity are skipped. Pass a separate float32 buffer via `out=` to reuse memory. In `IspPipeline`, `exposure_ev` adjusts manual or automatic lift by a factor of 2**EV before the LUT.
@@ -193,6 +199,20 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Качество изображения и шва
+
+```python
+import mars_isp as mars
+
+# a и b — совмещённые области перекрытия одинакового размера
+print(mars.mse(a, b), mars.psnr(a, b), mars.ssim(a, b))
+print(mars.seam_metrics(a, b))
+```
+
+Метрики работают с `Image` и массивами NumPy одного типа и размера. MSE и PSNR учитывают все отсчёты, включая альфа-канал при его наличии. PSNR измеряется в дБ и равен +∞ для одинаковых изображений. У PSNR и SSIM параметр `data_range` по умолчанию равен 255 для uint8, 65535 для uint16 и 1 для float32. Для RAW10 в uint16 задайте 1023. SSIM усредняется по каналам и полным окнам 7×7 с равными весами, выборочной ковариацией и коэффициентами 0,01 и 0,03.
+
+Для шва подайте два уже совмещённых фрагмента в градациях серого или RGB. Яркость RGB вычисляется как 0,299R + 0,587G + 0,114B. Поле `bias` показывает среднюю разницу яркости второго и первого фрагмента, `mae` и `rmse` — среднюю абсолютную и среднеквадратичную ошибки. Поле `gradient_mae` измеряет среднее абсолютное расхождение первых разностей по всем горизонтальным и вертикальным парам соседей. Постоянная добавка к яркости без отсечения даёт нулевую ошибку градиентов. На неё могут влиять сдвиг, шум и изменение контраста. Метрика сама не определяет причину расхождения.
 
 ### Линейный RGB до тоновой кривой
 

@@ -1,6 +1,7 @@
 """Native ISP, demosaicing, LUT, geometry, and image encoding operations."""
 from __future__ import annotations
 
+from mars_isp.ops.quality import mse, psnr, ssim, seam_metrics
 from mars_isp.ops.raw import (
     abi_version,
     available,
@@ -105,6 +106,7 @@ from mars_isp.ops.geo import (
 )
 
 __all__ = [
+    "mse", "psnr", "ssim", "seam_metrics",
     "apply_linear_rgb", "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
     "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
     "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",

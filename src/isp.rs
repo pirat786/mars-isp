@@ -48,3 +48,8 @@ pub use pixel::{
 
 #[cfg(not(target_os = "android"))]
 pub use still_finish::mars_isp_linear_rgb_v1;
+
+#[cfg(not(target_os = "android"))]
+mod quality;
+#[cfg(not(target_os = "android"))]
+pub use quality::mars_isp_quality_v1;

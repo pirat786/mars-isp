@@ -217,3 +217,26 @@ python tests/bench_color.py raw_photo1_c1.png stitched_orig_c1.png --threads 8 -
 ```powershell
 python tests/bench_linear.py raw_photo1_c1.png stitched_orig_c1.png --threads 8 --runs 21 --json linear.json
 ```
+
+## MSE, PSNR, SSIM и метрики шва
+
+[bench_quality.py](tests/bench_quality.py) сравнивает Rust с [формулами NumPy](tests/quality_reference.py) и с Pillow ImageChops.difference + ImageStat.sum2 для MSE и PSNR. Windows x86-64, release, 8 потоков mars-isp, NumPy 2.5.4 и Pillow 13.0.0. Медиана 9 вызовов после проверки результатов, порядок библиотек меняется по кругу. Подготовка массивов и объектов Pillow выполняется до замера. Время вызова включает промежуточные выделения памяти.
+
+| Кадр | Операция | Область, Ш×В | Rust, мс | NumPy, мс | Pillow, мс |
+|---|---|---:|---:|---:|---:|
+| raw_photo1_c1 | MSE | 4056×3040 | 3,234 | 184,949 | 27,020 |
+| raw_photo1_c1 | PSNR | 4056×3040 | 3,298 | 184,832 | 26,714 |
+| raw_photo1_c1 | SSIM | 512×512 | 2,124 | 144,912 | — |
+| raw_photo1_c1 | seam_metrics | 4056×140 | 1,152 | 13,256 | — |
+| stitched_orig_c1 | MSE | 1626×3200 | 1,655 | 81,872 | 11,602 |
+| stitched_orig_c1 | PSNR | 1626×3200 | 1,731 | 80,980 | 10,957 |
+| stitched_orig_c1 | SSIM | 512×512 | 2,095 | 130,565 | — |
+| stitched_orig_c1 | seam_metrics | 1626×140 | 0,625 | 5,675 | — |
+
+Вторая картинка каждой пары получена циклическим сдвигом RGB8 на один столбец вправо. Для SSIM берётся левый верхний квадрат, для шва — верхние 140 строк. Это проверка вычислений на синтетическом сдвиге. Оценка качества реальной склейки требует исходных кадров с перекрытием.
+
+Максимальная абсолютная ошибка MSE равна нулю, для PSNR она меньше 4×10⁻¹⁵ дБ, для SSIM меньше 1,3×10⁻¹⁴, для четырёх показателей шва меньше 1,4×10⁻¹³. SSIM рассчитан с равными весами по полным окнам 7×7, выборочной ковариацией и усреднением каналов.
+
+```powershell
+python tests/bench_quality.py raw_photo1_c1.png stitched_orig_c1.png --threads 8 --runs 9 --json quality.json
+```

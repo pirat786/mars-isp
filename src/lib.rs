@@ -411,4 +411,4 @@ pub use isp::{
 };
 
 #[cfg(not(target_os = "android"))]
-pub use isp::mars_isp_linear_rgb_v1;
+pub use isp::{mars_isp_linear_rgb_v1, mars_isp_quality_v1};

@@ -51,6 +51,14 @@ int mars_isp_apply_flipped_v1(
     int hflip, int vflip, const int16_t matrix[9], const uint8_t wb[3][256],
     const uint8_t tone[256]);
 
+/* Matching packed images, sample_bytes 1/2/4 for uint8/uint16/float32.
+ * Modes 0 MSE, 1 PSNR, 2 mean valid 7x7 SSIM write one double.
+ * Mode 3 compares aligned gray or RGB strips and writes four doubles:
+ * bias (b-a), MAE, RMSE, gradient MAE. Output must be separate. */
+int mars_isp_quality_v1(
+    const uint8_t *a, const uint8_t *b, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, double data_range, uint32_t mode, double *out);
+
 /* Packed linear RGB, sample_bytes = 1 (u8), 2 (u16), 4 (f32).
  * Separate float output in input units, no LUT. Returns -2 for nonfinite input. */
 int mars_isp_linear_rgb_v1(
