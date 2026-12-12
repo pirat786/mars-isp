@@ -637,6 +637,16 @@ int mars_isp_stitch_pyramid_v1(
     const MarsStitchFrame *frames, size_t count, size_t min_overlap, size_t max_drift,
     uint32_t vertical, uint32_t sad, double phase_threshold, double min_confidence,
     uint32_t correct_drift, MarsPyramidPlacement *out);
+/* Small rotation in degrees using the sign of mars_isp_rotate_v1.
+ * out = angle, mean phase gap, median absolute angle deviation. */
+int mars_isp_estimate_rotation_v1(
+    MarsStitchFrame reference, MarsStitchFrame moving, ptrdiff_t dx, ptrdiff_t dy,
+    double out[3]);
+/* Close one unwrapped turn. out = overlap, transverse drift, ZNCC.
+ * Release the returned image with mars_isp_stitch_free_v1. */
+MarsStitchResult mars_isp_close_panorama_v1(
+    MarsStitchFrame frame, size_t min_overlap, size_t max_overlap, size_t max_drift,
+    uint32_t vertical, double min_confidence, double out[3]);
 MarsStitchResult mars_isp_stitch_placed_v1(
     const MarsStitchFrame *frames, const ptrdiff_t *placements_xy,
     size_t frame_count, const MarsStitchConfig *cfg_ptr);

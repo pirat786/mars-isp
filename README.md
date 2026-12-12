@@ -23,6 +23,12 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Small rotation and 360° seam closure
+
+`mars.stitch.estimate_rotation(reference, moving, dx=0, dy=0)` estimates the relative angle in the sign convention of `mars.rotate`. Give the approximate canvas origin of the second frame. The common area must span at least 32 pixels on the shorter side and 64 on the longer one. `correct_tilt` returns the corrected frame and report. Use `correct_rotation=True` in `stitch_pyramid_with_report` for incremental correction with a second correlation check.
+
+For an already unwrapped turn with repeated content at the ends, `mars.stitch.close_panorama(strip, min_overlap=32, max_overlap=64)` returns one period plus a report. It searches for a unique overlap by ZNCC, removes transverse drift and feathers the seam. Inputs are matching uint8 gray, RGB or RGBA. No projection conversion is performed.
+
 ### Pyramid registration for panoramas
 
 Use `mars.stitch.align_pyramid(frames)` for a placement report or `mars.stitch.stitch_pyramid_with_report(frames)` for the panorama and report. Frames must be matching uint8 gray, RGB or RGBA strips of at least 16×16 in forward order. Use `axis="vertical"` for downward motion. Pair estimates describe frame origins on the canvas. A coarse phase estimate seeds a local search at increasing resolutions. Low phase confidence or failed verification triggers a broader ZNCC search (optional `fallback="sad"`). Flat, tied or insufficiently correlated matches can raise ValueError with the failing frame index. With `correct_drift=True`, additional overlapping pairs two frames apart constrain a least-squares fit. Only final origins are rounded to integer pixels for rendering.
@@ -207,6 +213,29 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Коррекция наклона и замыкание панорамы 360°
+
+```python
+import mars_isp as mars
+
+first = mars.imread("first.png")
+second = mars.imread("second.png")
+fixed, tilt = mars.stitch.correct_tilt(first, second, dx=64, dy=0)
+print(tilt["angle_deg"], tilt["phase_gap"], tilt["mad_deg"])
+
+strip = mars.imread("unwrapped.png")
+ring, seam = mars.stitch.close_panorama(
+    strip, min_overlap=32, max_overlap=64, max_drift=4, axis="horizontal"
+)
+print(seam["overlap"], seam["drift"], seam["confidence"])
+```
+
+Используйте uint8 в градациях серого, RGB или RGBA. В расчёте яркости альфа-канал не участвует. Для `estimate_rotation` и `correct_tilt` параметры dx и dy указывают примерное положение начала второго кадра на холсте. Область перекрытия должна иметь минимум 32 пикселя по короткой стороне и 64 по длинной. Знак измеренного угла совпадает со знаком параметра `mars.rotate`. Коррекция поворачивает второй кадр на обратный угол вокруг его центра, сохраняя размеры и заполняя углы значением `border_value` (по умолчанию 0).
+
+Используются фазовые сдвиги локальных фрагментов. `phase_gap` — средний отрыв пика для принятых фрагментов, `mad_deg` — медианное абсолютное отклонение оценок угла. Метод рассчитан на небольшие наклоны. Оценка за пределами ±5°, слабая текстура или большой разброс могут привести к отказу. Для серии включите `correct_rotation=True` в `stitch_pyramid_with_report`. Первый кадр задаёт ориентацию. Коррекция от 0,08° принимается, если повышает ZNCC. Поле `tilt_deg` показывает измеренный угол принятой поправки. По умолчанию этот режим отключён.
+
+Для замыкания нужна развёртка одного оборота с повторяющейся областью в начале и конце. Диапазон поиска перекрытия задаётся в пикселях от 8 до половины длины развёртки. При `axis="vertical"` сравниваются верх и низ. Положительный `drift` означает, что повтор смещён вниз для горизонтальной развёртки или вправо для вертикальной. Rust ищет целочисленный сдвиг по ZNCC, распределяет поправку между концами, смешивает повтор по косинусной кривой и убирает дубликат. Поперечный размер уменьшается на абсолютную величину сдвига. При равных лучших оценках или ZNCC ниже `min_confidence` (по умолчанию 0,65) функция возвращает ошибку.
 
 ### Пирамидальная сшивка панорамы
 

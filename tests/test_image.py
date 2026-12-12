@@ -11,6 +11,21 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_rotation_and_closure(self):
+        import random
+        raw = random.Random(123).randbytes(128 * 128)
+        a = mars.Image.from_buffer(bytearray(raw), 128, 128, 1)
+        b = mars.rotate(a, 1, strict=True)
+        corrected, report = mars.stitch.correct_tilt(a, b)
+        self.assertAlmostEqual(report["angle_deg"], 1, delta=.1)
+        self.assertIsInstance(corrected, mars.Image)
+        strip = bytearray().join(raw[i:i+128]+raw[i:i+16] for i in range(0, len(raw), 128))
+        closed, seam = mars.stitch.close_panorama(
+            mars.Image.from_buffer(strip, 144, 128, 1), min_overlap=12, max_overlap=24)
+        self.assertEqual(bytes(closed.buffer), raw)
+        self.assertEqual(seam["overlap"], 16)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_pyramid(self):
         import random
         rng = random.Random(123)

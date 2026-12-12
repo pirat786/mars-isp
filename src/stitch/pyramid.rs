@@ -16,6 +16,12 @@ pub struct PyramidPlacement {
     pub linked: u32,
 }
 
+pub(super) fn gray_sample(p: &[u8]) -> u8 {
+    if p.len() == 1 { p[0] } else {
+        ((77*p[0] as u32 + 150*p[1] as u32 + 29*p[2] as u32 + 128) >> 8) as u8
+    }
+}
+
 fn pyramid(view: ImageView<'_>, vertical: bool, overlap: usize) -> Result<Vec<ImageBuf>, i32> {
     let (w, h) = if vertical { (view.height, view.width) } else { (view.width, view.height) };
     let mut gray = ImageBuf::new(w, h, PixelFormat::Gray8).map_err(|_| -1)?;
@@ -23,9 +29,7 @@ fn pyramid(view: ImageView<'_>, vertical: bool, overlap: usize) -> Result<Vec<Im
     for y in 0..view.height {
         for (x, p) in view.row(y).chunks_exact(c).enumerate() {
             let i = if vertical { x*w + y } else { y*w + x };
-            gray.data[i] = if c == 1 { p[0] } else {
-                ((77*p[0] as u32 + 150*p[1] as u32 + 29*p[2] as u32 + 128) >> 8) as u8
-            };
+            gray.data[i] = gray_sample(p);
         }
     }
     let mut levels = vec![gray];
@@ -79,6 +83,10 @@ fn score(a: &ImageBuf, b: &ImageBuf, x: isize, y: isize, sad: bool) -> Option<Ca
     let ncc = ((xy*n) as f64 - (sx*sy) as f64) / (vx*vy).sqrt();
     let rank = if sad { 1. - diff as f64/(255.*n as f64) } else { ncc };
     Some(Candidate { x, y, rank, ncc })
+}
+
+pub(super) fn correlation(a: &ImageBuf, b: &ImageBuf, x: usize, y: isize) -> Option<f64> {
+    score(a, b, x as isize, y, false).map(|p| p.ncc)
 }
 
 fn search(a: &ImageBuf, b: &ImageBuf, bounds: (isize, isize),

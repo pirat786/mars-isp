@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import math
 from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 from mars_isp.image import Image
@@ -440,11 +439,40 @@ def align_pyramid(frames, *, axis="horizontal", min_overlap=None, max_drift=8,
 
 
 def stitch_pyramid_with_report(frames, *, axis="horizontal", curve="cosine",
-                               blend_width=None, low_band_width=None, **options):
-    """Align the sequence, round the final origins once and blend along the chosen axis."""
+                               blend_width=None, low_band_width=None, correct_rotation=False,
+                               **options):
+    """Align and blend. Optional small-angle correction uses the previous leveled frame."""
     if curve not in _CURVE_CODES:
         raise ValueError("Unknown blending curve")
+    if correct_rotation and frames:
+        from mars_isp.ops.geo import rotate
+        leveled = [frames[0]]
+        angles = [0.0]
+        # Relax only the seed search. Final alignment uses the requested threshold.
+        seed_options = dict(options, min_confidence=0.0, correct_drift=False)
+        for i, current in enumerate(frames[1:], 1):
+            previous = leveled[-1]
+            try:
+                seed = align_pyramid([previous, current], axis=axis, **seed_options)[1]
+            except ValueError as exc:
+                raise ValueError(f"Cannot initialize rotation for frame {i}: {exc}") from exc
+            rc, values = _rotation_result(previous, current, round(seed["dx"]), round(seed["dy"]))
+            angle = 0.0
+            if rc == 0 and abs(values[0]) >= 0.08:
+                candidate = rotate(current, -values[0], strict=True)
+                try:
+                    check = align_pyramid([previous, candidate], axis=axis, **seed_options)[1]
+                except ValueError:
+                    check = None
+                if check and check["confidence"] > seed["confidence"]:
+                    current, angle = candidate, values[0]
+            angles.append(angle)
+            leveled.append(current)
+        frames = leveled
     report = align_pyramid(frames, axis=axis, **options)
+    if correct_rotation:
+        for row, angle in zip(report, angles):
+            row["tilt_deg"] = angle
     positions = [(round(r["x"]), round(r["y"])) for r in report]
     return stitch_placed(frames, positions, curve, blend_width, low_band_width, axis=axis), report
 
@@ -657,66 +685,68 @@ def align_halves(
     return int(dy_out), int(dx_out), float(conf)
 
 
-def estimate_halves_tilt(
-    top: npt.NDArray[np.uint8],
-    bottom: npt.NDArray[np.uint8],
-    dy: int,
-    dx: int,
-) -> float:
-    """Estimate micro-tilt (degrees) between two aligned halves using 4 vertical strips."""
-    import numpy as np
-    x0_t = max(0, int(dx))
-    x0_b = max(0, -int(dx))
-    cw = min(top.shape[1] - x0_t, bottom.shape[1] - x0_b)
-    ov = top.shape[0] - int(dy)
-    margin = max(0, int(cw * 0.1))
-    usable_w = cw - 2 * margin
-    if usable_w < 200 or ov < 80:
-        return 0.0
+def _rotation_result(reference, moving, dx, dy):
+    if any(f.dtype.name != "uint8" for f in (reference, moving)):
+        raise ValueError("Expected uint8 frames")
+    kept, pair = _prepare_frames([reference, moving])
+    fn = _require_fn("mars_isp_estimate_rotation_v1",
+                     (_MarsStitchFrame, _MarsStitchFrame, _C_SSIZE, _C_SSIZE, _C_PTR))
+    values = (ctypes.c_double * 3)()
+    rc = fn(pair[0], pair[1], dx, dy, values)
+    return rc, values
 
-    t_ov = top[int(dy):, x0_t + margin:x0_t + cw - margin]
-    b_ov = bottom[:ov, x0_b + margin:x0_b + cw - margin]
-    strips = 4
-    sw = usable_w // strips
-    if sw < 40:
-        return 0.0
 
-    pts: list[tuple[float, float]] = []
-    min_ov = max(24, ov - 12)
-    for i in range(strips):
-        sx = i * sw
-        ex = (i + 1) * sw if i < strips - 1 else usable_w
-        st = np.ascontiguousarray(t_ov[:, sx:ex])
-        sb = np.ascontiguousarray(b_ov[:, sx:ex])
-        try:
-            _, s_dy, conf = align_sad(
-                st,
-                sb,
-                min_overlap_x=min_ov,
-                max_overlap_x=ov,
-                max_dy=8,
-                stride_step=1,
-                axis="vertical",
-                metric="zmsad",
-            )
-        except ValueError:
-            continue
-        if conf >= 0.85:
-            pts.append((sx + (ex - sx) * 0.5, float(s_dy)))
+def estimate_rotation(reference, moving, *, dx=0, dy=0):
+    """Estimate small rotation of moving relative to reference in mars.rotate degrees.
 
-    if len(pts) < 2:
-        return 0.0
+    dx, dy locate the origin of the unrotated moving frame on the reference canvas.
+    """
+    rc, values = _rotation_result(reference, moving, dx, dy)
+    if rc == -2:
+        raise ValueError("No reliable small rotation in the common region")
+    if rc:
+        raise ValueError("Expected matching formats and overlap at least 32x64 or 64x32")
+    return dict(angle_deg=values[0], phase_gap=values[1], mad_deg=values[2])
 
-    slopes: list[float] = []
-    for i in range(len(pts)):
-        for j in range(i + 1, len(pts)):
-            dx_c = pts[j][0] - pts[i][0]
-            if dx_c > 10.0:
-                slopes.append((pts[j][1] - pts[i][1]) / dx_c)
-    if not slopes:
-        return 0.0
-    slopes.sort()
-    return math.degrees(math.atan(slopes[len(slopes) // 2]))
+
+def correct_tilt(reference, moving, *, dx=0, dy=0, border_value=0):
+    """Undo the measured rotation about the moving frame center, retaining its size."""
+    from mars_isp.ops.geo import rotate
+    report = estimate_rotation(reference, moving, dx=dx, dy=dy)
+    return rotate(moving, -report["angle_deg"], border_value=border_value, strict=True), report
+
+
+def close_panorama(strip, *, min_overlap, max_overlap, max_drift=4,
+                   axis="horizontal", min_confidence=0.65):
+    """Close a single unwrapped turn with repeated content at the ends.
+
+    Returns (image, report). Drift is tail displacement relative to the head,
+    positive down for horizontal strips and right for vertical strips.
+    """
+    if strip.dtype.name != "uint8" or axis not in ("horizontal", "vertical"):
+        raise ValueError("Expected uint8 strip and horizontal or vertical axis")
+    kept, frames = _prepare_frames([strip])
+    h, w = kept[0].shape[:2]
+    along, across = (w, h) if axis == "horizontal" else (h, w)
+    if not (8 <= min_overlap <= max_overlap <= along//2 and 0 <= max_drift <= across//2
+            and across >= 8 and 0 <= min_confidence <= 1):
+        raise ValueError("Invalid overlap, drift, dimensions or confidence")
+    fn = _require_fn("mars_isp_close_panorama_v1",
+                     (_MarsStitchFrame, _C_SIZE, _C_SIZE, _C_SIZE, _C_UINT32,
+                      ctypes.c_double, _C_PTR), _MarsStitchResult)
+    values = (ctypes.c_double * 3)()
+    res = fn(frames[0], min_overlap, max_overlap, max_drift, axis == "vertical",
+             min_confidence, values)
+    if res.status == -2:
+        raise ValueError("No unique, reliable cyclic seam")
+    report = dict(overlap=int(values[0]), drift=int(values[1]), confidence=values[2])
+    return _result_to_array(res, kept[0]), report
+
+
+def estimate_halves_tilt(top, bottom, dy, dx) -> float:
+    """Compatibility path for automatic stitching. Keep the original on weak evidence."""
+    rc, values = _rotation_result(top, bottom, dx, dy)
+    return 0.0 if rc else values[0]
 
 
 def stitch_halves_with_report(
@@ -914,6 +944,9 @@ __all__ = [
     "align_vertical_sectors",
     "equalize_seam_ramp",
     "estimate_halves_tilt",
+    "estimate_rotation",
+    "correct_tilt",
+    "close_panorama",
     "flip_180",
     "stitch_fixed",
     "stitch_fixed_to_png",
