@@ -11,6 +11,21 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_malvar_horizontal_kernel(self):
+        import random
+        w, h = 65, 49
+        data = bytearray(random.Random(42).randbytes(w * h))
+        raw = mars.Image.from_buffer(data, w, h, dtype="uint8")
+        rgb = bytes(mars.demosaic(raw, "RGGB", method="malvar5x5").buffer)
+        for y in range(2, h - 2, 2):
+            for x in range(3, w - 2, 2):
+                i = y * w + x
+                total = sum(v * data[i + dx] for dx, v in enumerate((-2, 8, 10, 8, -2), -2))
+                for dy in (-w, w):
+                    total += data[i + 2 * dy] - 2 * (data[i + dy - 1] + data[i + dy + 1])
+                self.assertEqual(rgb[3 * i], max(0, min(255, (total + 8) >> 4)))
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_streamed_isp_without_numpy(self):
         import random
         raw = mars.Image.from_buffer(bytearray(random.Random(1).randbytes(301 * 211 * 2)),

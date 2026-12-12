@@ -86,6 +86,7 @@ Bayer8 defect correction can write bytes directly when it is the last RAW operat
 cfg = mars.Config("balanced").set_bit_depth(10)
 cfg.runtime.threads = 8
 cfg.runtime.memory_limit_mb = 40
+cfg.runtime.legacy_malvar = False
 cfg.runtime.fuse_demosaic = True
 cfg.runtime.inplace_post = True
 cfg.isp.sharpen.enabled = True
@@ -94,6 +95,8 @@ print(plan["peak_stage"], plan["peak_bytes"], plan["threads"], plan["tile_size"]
 if plan["fits"]:
     rgb = cfg.run(raw)
 ```
+
+Malvar 5×5 uses the same distance-two weights in scalar, AVX2 and NEON code. To reproduce earlier SIMD output, set `cfg.runtime.legacy_malvar = True` with `simd = "auto"` and the same CPU backend. Use `cfg.run(raw)` or call `mars.demosaic(raw, "RGGB", method="malvar5x5")` inside `with cfg.active():`. Scalar pixels retain their original values. Older DLLs without `mars_isp_swap_legacy_malvar_v1` always use their original formulas.
 
 For 16-bit storage including Bayer10, Malvar can compute only the rows sampled for AWB and finish the full frame in short strips. This path requires a sampling stride of at least two, color fusion, a matching DLL, no linear hook and normal color output. The RGB8 chroma and fringe pair can reuse the output by retaining boundary rows. Switch off `fuse_demosaic` and `inplace_post` to compare with the original processing path.
 

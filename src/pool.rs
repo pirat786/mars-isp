@@ -247,7 +247,8 @@ mod worker_pool {
 #[cfg(not(target_os = "android"))]
 pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usize, f: F) {
     let options = crate::settings::current();
-    worker_pool::parallel_for(n_tasks, max_threads, &|i| crate::settings::scoped(options, || f(i)));
+    let legacy = crate::settings::legacy_malvar();
+    worker_pool::parallel_for(n_tasks, max_threads, &|i| crate::settings::scoped(options, legacy, || f(i)));
 }
 
 #[cfg(target_os = "android")]

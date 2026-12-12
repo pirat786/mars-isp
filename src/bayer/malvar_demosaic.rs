@@ -99,6 +99,10 @@ pub(super) unsafe fn malvar_row_u16_avx2(
         unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.cast::<__m128i>())) }
     }
 
+    #[cfg(not(target_os = "android"))]
+    let legacy = crate::settings::legacy_malvar();
+    #[cfg(target_os = "android")]
+    let legacy = false;
     for k in 0..chunks {
         let x = 2 + k * 8;
         unsafe {
@@ -138,13 +142,15 @@ pub(super) unsafe fn malvar_row_u16_avx2(
                 eight,
             ));
             let ten_c = _mm256_mullo_epi32(c, _mm256_set1_epi32(10));
+            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
+            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
             let h_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
                 _mm256_add_epi32(
                     _mm256_sub_epi32(
                         _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(lr)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, uudd)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, horizontal2)),
                     ),
-                    llrr,
+                    vertical2,
                 ),
                 eight,
             ));
@@ -152,9 +158,9 @@ pub(super) unsafe fn malvar_row_u16_avx2(
                 _mm256_add_epi32(
                     _mm256_sub_epi32(
                         _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(ud)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, llrr)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, vertical2)),
                     ),
-                    uudd,
+                    horizontal2,
                 ),
                 eight,
             ));
@@ -215,6 +221,10 @@ pub(super) unsafe fn malvar_row_u8_avx2(
         unsafe { _mm256_cvtepu8_epi32(_mm_loadl_epi64(ptr.cast::<__m128i>())) }
     }
 
+    #[cfg(not(target_os = "android"))]
+    let legacy = crate::settings::legacy_malvar();
+    #[cfg(target_os = "android")]
+    let legacy = false;
     for k in 0..chunks {
         let x = 2 + k * 8;
         unsafe {
@@ -254,13 +264,15 @@ pub(super) unsafe fn malvar_row_u8_avx2(
                 eight,
             ));
             let ten_c = _mm256_mullo_epi32(c, _mm256_set1_epi32(10));
+            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
+            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
             let h_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
                 _mm256_add_epi32(
                     _mm256_sub_epi32(
                         _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(lr)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, uudd)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, horizontal2)),
                     ),
-                    llrr,
+                    vertical2,
                 ),
                 eight,
             ));
@@ -268,9 +280,9 @@ pub(super) unsafe fn malvar_row_u8_avx2(
                 _mm256_add_epi32(
                     _mm256_sub_epi32(
                         _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(ud)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, llrr)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, vertical2)),
                     ),
-                    uudd,
+                    horizontal2,
                 ),
                 eight,
             ));
@@ -327,6 +339,10 @@ pub(super) unsafe fn malvar_row_u16_neon(
         unsafe { vreinterpretq_s32_u32(vmovl_u16(vld1_u16(ptr))) }
     }
 
+    #[cfg(not(target_os = "android"))]
+    let legacy = crate::settings::legacy_malvar();
+    #[cfg(target_os = "android")]
+    let legacy = false;
     for k in 0..chunks {
         let x = 2 + k * 4;
         unsafe {
@@ -360,12 +376,14 @@ pub(super) unsafe fn malvar_row_u16_neon(
                 eight,
             ));
             let ten_c = vmulq_n_s32(c, 10);
+            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
+            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
             let h_val = vshrq_n_s32::<4>(vaddq_s32(
-                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(lr)), vshlq_n_s32::<1>(vaddq_s32(diag, uudd))), llrr),
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(lr)), vshlq_n_s32::<1>(vaddq_s32(diag, horizontal2))), vertical2),
                 eight,
             ));
             let v_val = vshrq_n_s32::<4>(vaddq_s32(
-                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(ud)), vshlq_n_s32::<1>(vaddq_s32(diag, llrr))), uudd),
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(ud)), vshlq_n_s32::<1>(vaddq_s32(diag, vertical2))), horizontal2),
                 eight,
             ));
 
@@ -429,6 +447,10 @@ pub(super) unsafe fn malvar_row_u8_neon(
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    let legacy = crate::settings::legacy_malvar();
+    #[cfg(target_os = "android")]
+    let legacy = false;
     for k in 0..chunks {
         let x = 2 + k * 4;
         unsafe {
@@ -462,12 +484,14 @@ pub(super) unsafe fn malvar_row_u8_neon(
                 eight,
             ));
             let ten_c = vmulq_n_s32(c, 10);
+            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
+            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
             let h_val = vshrq_n_s32::<4>(vaddq_s32(
-                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(lr)), vshlq_n_s32::<1>(vaddq_s32(diag, uudd))), llrr),
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(lr)), vshlq_n_s32::<1>(vaddq_s32(diag, horizontal2))), vertical2),
                 eight,
             ));
             let v_val = vshrq_n_s32::<4>(vaddq_s32(
-                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(ud)), vshlq_n_s32::<1>(vaddq_s32(diag, llrr))), uudd),
+                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(ud)), vshlq_n_s32::<1>(vaddq_s32(diag, vertical2))), horizontal2),
                 eight,
             ));
 
@@ -648,6 +672,17 @@ pub unsafe extern "C" fn mars_isp_demosaic_malvar_v1(
 #[cfg(test)]
 mod grid_tests {
     use super::*;
+
+    #[test]
+    fn distance_two_at_green_uses_interpolation_axis() {
+        let mut raw = [100u8; 21 * 5];
+        raw[2 * 21 + 5] = 180;
+        let mut rgb = [0u8; 21 * 3];
+        for simd in [false, crate::has_avx2()] {
+            demosaic_malvar_rows(&raw, &mut rgb, 2, 21, 5, [0, 1, 1, 2], 255, simd);
+            assert_eq!(&rgb[9..12], &[90, 100, 105]);
+        }
+    }
 
     #[test]
     fn odd_steps_match_full_rows_at_green_sites_and_edges() {

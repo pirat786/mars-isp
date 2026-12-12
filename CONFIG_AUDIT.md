@@ -20,6 +20,7 @@
 | Параметр | По умолчанию | Мин. | Макс. | Варианты или число элементов |
 | --- | --- | --- | --- | --- |
 | `runtime.threads` | `0` | 0 | 1024 | — |
+| `runtime.legacy_malvar` | `False` | — | — | Прежние веса SIMD для Malvar 5×5 при True. Требуется тот же SIMD-бэкенд. |
 | `runtime.simd` | `auto` | — | — | auto, scalar |
 | `runtime.tile_size` | `0` | 0 | 1048576 | — |
 | `runtime.memory_limit_mb` | `0` | 0 | 1048576 | — |

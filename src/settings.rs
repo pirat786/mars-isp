@@ -53,6 +53,7 @@ impl ProcessingOptions {
 }
 
 thread_local! {
+    static LEGACY_MALVAR: Cell<bool> = const { Cell::new(false) };
     static CURRENT: Cell<ProcessingOptions> = const { Cell::new(ProcessingOptions::DEFAULT) };
 }
 
@@ -61,14 +62,27 @@ pub(crate) fn current() -> ProcessingOptions {
     CURRENT.with(Cell::get)
 }
 
-pub(crate) fn scoped<T>(options: ProcessingOptions, f: impl FnOnce() -> T) -> T {
-    struct Restore(ProcessingOptions);
+#[inline]
+pub(crate) fn legacy_malvar() -> bool {
+    LEGACY_MALVAR.with(Cell::get)
+}
+
+/// Keep ProcessingOptions v1 layout stable for existing callers.
+#[unsafe(no_mangle)]
+pub extern "C" fn mars_isp_swap_legacy_malvar_v1(value: i32) -> i32 {
+    if !matches!(value, 0 | 1) { return -1; }
+    LEGACY_MALVAR.with(|c| c.replace(value == 1) as i32)
+}
+
+pub(crate) fn scoped<T>(options: ProcessingOptions, legacy: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(ProcessingOptions, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             CURRENT.with(|c| c.set(self.0));
+            LEGACY_MALVAR.with(|c| c.set(self.1));
         }
     }
-    let _reset = Restore(CURRENT.with(|c| c.replace(options)));
+    let _reset = Restore(CURRENT.with(|c| c.replace(options)), LEGACY_MALVAR.with(|c| c.replace(legacy)));
     f()
 }
 
@@ -100,9 +114,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_mode_is_scoped_and_inherited() {
+        scoped(current(), true, || {
+            assert_eq!(mars_isp_swap_legacy_malvar_v1(2), -1);
+            crate::parallel_for(8, 2, |_| assert!(legacy_malvar()));
+            assert_eq!(mars_isp_swap_legacy_malvar_v1(0), 1);
+            assert_eq!(mars_isp_swap_legacy_malvar_v1(1), 0);
+        });
+        assert!(!legacy_malvar());
+    }
+
+    #[test]
     fn thread_limit_preserves_other_overrides() {
         let saved = ProcessingOptions { threads: 8, disable_avx2: 1, ..current() };
-        scoped(saved, || {
+        scoped(saved, false, || {
             assert_eq!(mars_isp_swap_thread_limit_v1(2), 8);
             assert_eq!(current(), ProcessingOptions { threads: 2, ..saved });
             assert_eq!(mars_isp_swap_thread_limit_v1(1025), -1);

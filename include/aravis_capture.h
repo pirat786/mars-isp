@@ -673,6 +673,8 @@ typedef struct {
 int mars_isp_swap_options_v1(MarsProcessingOptions *options);
 /* Returns previous calling-thread override or -1 on invalid input. */
 int mars_isp_swap_thread_limit_v1(uint32_t threads);
+/* Thread-local SIMD coefficients. 0 = corrected, 1 = legacy. Returns previous mode or -1. */
+int mars_isp_swap_legacy_malvar_v1(int value);
 
 typedef struct {
     double min_focus, min_focus_ratio, min_mean, max_mean, max_clipped_pct, max_dark_pct, duplicate_mae;

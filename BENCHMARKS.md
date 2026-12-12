@@ -424,3 +424,14 @@ python tests/bench_fused_color.py raw_photo1_c1.png --previous C:/cods/mars-isp-
 python tests/bench_fused_color.py raw_photo1_c1.png --previous C:/cods/mars-isp-f23156c --width 3840 --height 2160 --current-first --repeats 31 --json bounded4k-repeat.json
 python tests/bench_fused_color.py raw_photo1_c1.png --previous C:/cods/mars-isp-f23156c --width 5120 --height 3904 --repeat-image --repeats 9 --json bounded20mp.json
 ```
+
+## Malvar 5×5 после исправления весов, 12 декабря 2026
+
+Windows x86-64, AVX2, 8 потоков. Из левого верхнего фрагмента raw_photo1_c1.png собрана мозаика RGGB 1920×1080. Для uint16 значения uint8 умножены на 257. Это синтетический Bayer. Сравнение предыдущей DLL с новой через одинаковый вызов C ABI и заранее выделенный выход. Медиана 100 вызовов после 10 прогревов, порядок чередовался.
+
+| Вход | Прежняя DLL, мс | Новая DLL, мс | Изменено значений RGB из 6 220 800 | Максимальная разница |
+|---|---:|---:|---:|---:|
+| uint8 | 0,580 | 0,560 | 553 373 | 43 |
+| uint16 | 0,784 | 0,820 | 1 440 735 | 11 083 |
+
+В этом замере uint16 занял на 4,7% больше времени. Для обеих глубин при `legacy_malvar=True` новая DLL побитово совпала с прежней на всех четырёх раскладках. В обычном режиме совпадение с независимыми матрицами 5×5 проверяется в `tests/test_malvar.py`. На ARM замеров пока нет.

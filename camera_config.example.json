@@ -5,6 +5,7 @@
     "runtime": {
       "threads": 0,
       "simd": "auto",
+      "legacy_malvar": false,
       "tile_size": 256,
       "memory_limit_mb": 512,
       "block_size": 4096,
@@ -171,6 +172,7 @@
         "runtime": {
           "threads": 0,
           "simd": "auto",
+          "legacy_malvar": false,
           "tile_size": 256,
           "memory_limit_mb": 512,
           "block_size": 4096,
@@ -337,6 +339,7 @@
         "runtime": {
           "threads": 0,
           "simd": "auto",
+          "legacy_malvar": false,
           "tile_size": 0,
           "memory_limit_mb": 0,
           "block_size": 4096,

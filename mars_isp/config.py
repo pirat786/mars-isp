@@ -75,7 +75,7 @@ def _optional_int(low=0):
 _R = _Rule
 _SCHEMA = {
     "runtime": dict(threads=_R(0, 0, 1024), simd=_choice("auto", "auto", "scalar"),
-                    tile_size=_R(0, 0, 1048576),
+                    legacy_malvar=_R(False), tile_size=_R(0, 0, 1048576),
                     memory_limit_mb=_R(0, 0, min(1048576, ct.c_size_t(-1).value >> 20)),
                     block_size=_R(4096, 64, 1048576), reuse_buffers=_R(False), timings=_R(False),
                     fuse_color=_R(True), fuse_demosaic=_R(True), inplace_post=_R(True)),
@@ -379,11 +379,17 @@ class Config(_Section):
                          f.guard_radius, t.tile, q.dark_level, q.bright_level, p.scale,
                          s.drift.link_threshold, f.residual, t.max_angle, t.min_gap, t.max_mad)
         swap = _require_fn("mars_isp_swap_options_v1", (ct.c_void_p,))
+        malvar = _require_fn("mars_isp_swap_legacy_malvar_v1", (ct.c_int,), strict=False)
+        previous = None
         if swap(ct.byref(native)):
             raise ValueError("Native library rejected processing options")
         try:
+            if malvar is not None:
+                previous = malvar(int(r.legacy_malvar))
             yield self
         finally:
+            if previous is not None:
+                malvar(previous)
             swap(ct.byref(native))
 
     def _invoke(self, fn, /, *args, **kwargs):
