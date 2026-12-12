@@ -23,6 +23,10 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Phase correlation
+
+`dx, dy, confidence = mars.phase_correlate(reference, moving, window=False)` measures motion from the first image to the second, positive right and down. Negate both values to align the second image to the first. Inputs must match in shape and dtype (gray or RGB, uint8/uint16/float32, at least 8×8). Translation wraps into [−size/2, size/2) on each axis. Enable the Hann window for nonperiodic edges. Confidence is the normalized gap between the main peak and its strongest competitor outside a wrapped 5×5 neighborhood. It ranges from 0 to 1. Treat low scores as ambiguous. Flat inputs return three zeros.
+
 ### Image quality and seam diagnostics
 
 `mars.mse(a, b)`, `mars.psnr(a, b)` and `mars.ssim(a, b)` accept matching uint8, uint16 or float32 images with one to four channels. All channels count equally. PSNR and SSIM default to a data range of 255, 65535 or 1 respectively. Pass `data_range=1023` for 10-bit values stored in uint16. Identical images have infinite PSNR. SSIM averages valid 7×7 uniform windows with sample covariance, K1=0.01 and K2=0.03. Each dimension must be at least seven pixels.
@@ -199,6 +203,22 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Сдвиг двух кадров с субпиксельной точностью
+
+```python
+import mars_isp as mars
+
+first = mars.imread("first.png")
+second = mars.imread("second.png")
+dx, dy, confidence = mars.phase_correlate(first, second, window=True)
+```
+
+Входы — одинаковые по размеру и типу изображения `Image` или массивы NumPy от 8×8, серые или RGB, uint8, uint16 либо float32. RGB переводится в яркость. Положительные dx и dy означают движение вправо и вниз от первого кадра ко второму. Для совмещения второго кадра с первым используйте противоположный сдвиг. По каждой оси результат циклический, от −N/2 включительно до N/2 исключительно. Смещение больше половины размера может выглядеть как движение в обратную сторону.
+
+По умолчанию границы циклические. Для непериодических краёв и чёрных полей можно включить окно Ханна через `window=True`. Оценка `confidence` от 0 до 1 показывает разницу между главным пиком и сильнейшим пиком за пределами его окрестности 5×5 после нормирования по площади. Это показатель неоднозначности. Для однородных входов функция возвращает три нуля. Низкое значение требует проверки, особенно на повторяющихся узорах. Порог подбирайте на своей серии кадров.
+
+Rust уточняет максимум по фазе низких частот. Вызывающий поток хранит FFT-планы и основные буферы для последнего размера кадра. Функция оценивает перенос по двум осям. Поворот и масштаб могут ухудшить результат.
 
 ### Качество изображения и шва
 

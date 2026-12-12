@@ -11,6 +11,18 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_phase_correlate(self):
+        a = bytearray(32 * 32)
+        a[12 * 32 + 11] = 255
+        b = bytearray(32 * 32)
+        b[10 * 32 + 16] = 255
+        x, y, score = mars.phase_correlate(mars.Image.from_buffer(a, 32, 32, 1),
+                                           mars.Image.from_buffer(b, 32, 32, 1))
+        self.assertAlmostEqual(x, 5, places=5)
+        self.assertAlmostEqual(y, -2, places=5)
+        self.assertGreater(score, .95)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_quality(self):
         a = mars.Image.from_buffer(bytearray(147), 7, 7, 3)
         b = mars.Image.from_buffer(bytearray([10]*147), 7, 7, 3)

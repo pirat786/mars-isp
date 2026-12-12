@@ -83,7 +83,7 @@ from mars_isp.cv import (
     in_range,
     integral,
     laplacian,
-    match_template,
+    match_template, phase_correlate,
     median_blur,
     noise_sigma,
     richardson_lucy,
@@ -119,5 +119,5 @@ __all__ = [
     "remap", "polar_unwrap", "resize", "rot90", "rotate", "flip", "transpose", "crop", "pad", "align_sad", "blend_feather", "gaussian_blur",
     "sobel", "erode", "dilate", "richardson_lucy", "noise_sigma", "temporal_denoise_bgra",
     "absdiff", "add_weighted", "scale_clamp", "apply_lut", "median_mad", "split_channels", "merge_channels", "minmax", "histogram", "statistics",
-    "clahe", "median_blur", "threshold", "in_range", "copy_masked", "laplacian", "focus_score", "filter2d", "integral", "match_template",
+    "clahe", "median_blur", "threshold", "in_range", "copy_masked", "laplacian", "focus_score", "filter2d", "integral", "match_template", "phase_correlate",
 ]

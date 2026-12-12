@@ -54,7 +54,7 @@ fn transpose_tiled(src: &[Complex<f32>], dst: &mut [Complex<f32>], w: usize, h: 
     });
 }
 
-fn rfft2d_forward_colmajor(
+pub(super) fn rfft2d_forward_colmajor(
     real_in: &mut [f32],
     colmajor_out: &mut [Complex<f32>],
     pw: usize,
@@ -81,6 +81,46 @@ fn rfft2d_forward_colmajor(
         let mut scratch = vec![Complex::default(); col_fft.get_inplace_scratch_len()];
         for col in chunk.chunks_exact_mut(ph) {
             col_fft.process_with_scratch(col, &mut scratch);
+        }
+    });
+}
+
+pub(super) fn inverse_2d(
+    col_spec: &mut [Complex<f32>],
+    row_spec: &mut [Complex<f32>],
+    real_buf: &mut [f32],
+    pw: usize,
+    ph: usize,
+    c2r: &dyn realfft::ComplexToReal<f32>,
+    col_inv: &dyn rustfft::Fft<f32>,
+) {
+    let cw = pw / 2 + 1;
+    let spec_len = cw * ph;
+    parallel_rows_mut(col_spec, ph, cw, spec_len, 8_192, |_, chunk| {
+        let mut scratch = vec![Complex::default(); col_inv.get_inplace_scratch_len()];
+        for col in chunk.chunks_exact_mut(ph) {
+            col_inv.process_with_scratch(col, &mut scratch);
+        }
+    });
+    // Single transpose back to row-major (ph, cw) before c2r
+    transpose_tiled(col_spec, row_spec, ph, cw);
+
+    // Enforce realfft Hermitian endpoints (DC and Nyquist imaginary parts == 0) before c2r
+    parallel_rows_mut(row_spec, cw, ph, spec_len, 8_192, |_, chunk| {
+        for row in chunk.chunks_exact_mut(cw) {
+            row[0].im = 0.0;
+            if pw % 2 == 0 { row[cw - 1].im = 0.0; }
+        }
+    });
+
+    let real_addr = real_buf.as_mut_ptr() as usize;
+    parallel_rows_mut(row_spec, cw, ph, spec_len, 8_192, |y0, s_chunk| {
+        let mut scratch = c2r.make_scratch_vec();
+        let rp = real_addr as *mut f32;
+        for (dy, s_row) in s_chunk.chunks_exact_mut(cw).enumerate() {
+            let y = y0 + dy;
+            let out_row = unsafe { core::slice::from_raw_parts_mut(rp.add(y * pw), pw) };
+            let _ = c2r.process_with_scratch(s_row, out_row, &mut scratch);
         }
     });
 }
@@ -196,34 +236,7 @@ fn match_template_zncc_fft<T: Copy + Sync>(
     }
 
     let col_spec = if ch == 1 { &mut img_spec } else { &mut acc_spec };
-    parallel_rows_mut(col_spec, ph, cw, spec_len, 8_192, |_, chunk| {
-        let mut scratch = vec![Complex::default(); col_inv.get_inplace_scratch_len()];
-        for col in chunk.chunks_exact_mut(ph) {
-            col_inv.process_with_scratch(col, &mut scratch);
-        }
-    });
-    // Single transpose back to row-major (ph, cw) before c2r
-    let mut row_spec = tmpl_spec;
-    transpose_tiled(col_spec, &mut row_spec, ph, cw);
-
-    // Enforce realfft Hermitian endpoints (DC and Nyquist imaginary parts == 0) before c2r
-    parallel_rows_mut(&mut row_spec, cw, ph, spec_len, 8_192, |_, chunk| {
-        for row in chunk.chunks_exact_mut(cw) {
-            row[0].im = 0.0;
-            row[cw - 1].im = 0.0;
-        }
-    });
-
-    let real_addr = real_buf.as_mut_ptr() as usize;
-    parallel_rows_mut(&mut row_spec, cw, ph, spec_len, 8_192, |y0, s_chunk| {
-        let mut scratch = c2r.make_scratch_vec();
-        let rp = real_addr as *mut f32;
-        for (dy, s_row) in s_chunk.chunks_exact_mut(cw).enumerate() {
-            let y = y0 + dy;
-            let out_row = unsafe { core::slice::from_raw_parts_mut(rp.add(y * pw), pw) };
-            let _ = c2r.process_with_scratch(s_row, out_row, &mut scratch);
-        }
-    });
+    inverse_2d(col_spec, &mut tmpl_spec, &mut real_buf, pw, ph, c2r.as_ref(), col_inv.as_ref());
 
     let inv_n = 1.0f64 / ((pw * ph) as f64);
     let t_count = (tw * th * ch) as f64;

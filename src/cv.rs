@@ -4,6 +4,9 @@ mod morph_denoise;
 mod ops;
 mod spatial;
 mod template;
+mod phase;
+
+pub use phase::mars_isp_phase_correlate_v1;
 
 pub use filters::{
     mars_isp_gaussian_blur_v1, mars_isp_morph_v1, mars_isp_noise_sigma_v1,

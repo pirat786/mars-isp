@@ -51,3 +51,31 @@ def match_template(
             raise RuntimeError(f"mars_isp_match_template_v1 failed with status={rc}")
         return None
     return out_buf
+
+
+def phase_correlate(reference, moving, *, window=False):
+    """Return (dx, dy, confidence) from reference to moving, right/down positive.
+
+    Equal packed gray or RGB images, uint8/uint16/float32, at least 8x8.
+    Set window=True for a Hann taper on nonperiodic images. Shifts are
+    circular, in [-size/2, size/2). Confidence is a peak gap, not a probability.
+    Flat images return (0, 0, 0).
+    """
+    import ctypes as ct
+    from mars_isp.ops.arrays import _input
+
+    a, b = _input(reference), _input(moving)
+    c = 1 if a.ndim == 2 else a.shape[2]
+    if (a.shape != b.shape or a.dtype.name != b.dtype.name
+            or c not in (1, 3) or min(a.shape[:2]) < 8):
+        raise ValueError("Expected matching grayscale or RGB frames of at least 8x8")
+    fn = _isp_function("mars_isp_phase_correlate_v1",
+                       (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE, ct.c_uint32, _C_PTR))
+    if fn is None:
+        raise NativeUnavailableError("Native library lacks mars_isp_phase_correlate_v1")
+    out = (ct.c_double * 3)()
+    rc = fn(a.ctypes.data, b.ctypes.data, a.shape[1], a.shape[0], c,
+            a.itemsize, bool(window), out)
+    if rc:
+        raise ValueError("Invalid phase correlation inputs or nonfinite samples")
+    return tuple(out)

@@ -17,7 +17,7 @@ from mars_isp.cv.filters import (
     temporal_denoise_bgra,
 )
 from mars_isp.cv.masks import clahe, copy_masked, in_range, threshold
-from mars_isp.cv.match import match_template
+from mars_isp.cv.match import match_template, phase_correlate
 
 __all__ = [
     "clahe",
@@ -30,7 +30,7 @@ __all__ = [
     "in_range",
     "integral",
     "laplacian",
-    "match_template",
+    "match_template", "phase_correlate",
     "median_blur",
     "noise_sigma",
     "richardson_lucy",

@@ -527,6 +527,11 @@ int mars_isp_filter2d_v1(
     size_t channels, size_t sample_bytes, const float *kernel, size_t kw, size_t kh);
 int mars_isp_integral_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height, size_t sample_bytes);
+/* Packed gray or RGB, >=8x8, sample_bytes 1/2/4 for uint8/uint16/float32.
+ * window: 0 rectangular, 1 Hann. Output: reference-to-moving dx, dy, peak gap. */
+int mars_isp_phase_correlate_v1(
+    const uint8_t *reference, const uint8_t *moving, size_t width, size_t height,
+    size_t channels, size_t sample_bytes, uint32_t window, double out[3]);
 int mars_isp_match_template_v1(
     const uint8_t *img, size_t iw, size_t ih,
     const uint8_t *templ, size_t tw, size_t th,
