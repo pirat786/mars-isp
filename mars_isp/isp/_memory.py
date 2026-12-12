@@ -4,7 +4,7 @@ from ctypes import c_float, c_uint32
 from math import sqrt
 
 from mars_isp._ffi import _isp_function, _native_lib, get_num_threads
-from mars_isp.ops.color import _malvar_functions, _inplace_chroma, _packed_finish
+from mars_isp.ops.color import _inplace_flip, _malvar_functions, _inplace_chroma, _packed_finish
 
 
 def sample_step(pixels, target):
@@ -31,10 +31,13 @@ def _ceil(n, d):
     return (n + d - 1) // d
 
 
-def inplace_pair(pipe, index, reuse):
+def inplace_flip(pipe):
+    return pipe.inplace_post and pipe.post_hook is None and _inplace_flip() is not None
+
+
+def inplace_pair(pipe):
     return (pipe.inplace_post and pipe.post_hook is None and not pipe.out16
-            and pipe.defringe_strength > 0 and _inplace_chroma() is not None
-            and not (reuse and "flip" in pipe.post_steps[index+2:]))
+            and pipe.defringe_strength > 0 and _inplace_chroma() is not None)
 
 
 def _strip(width, height, rows, halo, bpp):
@@ -69,12 +72,11 @@ def _estimate(pipe, raw, white, reuse, threads, rows):
     steps = tuple(pipe.post_steps)
     pair = not pipe.raw_only and any(
         steps[i:i+2] == ("chroma_nr", "defringe") for i in range(len(steps)))
-    inplace = pair and all(inplace_pair(pipe, i, reuse)
-                           for i, k in enumerate(steps) if k == "chroma_nr")
+    inplace = pair and inplace_pair(pipe)
     separate = (not pipe.raw_only and any(
         k == "chroma_nr" and (not inplace or steps[i+1:i+2] != ("defringe",))
         for i, k in enumerate(steps)))
-    separate |= "flip" in steps and (pipe.hflip or pipe.vflip)
+    separate |= "flip" in steps and (pipe.hflip or pipe.vflip) and not inplace_flip(pipe)
     results = output * (2 if separate else 1)
     # A reusable workspace may already hold every requested buffer at entry.
     retained = corrected + dem + results if reuse else 0

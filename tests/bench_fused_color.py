@@ -35,7 +35,7 @@ def peak_mib():
     return info.peak / 1048576
 
 
-def worker(tree, source, clip, repeats, reuse):
+def worker(tree, source, clip, repeats, reuse, flip):
     sys.path.insert(0, tree)
     import mars_isp as mars
     mars.set_num_threads(8)
@@ -44,9 +44,10 @@ def worker(tree, source, clip, repeats, reuse):
     cfg.runtime.reuse_buffers = reuse
     cfg.isp.white_level = 255 if raw.itemsize == 1 else 1023
     cfg.isp.do_neutralize_clipped = clip
-    if reuse:
+    if flip:
         cfg.enable_step("flip")
-        cfg.isp.hflip = True
+        cfg.isp.hflip = flip in ("h", "hv")
+        cfg.isp.vflip = flip in ("v", "hv")
     out = cfg.run(raw)
     digest = hashlib.sha256(out).hexdigest()
     del out
@@ -71,6 +72,8 @@ def main():
     parser.add_argument("--current-first", action="store_true")
     parser.add_argument("--repeat-image", action="store_true",
                         help="Tile the PNG for synthetic sizes larger than the original")
+    parser.add_argument("--flip-matrix", action="store_true",
+                        help="Measure each orientation with and without workspace reuse on Bayer10")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
@@ -99,9 +102,12 @@ def main():
     report["current_first"] = args.current_first
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "raw.npy"
-        for bits, clip, reuse in [(8, 0, 0), (10, 1, 0), (10, 0, 0), (10, 0, 1)]:
+        cases = [(8, 0, 0, ""), (10, 1, 0, ""), (10, 0, 0, ""), (10, 0, 1, "h")]
+        if args.flip_matrix:
+            cases = [(10, 0, reuse, flip) for reuse in (0, 1) for flip in ("", "h", "v", "hv")]
+        for bits, clip, reuse, flip in cases:
             np.save(source, raw if bits == 8 else raw.astype(np.uint16)*4)
-            row = dict(bits=bits, neutralize=clip, reuse_and_flip=reuse)
+            row = dict(bits=bits, neutralize=clip, reuse_buffers=reuse, flip=flip, reuse_and_flip=int(bool(reuse and flip)))
             for name, tree in variants:
                 env = os.environ.copy()
                 if name == "previous":
@@ -109,11 +115,11 @@ def main():
                     env.pop("CALL_CAMERA_ISP_LIBRARY", None)
                 output = subprocess.check_output(
                     [sys.executable, str(Path(__file__).resolve()), "--worker", str(tree), str(source), str(clip),
-                     str(args.repeats), str(reuse)], env=env, cwd=tree, text=True)
+                     str(args.repeats), str(reuse), flip or "none"], env=env, cwd=tree, text=True)
                 row[name] = json.loads(output)
             if row["previous"]["sha256"] != row["current"]["sha256"]:
-                raise AssertionError(f"Image mismatch at {bits=} {clip=} {reuse=}")
-            print(bits, clip, reuse, [(row[n]["median_ms"], row[n]["peak_mib"])
+                raise AssertionError(f"Image mismatch at {bits=} {clip=} {reuse=} {flip=}")
+            print(bits, clip, reuse, flip or "none", [(row[n]["median_ms"], row[n]["peak_mib"])
                                     for n in ("previous", "current")], flush=True)
             report["rows"].append(row)
     if args.json:
@@ -122,6 +128,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
-        worker(sys.argv[2], sys.argv[3], bool(int(sys.argv[4])), int(sys.argv[5]), bool(int(sys.argv[6])))
+        worker(sys.argv[2], sys.argv[3], bool(int(sys.argv[4])), int(sys.argv[5]), bool(int(sys.argv[6])),
+               "" if sys.argv[7] == "none" else sys.argv[7])
     else:
         main()

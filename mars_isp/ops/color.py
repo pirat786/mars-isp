@@ -411,6 +411,22 @@ def apply_preview(src, dst, matrix, gains, *, lift=1.0, gamma=1.0, curve=None, c
     return try_apply(cv, src, dst, matrix, wb, tone, log=log)
 
 
+def _inplace_flip():
+    return _isp_function("mars_isp_flip_rgb_inplace_v1",
+                         (_C_PTR, _C_SIZE, _C_SIZE, _C_INT, _C_INT, _C_SIZE))
+
+
+def _flip_owned(frame, horizontal, vertical):
+    """Only for pipeline-owned output. Never copy or mutate a borrowed hook result."""
+    fn = _inplace_flip()
+    if fn is None or _require_rgb3d(frame, writeable=True) is None:
+        raise ValueError("In-place flip requires writable contiguous RGB8 or RGB16")
+    h, w = frame.shape[:2]
+    if fn(frame.ctypes.data, w, h, int(bool(horizontal)), int(bool(vertical)), frame.itemsize):
+        raise ValueError("Invalid in-place flip dimensions")
+    return frame
+
+
 def flip_rgb(frame: np.ndarray, *, hflip: bool = False, vflip: bool = False, out: np.ndarray | None = None) -> np.ndarray | None:
     """Flip a contiguous RGB8/RGB16 frame in Rust, returning a new array (or ``out``) or None if unavailable."""
     if not hflip and not vflip:

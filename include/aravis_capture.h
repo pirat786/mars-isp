@@ -324,6 +324,9 @@ int mars_isp_still_finish_u16_v1(
     float lift, float white_level, float highlight_threshold,
     const float shade_params[7], const uint8_t *lut, size_t lut_len, size_t out_bytes);
 
+int mars_isp_flip_rgb_inplace_v1(
+    uint8_t *data, size_t width, size_t height,
+    int32_t hflip, int32_t vflip, size_t sample_bytes);
 int mars_isp_flip_rgb_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     int32_t hflip, int32_t vflip, size_t sample_bytes);

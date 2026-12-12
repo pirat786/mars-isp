@@ -146,3 +146,54 @@ def test_4k_budget_selection_and_reset():
     assert not cfg.memory_plan(raw)["fits"]
     cfg.reset()
     assert cfg.memory_plan(raw)["limit_bytes"] == 0
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("shape", [(1, 1), (1, 17), (25, 1), (512, 730), (513, 731)])
+@pytest.mark.parametrize("h,v", [(True, False), (False, True), (True, True)])
+def test_owned_flip(dtype, shape, h, v):
+    frame = np.arange(np.prod(shape) * 3, dtype=dtype).reshape(*shape, 3)
+    expected = frame[::-1 if v else 1, ::-1 if h else 1].copy()
+    cfg = mars.Config()
+    cfg.runtime.threads = 3
+    with cfg.active():
+        assert color._flip_owned(frame, h, v) is frame
+    np.testing.assert_array_equal(frame, expected)
+
+
+@pytest.mark.parametrize("raw_only,out16", [(False, False), (True, False), (True, True)])
+def test_flip_reuses_one_output(raw_only, out16):
+    raw = np.random.default_rng(42).integers(1024, size=(361, 437), dtype=np.uint16)
+    cfg = mars.Config()
+    cfg.runtime.reuse_buffers = True
+    cfg.runtime.memory_limit_mb = 64
+    cfg.isp.hflip = cfg.isp.vflip = True
+    kw = dict(raw_only=raw_only, out16=out16)
+    plan = cfg.memory_plan(raw, **kw)
+    first = cfg.run(raw, **kw)
+    assert first is cfg._workspace._out and cfg._workspace._post is None
+    original = first.copy()
+    assert cfg.run(raw, **kw) is first
+    np.testing.assert_array_equal(first, original)
+    cfg.runtime.inplace_post = False
+    separate = cfg.memory_plan(raw, **kw)
+    assert separate["stages"]["output"] - plan["stages"]["output"] == first.nbytes
+    np.testing.assert_array_equal(cfg.run(raw, **kw), original)
+
+
+def test_flip_preserves_hook_buffer_and_supports_old_library(monkeypatch):
+    from mars_isp.isp import _memory
+    cfg = mars.Config()
+    cfg.isp.hflip = True
+    raw = np.arange(39 * 57, dtype=np.uint16).reshape(39, 57) % 1024
+    src = np.arange(raw.size * 3, dtype=np.uint8).reshape(*raw.shape, 3)
+    original = src.copy()
+    result = cfg.run(raw, post_steps=("flip",), post_hook=lambda _: src)
+    np.testing.assert_array_equal(result, original[:, ::-1])
+    np.testing.assert_array_equal(src, original)
+    cfg.runtime.reuse_buffers = True
+    expected = cfg.run(raw, post_steps=("flip",)).copy()
+    monkeypatch.setattr(_memory, "_inplace_flip", lambda: None)
+    actual = cfg.run(raw, post_steps=("flip",))
+    assert actual is cfg._workspace._post
+    np.testing.assert_array_equal(actual, expected)

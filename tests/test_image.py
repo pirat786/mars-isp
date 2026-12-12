@@ -26,6 +26,17 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(rgb[3 * i], max(0, min(255, (total + 8) >> 4)))
 
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_flip_without_numpy(self):
+        raw = mars.Image.from_buffer(bytearray(range(255)), 17, 15, dtype="uint8")
+        cfg = mars.Config()
+        cfg.runtime.reuse_buffers = True
+        cfg.isp.hflip = cfg.isp.vflip = True
+        result = bytes(cfg.run(raw, white_level=255, post_steps=("flip",)).buffer)
+        self.assertIsNone(cfg._workspace._post)
+        cfg.runtime.inplace_post = False
+        self.assertEqual(result, bytes(cfg.run(raw, white_level=255, post_steps=("flip",)).buffer))
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_streamed_isp_without_numpy(self):
         import random
         raw = mars.Image.from_buffer(bytearray(random.Random(1).randbytes(301 * 211 * 2)),

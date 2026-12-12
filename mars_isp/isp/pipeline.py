@@ -11,8 +11,8 @@ from time import perf_counter_ns
 from mars_isp._buffers import storage
 from mars_isp.image import Image, _Buffer, _DType
 from mars_isp import ops
-from mars_isp.ops.color import _packed_finish, _malvar_grid, _malvar_finish
-from ._memory import MIB, inplace_pair, malvar_step, memory_plan, planned_threads
+from mars_isp.ops.color import _flip_owned, _packed_finish, _malvar_grid, _malvar_finish
+from ._memory import MIB, inplace_flip, inplace_pair, malvar_step, memory_plan, planned_threads
 
 _IDENTITY_CCM = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
@@ -123,6 +123,8 @@ def _step_mask_ring(out, pipe: IspPipeline):
 def _step_flip(out, pipe: IspPipeline, ws: IspWorkspace | None = None):
     if not (pipe.hflip or pipe.vflip):
         return out
+    if inplace_flip(pipe):
+        return _flip_owned(out, pipe.hflip, pipe.vflip)
     res = ops.flip_rgb(out, hflip=pipe.hflip, vflip=pipe.vflip, out=_get_post_buf(ws, out))
     return res if res is not None else out
 
@@ -565,7 +567,7 @@ class IspPipeline:
         while idx < len(steps):
             step = steps[idx]
             if step == "chroma_nr" and idx + 1 < len(steps) and steps[idx + 1] == "defringe":
-                inplace = out.itemsize == 1 and inplace_pair(self, idx, workspace is not None)
+                inplace = out.itemsize == 1 and inplace_pair(self)
                 post_buf = None if inplace else _get_post_buf(workspace, out)
                 kw = dict(self.defringe_params) if self.defringe_params else {}
                 fused = ops.denoise_chroma_defringe(

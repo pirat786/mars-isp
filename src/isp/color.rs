@@ -53,6 +53,75 @@ pub unsafe extern "C" fn mars_isp_srgb_lut_v1(
     }
 }
 
+fn flip_pixels<T: Send>(pixels: &mut [T], width: usize, height: usize, horizontal: bool, vertical: bool) {
+    if !vertical {
+        if horizontal {
+            parallel_rows_mut(pixels, width, height, width * height, 65_536, |_, rows| {
+                for row in rows.chunks_exact_mut(width) {
+                    row.reverse();
+                }
+            });
+        }
+        return;
+    }
+    let (top, rest) = pixels.split_at_mut(width * (height / 2));
+    let (middle, bottom) = rest.split_at_mut(width * (height % 2));
+    if horizontal {
+        middle.reverse();
+    }
+    if !top.is_empty() {
+        crate::pool::parallel_mirrored_rows(top, bottom, width, |a, b| {
+            if horizontal {
+                for (left, right) in a.iter_mut().zip(b.iter_mut().rev()) {
+                    core::mem::swap(left, right);
+                }
+            } else {
+                for (left, right) in a.chunks_exact_mut(width).zip(b.rchunks_exact_mut(width)) {
+                    left.swap_with_slice(right);
+                }
+            }
+        });
+    }
+}
+
+/// Flip a single writable RGB frame without a second output buffer.
+///
+/// # Safety
+/// The caller must exclusively own an aligned buffer of width * height RGB pixels.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_flip_rgb_inplace_v1(
+    data: *mut u8, width: usize, height: usize, hflip: i32, vflip: i32, sample_bytes: usize,
+) -> i32 {
+    let Some(len) = crate::checked_samples(width, height, 1) else { return -1 };
+    match sample_bytes {
+        1 => {
+            let Some(pixels) = (unsafe { crate::ffi_slice_mut(data.cast::<[u8; 3]>(), len) }) else { return -1 };
+            flip_pixels(pixels, width, height, hflip != 0, vflip != 0);
+        }
+        2 => {
+            let Some(pixels) = (unsafe { crate::ffi_slice_mut(data.cast::<[u16; 3]>(), len) }) else { return -1 };
+            flip_pixels(pixels, width, height, hflip != 0, vflip != 0);
+        }
+        _ => return -1,
+    }
+    0
+}
+
+#[cfg(test)]
+#[test]
+fn inplace_flip_checks_sizes_and_pixel_order() {
+    let mut data = [1u16, 2, 3, 4, 5, 6, 7, 8, 9];
+    let ptr = data.as_mut_ptr().cast::<u8>();
+    unsafe {
+        assert_eq!(mars_isp_flip_rgb_inplace_v1(ptr, 3, 1, 1, 0, 2), 0);
+        assert_eq!(data, [7, 8, 9, 4, 5, 6, 1, 2, 3]);
+        assert_eq!(mars_isp_flip_rgb_inplace_v1(ptr, usize::MAX, 1, 1, 1, 2), -1);
+        assert_eq!(mars_isp_flip_rgb_inplace_v1(ptr, 1, 0, 1, 1, 1), -1);
+        assert_eq!(mars_isp_flip_rgb_inplace_v1(ptr, 1, 1, 1, 1, 4), -1);
+        assert_eq!(mars_isp_flip_rgb_inplace_v1(core::ptr::null_mut(), 1, 1, 1, 1, 1), -1);
+    }
+}
+
 /// Flip contiguous RGB8 or RGB16 buffer horizontally and/or vertically.
 ///
 /// # Safety
