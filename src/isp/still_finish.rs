@@ -517,7 +517,7 @@ fn finish_still_v3_typed<S: FinishSource, L: FinishOutput>(
     lut_slice: &[L],
     width: usize,
     height: usize,
-    origin: Option<usize>,
+    strip: Option<(usize, &mut Vec<f32>)>,
     sh: Option<[f32; 7]>,
     gains: [f32; 3],
     m: [f32; 9],
@@ -535,8 +535,7 @@ fn finish_still_v3_typed<S: FinishSource, L: FinishOutput>(
     #[allow(unused_variables)]
     let use_avx2 = crate::has_avx2();
 
-    let run_rows = |y0: usize, s_chunk: &[S], d_chunk: &mut [L]| {
-        let mut scratch = Vec::new();
+    let run_rows = |y0: usize, s_chunk: &[S], d_chunk: &mut [L], scratch: &mut Vec<f32>| {
         let cy = sh.map_or(0.0, |p| p[1]);
         let shade_params = sh.map(|[cx, _cy, edge, start, slope, ref_r, boost]| {
             let ref_scale = if ref_r > start && boost > 1.0 { 1.0 + (ref_r - start) / slope } else { 1.0 };
@@ -544,7 +543,7 @@ fn finish_still_v3_typed<S: FinishSource, L: FinishOutput>(
             (cx, edge, start, 1.0 / slope, ref_scale, max_gain)
         });
         for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
-            let sr = S::prepare(sr, &mut scratch, clip);
+            let sr = S::prepare(sr, scratch, clip);
             // Check float input while this row is hot, only for the linear API.
             if L::linear(dr).is_some() && !sr.iter().all(|v| v.is_finite()) {
                 invalid.store(true, Ordering::Relaxed);
@@ -597,10 +596,11 @@ fn finish_still_v3_typed<S: FinishSource, L: FinishOutput>(
         }
     };
 
-    if let Some(y0) = origin {
-        run_rows(y0, src_slice, dst_slice);
+    if let Some((y0, scratch)) = strip {
+        run_rows(y0, src_slice, dst_slice, scratch);
     } else {
-        parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
+        parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144,
+                          |y, src, dst| run_rows(y, src, dst, &mut Vec::new()));
     }
     !invalid.into_inner()
 }
@@ -942,6 +942,8 @@ fn malvar_finish<L: FinishOutput>(
     let avx2 = crate::has_avx2();
     crate::parallel_rows_mut(dst, stride, height, width * height, 131_072, |start, chunk| {
         let mut scratch = vec![0u16; rows * stride];
+        // Reuse the widened row across all clipped strips in this worker band.
+        let mut widened = Vec::new();
         for (i, out) in chunk.chunks_mut(rows * stride).enumerate() {
             let y = start + i * rows;
             let rgb = &mut scratch[..out.len()];
@@ -950,7 +952,7 @@ fn malvar_finish<L: FinishOutput>(
             );
             let count = out.len() / stride;
             if clip.is_some() {
-                finish_still_v3_typed(rgb, out, lut, width, count, Some(y), shade, gains,
+                finish_still_v3_typed(rgb, out, lut, width, count, Some((y, &mut widened)), shade, gains,
                                       matrix, ccm, lift, white, hi, max_idx, clip);
             } else {
                 finish_still_u16_typed(rgb, out, lut, width, count, Some(y), shade, gains,

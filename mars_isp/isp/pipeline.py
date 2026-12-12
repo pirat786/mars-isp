@@ -1,12 +1,14 @@
 """Declarative, key-dispatched ISP pipeline for mars_isp."""
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from ctypes import c_float
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from math import isfinite
-from typing import Any, Callable
+from threading import Lock
 from time import perf_counter_ns
+from typing import Any, Callable
 
 from mars_isp._buffers import storage
 from mars_isp.image import Image, _Buffer, _DType
@@ -51,7 +53,7 @@ def _step_hotpix(work, pipe: IspPipeline, _wl: float):
 def _step_dpc(work, pipe: IspPipeline, wl: float, ws: IspWorkspace | None = None, *, keep_u8=False):
     buffers = storage(work)
     direct = work.dtype == buffers.dtype("uint16") or (keep_u8 and work.dtype == buffers.dtype("uint8"))
-    buf = ws.get_raw(work.shape, work.dtype) if direct and ws is not None else None
+    buf = ws._get_raw(work.shape, work.dtype) if direct and ws is not None else None
     res = ops.correct_defect_pixels(
         work, wl, pipe.defect_map,
         abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
@@ -84,8 +86,8 @@ def _step_black_level(work, pipe: IspPipeline, wl: float):
 
 
 def _get_post_buf(ws: IspWorkspace | None, out):
-    buf = ws.get_post(out.shape, out.dtype) if ws is not None else None
-    return ws.get_out(out.shape, out.dtype) if buf is out else buf
+    buf = ws._get_post(out.shape, out.dtype) if ws is not None else None
+    return ws._get_out(out.shape, out.dtype) if buf is out else buf
 
 
 def _step_chroma_nr(out, pipe: IspPipeline, ws: IspWorkspace | None = None):
@@ -178,11 +180,37 @@ class IspWorkspace:
     """Reusable frame buffers for sequential IspPipeline calls on one thread."""
 
     def __init__(self) -> None:
+        self._lock = Lock()
         self._raw: Any = None
         self._demosaic: Any = None
         self._out: Any = None
         self._post: Any = None
         self._budget_key = None
+
+    @contextmanager
+    def _exclusive(self):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("IspWorkspace is already in use. Use one workspace per active frame.")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _clear(self):
+        self._raw = self._demosaic = self._out = self._post = None
+        self._budget_key = None
+
+    def reset(self):
+        """Drop cached buffers. Existing references held by the caller remain valid."""
+        with self._exclusive():
+            self._clear()
+
+    def buffer_bytes(self):
+        """Return retained image bytes per slot, excluding native scratch and caller buffers."""
+        with self._exclusive():
+            return {key: 0 if buf is None else int(buf.nbytes)
+                    for key, buf in (("raw", self._raw), ("demosaic", self._demosaic),
+                                     ("out", self._out), ("post", self._post))}
 
     @staticmethod
     def _alloc_or_reuse(buf: Any, shape: tuple[int, ...], dtype: Any):
@@ -200,18 +228,34 @@ class IspWorkspace:
         return buf
 
     def get_raw(self, shape: tuple[int, ...], dtype: Any):
+        with self._exclusive():
+            return self._get_raw(shape, dtype)
+
+    def _get_raw(self, shape, dtype):
         self._raw = self._alloc_or_reuse(self._raw, shape, dtype)
         return self._raw
 
     def get_demosaic(self, shape: tuple[int, ...], dtype: Any):
+        with self._exclusive():
+            return self._get_demosaic(shape, dtype)
+
+    def _get_demosaic(self, shape, dtype):
         self._demosaic = self._alloc_or_reuse(self._demosaic, shape, dtype)
         return self._demosaic
 
     def get_out(self, shape: tuple[int, ...], dtype: Any):
+        with self._exclusive():
+            return self._get_out(shape, dtype)
+
+    def _get_out(self, shape, dtype):
         self._out = self._alloc_or_reuse(self._out, shape, dtype)
         return self._out
 
     def get_post(self, shape: tuple[int, ...], dtype: Any):
+        with self._exclusive():
+            return self._get_post(shape, dtype)
+
+    def _get_post(self, shape, dtype):
         self._post = self._alloc_or_reuse(self._post, shape, dtype)
         return self._post
 
@@ -377,7 +421,11 @@ class IspPipeline:
 
     def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0, *,
             workspace: IspWorkspace | None = None, timings=None):
-        """Preflight a requested image-buffer budget before any in-place RAW operation."""
+        """Reserve the workspace before planning, modifying RAW or invoking hooks."""
+        with workspace._exclusive() if workspace is not None else nullcontext():
+            return self._run_checked(raw, pattern, white_level, workspace, timings)
+
+    def _run_checked(self, raw, pattern, white_level, workspace, timings):
         if timings is not None:
             timings.clear()
         if not self.memory_limit_mb:
@@ -395,7 +443,7 @@ class IspPipeline:
                    tuple(self.raw_steps), tuple(self.post_steps), plan["malvar_step"], self.inplace_post,
                    self.hflip, self.vflip, self.defringe_strength > 0, self.post_hook is not None)
             if workspace._budget_key != key:
-                workspace._raw = workspace._demosaic = workspace._out = workspace._post = None
+                workspace._clear()
                 workspace._budget_key = key
         selected = replace(self, tile_size=plan["tile_size"])
         with planned_threads(plan["threads"]):
@@ -451,7 +499,7 @@ class IspPipeline:
             if timings is not None:
                 mark("malvar_grid")
         else:
-            dem_buf = workspace.get_demosaic((*work_dem.shape, 3), work_dem.dtype) if workspace is not None else None
+            dem_buf = workspace._get_demosaic((*work_dem.shape, 3), work_dem.dtype) if workspace is not None else None
             rgb = ops.demosaic(work_dem, pattern, out=dem_buf, method=self.demosaic)
             if timings is not None:
                 mark("demosaic")
@@ -466,7 +514,7 @@ class IspPipeline:
             table = _raw_table(_DType(str(rgb.dtype)), _DType("uint16" if self.out16 else "uint8"), wl)
             if not native_buffer:
                 table = buffers.asarray(table)
-            dest = workspace.get_out(rgb.shape, out_dtype) if workspace is not None else None
+            dest = workspace._get_out(rgb.shape, out_dtype) if workspace is not None else None
             out = ops.apply_lut(rgb, table, out=dest, strict=True)
             if timings is not None:
                 mark("raw_lut")
@@ -538,7 +586,7 @@ class IspPipeline:
         lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16, native_buffer=native_buffer)
         out_dtype = buffers.uint16 if self.out16 else buffers.uint8
         shape = (*work_dem.shape, 3) if step else rgb_in.shape
-        out_buf = workspace.get_out(shape, out_dtype) if workspace is not None else None
+        out_buf = workspace._get_out(shape, out_dtype) if workspace is not None else None
         if step:
             del rgb_in
             finish, inputs = _malvar_finish, (work_dem, pattern)

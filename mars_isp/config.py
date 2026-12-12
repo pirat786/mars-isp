@@ -446,6 +446,11 @@ class Config(_Section):
                 kw["post_steps"] += (step,)
         return IspPipeline(**{**kw, **overrides})
 
+    @property
+    def workspace(self):
+        """Internal workspace used when runtime.reuse_buffers is enabled."""
+        return self._workspace
+
     def memory_plan(self, raw, *, white_level=None, workspace=None, **overrides):
         """Return the buffer plan for the next run without touching the input."""
         if workspace is None and self.runtime.reuse_buffers:

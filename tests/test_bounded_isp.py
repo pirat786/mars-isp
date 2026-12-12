@@ -197,3 +197,55 @@ def test_flip_preserves_hook_buffer_and_supports_old_library(monkeypatch):
     actual = cfg.run(raw, post_steps=("flip",))
     assert actual is cfg._workspace._post
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_workspace_reset_and_accounting():
+    cfg = mars.Config()
+    cfg.runtime.reuse_buffers = True
+    cfg.runtime.memory_limit_mb = 32
+    cfg.runtime.fuse_demosaic = cfg.runtime.inplace_post = False
+    ws = cfg.workspace
+    raw = np.full((145, 231), 271, dtype=np.uint16)
+    out = cfg.run(raw)
+    assert ws.buffer_bytes() == dict(raw=raw.nbytes, demosaic=3 * raw.nbytes,
+                                     out=out.nbytes, post=out.nbytes)
+    ws.reset()
+    assert not any(ws.buffer_bytes().values())
+    fresh = cfg.run(raw)
+    assert not np.shares_memory(fresh, out)
+    np.testing.assert_array_equal(fresh, out)
+
+
+def test_workspace_rejects_overlapping_frames_and_releases_after_error():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    ws = mars.IspWorkspace()
+    raw = np.full((37, 61), 214, dtype=np.uint16)
+    entered, leave = Event(), Event()
+
+    def hold(image):
+        with pytest.raises(RuntimeError, match="already in use"):
+            ws.reset()
+        entered.set()
+        if not leave.wait(10):
+            raise TimeoutError("Test did not release frame")
+        raise ValueError("hook failure")
+
+    normal = mars.IspPipeline()
+    blocked = mars.IspPipeline(post_hook=hold)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(blocked.run, raw, workspace=ws)
+        try:
+            assert entered.wait(10)
+            for op in (ws.reset, ws.buffer_bytes, lambda: ws.get_raw(raw.shape, raw.dtype),
+                       lambda: normal.run(raw, workspace=ws)):
+                with pytest.raises(RuntimeError, match="already in use"):
+                    op()
+            expected = normal.run(raw, workspace=mars.IspWorkspace())
+        finally:
+            leave.set()
+        with pytest.raises(ValueError, match="hook failure"):
+            future.result(timeout=10)
+    np.testing.assert_array_equal(normal.run(raw, workspace=ws), expected)
+    ws.reset()

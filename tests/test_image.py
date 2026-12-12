@@ -26,6 +26,17 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(rgb[3 * i], max(0, min(255, (total + 8) >> 4)))
 
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_workspace_reset_without_numpy(self):
+        cfg = mars.Config()
+        cfg.runtime.reuse_buffers = True
+        raw = mars.Image.from_buffer(bytearray(range(255)), 17, 15, dtype="uint8")
+        out = cfg.run(raw, white_level=255)
+        self.assertEqual(cfg.workspace.buffer_bytes()["out"], out.nbytes)
+        cfg.workspace.reset()
+        self.assertFalse(any(cfg.workspace.buffer_bytes().values()))
+        self.assertEqual(bytes(out.buffer), bytes(cfg.run(raw, white_level=255).buffer))
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_flip_without_numpy(self):
         raw = mars.Image.from_buffer(bytearray(range(255)), 17, 15, dtype="uint8")
         cfg = mars.Config()

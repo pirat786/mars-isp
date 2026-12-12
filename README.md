@@ -72,6 +72,8 @@ print(camera.timings)
 
 `balanced` preserves the previous defaults. `custom` starts with the same values. `fast` uses EA, fewer AWB samples, no post stages and no drift correction. `quality` uses RCD, more AWB samples, two-band blending, rotation checks and quality reporting. These are presets, with no automatic guarantee of better results. Use `cfg.reset("balanced")` to clear overrides while retaining camera snapshots. See `cfg.ranges()` and `cfg.operations()` for accepted settings and signatures.
 
+With `cfg.runtime.reuse_buffers = True`, call `cfg.workspace.buffer_bytes()` between frames for retained RAW, demosaic, output and post buffer sizes. `cfg.workspace.reset()` drops those references without invalidating frames held by the caller. An explicit `workspace=ws` uses that workspace instead. A concurrent run, reset, inspection or buffer request on a busy workspace raises `RuntimeError`. The counters exclude native per-worker scratch, allocator caches and external references.
+
 Use one config per concurrent camera. `with cfg.active():` applies only native overrides on the current thread and workers for synchronous calls. Avoid awaiting inside that scope. `cfg.pipeline()` captures ISP settings at that moment. Call `cfg.run()` for live settings and timings. `reuse_buffers=True` allows subsequent calls to overwrite previous output. Copy frames before retaining them. `threads=0` inherits the global limit. `scalar` disables the library's AVX2 dispatch on x86-64. NEON, compiler vectorization and FFT dispatch are independent.
 
 ### Packed Bayer and RGB paths
@@ -362,6 +364,7 @@ print(camera.timings)
 - `cfg.set_bit_depth(12)` устанавливает уровень белого 4095. Упакованные данные нужно предварительно распаковать. Отключение AWB задаёт единичные коэффициенты каналов. Для фиксированного усиления задайте также `cfg.isp.lift = 1.0`.
 - `levels=0` выбирает глубину автоматически. Положительное число ограничивает её сверху с учётом исходного уровня, размеров и перекрытия. `quality.mode` принимает `off`, `report` или `filter`. Для отдельных этапов есть `cfg.frame_quality`, `cfg.phase_correlate`, `cfg.align` и `cfg.close_panorama`.
 - `cfg.pipeline()` создаёт снимок ISP. Для живых изменений используйте `cfg.run`. `cfg.timings` содержит миллисекунды последнего вызова. Объединённые операции измеряются вместе. `cfg.configure` задаёт аргументы одноимённого `cfg.call`. Явные аргументы имеют приоритет.
+- Между кадрами `cfg.workspace.buffer_bytes()` показывает объём сохранённых буферов в байтах по этапам, а `cfg.workspace.reset()` освобождает ссылки на них. Кадры, на которые у вас остались ссылки, сохраняются. При явном `workspace=ws` вызывайте эти методы у `ws`. Пока кадр обрабатывается, второй запуск, сброс и запрос буферов того же workspace завершаются с `RuntimeError`. Временные массивы Rust и память аллокатора в счётчик не входят.
 - Для каждой параллельной камеры создайте отдельный экземпляр. Блок `with cfg.active():` применяет нативные настройки к текущему потоку и его рабочим потокам. Внутри используйте синхронные вызовы без `await`. При `cfg.runtime.reuse_buffers = True` копируйте сохраняемые кадры до следующего запуска.
 - `threads=0` наследует глобальный лимит. Режим `scalar` выключает выбор AVX2 библиотекой на x86-64. На NEON, автовекторизацию и внутреннюю реализацию FFT он не влияет.
 
