@@ -476,6 +476,19 @@ int mars_isp_interp_v1(const uint8_t *src, float *dst, size_t len, size_t sample
 int mars_isp_join_v1(const uint8_t *const *src, const size_t *sizes, size_t count,
     size_t rows, uint8_t *dst);
 
+enum MarsIspColorSpace {
+    MARS_RGB_TO_XYZ = 0, MARS_XYZ_TO_RGB = 1,
+    MARS_RGB_TO_YUV = 2, MARS_YUV_TO_RGB = 3,
+    MARS_RGB_TO_LAB = 4, MARS_LAB_TO_RGB = 5
+};
+/* Packed triples, separate output. RGB is encoded sRGB U8/U16 or normalized
+ * F32. Other spaces use F32: D65 XYZ (white Y=1), Lab D65, full-range YUV
+ * with signed U,V. -1 invalid arguments, -2 nonfinite input (discard output). */
+int mars_isp_color_space_v1(const uint8_t *src, uint8_t *dst, size_t pixels,
+    size_t src_bytes, size_t dst_bytes, uint32_t mode);
+/* CIE76 distance between two Lab triples per pixel, one F32 result per pixel. */
+int mars_isp_delta_e76_v1(const float *left, const float *right, float *dst, size_t pixels);
+
 int mars_isp_clahe_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     size_t channels, size_t sample_bytes, float clip_limit, size_t grid_x, size_t grid_y);

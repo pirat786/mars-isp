@@ -407,4 +407,5 @@ pub use isp::{
     mars_isp_split_channels_v1, mars_isp_srgb_lut_v1,
     mars_isp_statistics_v1, mars_isp_statistics_v2, StatisticsConfig, StatisticsResult, StatisticsResultV2,
     mars_isp_axis_v1, mars_isp_interp_v1, mars_isp_join_v1, mars_isp_normalize_uint_v1, mars_isp_where_v1,
+    mars_isp_color_space_v1, mars_isp_delta_e76_v1,
 };

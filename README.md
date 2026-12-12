@@ -23,6 +23,12 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Color spaces
+
+Use `rgb_to_xyz`, `rgb_to_yuv` and `rgb_to_lab` with packed H×W×3 sRGB in RGB order. Integer inputs use the full uint8 or uint16 range. Float32 RGB is clipped to [0, 1]. Outputs are float32. XYZ has D65 white (x=0.3127, y=0.3290, Y=1). Lab uses this same white and unscaled L*, a*, b*. Full-range YUV uses encoded RGB, BT.601 luma, U=0.492(B−Y) and V=0.877(R−Y) without chroma offsets.
+
+The inverse functions `xyz_to_rgb`, `yuv_to_rgb` and `lab_to_rgb` clip to the sRGB gamut and default to normalized float32. Pass `dtype="uint8"` or `dtype="uint16"` for integer output. `delta_e76` takes two matching Lab images and returns H×W float32 distances. All seven functions accept separate packed `out=` storage and reject nonfinite inputs. Discard the output buffer after an error.
+
 ### Packed array operations
 
 The functions below take H×W or H×W×C images (1–4 channels, native U8/U16/F32). Strided NumPy inputs are packed if necessary. Except for `bincount`, they accept a separate writable, aligned, contiguous `out=` with the exact result shape and dtype. Source buffers must remain valid during the call.
@@ -183,6 +189,30 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Цветовые пространства и ΔE
+
+Вход — `Image` или массив NumPy H×W×3 в порядке RGB. Используется sRGB с нелинейным кодированием. Для uint8 и uint16 берётся весь диапазон типа, для float32 значения ограничиваются интервалом 0…1. Перед преобразованием линейного сенсорного RGB нужно применить соответствующее кодирование sRGB.
+
+```python
+import mars_isp as mars
+
+rgb = mars.imread("photo.png")
+lab = mars.rgb_to_lab(rgb)
+restored = mars.lab_to_rgb(lab, dtype=rgb.dtype)
+error = mars.delta_e76(lab, mars.rgb_to_lab(restored))
+print(error.statistics(fields=("mean", "max"), percentiles=(95,)))
+```
+
+| Туда и обратно | Представление промежуточного кадра float32 |
+|---|---|
+| `rgb_to_xyz`, `xyz_to_rgb` | Линейное XYZ, белая точка D65 с x=0,3127, y=0,3290 и Y=1 |
+| `rgb_to_lab`, `lab_to_rgb` | CIELAB с той же белой точкой D65. L* от 0 до 100, a* и b* со знаком. Адаптации к D50 нет |
+| `rgb_to_yuv`, `yuv_to_rgb` | Полный диапазон Y от 0 до 1. Y=0,299R+0,587G+0,114B, U=0,492(B−Y), V=0,877(R−Y). Цветность со знаком, без смещения и субдискретизации |
+
+Обратные функции ограничивают RGB диапазоном 0…1 и по умолчанию возвращают float32. Для целочисленного выхода укажите `dtype="uint8"` или `dtype="uint16"`. Округление до ближайшего целого, половины вверх. Функция `delta_e76` вычисляет евклидово расстояние между двумя кадрами Lab одинаковой формы и возвращает карту H×W float32. Она реализует CIE76. Цветовое пространство в самом буфере не хранится.
+
+Все функции принимают отдельный непрерывный выходной буфер через `out=`. Неплотный вход NumPy при необходимости копируется. При NaN или бесконечности функция вызывает ValueError, содержимое `out` после ошибки использовать нельзя.
 
 ### Операции с массивами
 

@@ -11,6 +11,21 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_color_spaces(self):
+        image = mars.Image.from_buffer(bytearray([0, 0, 0, 255, 255, 255, 25, 115, 77]), 3, 1, 3)
+        for encode, decode in ((mars.rgb_to_xyz, mars.xyz_to_rgb),
+                               (mars.rgb_to_yuv, mars.yuv_to_rgb),
+                               (mars.rgb_to_lab, mars.lab_to_rgb)):
+            color = encode(image)
+            self.assertIsInstance(color, mars.Image)
+            self.assertEqual(color.dtype, "float32")
+            self.assertEqual(decode(color, dtype="uint8").buffer, image.buffer)
+        lab = mars.rgb_to_lab(image)
+        error = mars.delta_e76(lab, lab.roll(1, axis=1))
+        self.assertEqual(error.shape, (1, 3))
+        self.assertAlmostEqual(error[0, 1], 100)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_packed_array_ops(self):
         a = mars.Image.from_buffer(bytearray([1, 2, 3, 4, 0, 1]), 3, 2)
         mask = mars.where(a, 255, 0)
