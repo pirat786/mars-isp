@@ -397,6 +397,57 @@ def stitch_sad(
     return img
 
 
+class _QualityLimits(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_double) for name in
+                ("min_focus", "min_focus_ratio", "min_mean", "max_mean", "max_clipped_pct", "max_dark_pct",
+                 "duplicate_mae")] + [("lookback", _C_SIZE)]
+
+
+class _FrameQuality(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_double) for name in
+                ("focus", "focus_threshold", "mean", "clipped_pct", "dark_pct", "mae")] + [
+                    ("reference", _C_SIZE), ("reasons", _C_UINT32)]
+
+
+class FrameQualityError(ValueError):
+    """Quality-aware stitching failed. report retains all original frame indices."""
+
+    def __init__(self, message, report):
+        super().__init__(message)
+        self.report = report
+
+
+def frame_quality(frames, *, min_focus=20.0, min_focus_ratio=0.15, min_mean=15.0, max_mean=240.0,
+                  max_clipped_pct=10.0, max_dark_pct=60.0, duplicate_mae=0.0, lookback=1):
+    """Audit matching uint8 gray/RGB/RGBA frames without modifying the sequence.
+
+    Brightness uses luma excluding the one-pixel border. Focus is full-frame
+    Laplacian variance with absolute and series-median cutoffs.
+    MAE compares all color samples, excluding alpha, against
+    up to lookback previous accepted frames. Set lookback=0 to disable it.
+    """
+    from operator import index
+
+    if not frames or any(f.dtype.name != "uint8" or f.shape != frames[0].shape for f in frames):
+        raise ValueError("Expected a nonempty sequence of matching uint8 frames")
+    lookback = index(lookback)
+    if lookback < 0:
+        raise ValueError("lookback must be nonnegative")
+    limits = _QualityLimits(min_focus, min_focus_ratio, min_mean, max_mean, max_clipped_pct, max_dark_pct,
+                            duplicate_mae, min(lookback, len(frames)))
+    kept, inputs = _prepare_frames(frames)
+    out = (_FrameQuality * len(kept))()
+    fn = _require_fn("mars_isp_stitch_quality_v1", (_C_PTR, _C_SIZE, _C_PTR, _C_PTR))
+    if fn(inputs, len(kept), ctypes.byref(limits), out):
+        raise ValueError("Invalid quality thresholds or frames smaller than 3x3")
+    flags = ((1, "low_focus"), (2, "overexposed"), (4, "underexposed"), (8, "duplicate"))
+    return [dict(source_index=i, accepted=not r.reasons,
+                 reasons=[name for bit, name in flags if r.reasons & bit],
+                 focus=r.focus, focus_threshold=r.focus_threshold, mean=r.mean, clipped_pct=r.clipped_pct, dark_pct=r.dark_pct,
+                 reference=None if r.mae < 0 else r.reference, mae=None if r.mae < 0 else r.mae)
+            for i, r in enumerate(out)]
+
+
 class _PyramidPlacement(ctypes.Structure):
     _fields_ = [(name, ctypes.c_double) for name in
                 ("x", "y", "dx", "dy", "confidence", "phase_gap")] + [
@@ -440,10 +491,42 @@ def align_pyramid(frames, *, axis="horizontal", min_overlap=None, max_drift=8,
 
 def stitch_pyramid_with_report(frames, *, axis="horizontal", curve="cosine",
                                blend_width=None, low_band_width=None, correct_rotation=False,
-                               **options):
-    """Align and blend. Optional small-angle correction uses the previous leveled frame."""
+                               quality="off", quality_options=None, **options):
+    """Stitch with optional quality modes off, report (keep all), or filter.
+
+    With checks enabled, each input has a report row. Skipped frames have no
+    placement keys. A FrameQualityError carries the audit if registration fails.
+    """
     if curve not in _CURVE_CODES:
         raise ValueError("Unknown blending curve")
+    if quality not in ("off", "report", "filter"):
+        raise ValueError("Expected quality='off', 'report' or 'filter'")
+    if quality == "off":
+        if quality_options is not None:
+            raise ValueError("Choose quality='report' or 'filter' to use quality_options")
+        return _stitch_pyramid(frames, axis, curve, blend_width, low_band_width,
+                               correct_rotation, options)
+    audit = frame_quality(frames, **(quality_options or {}))
+    selected = []
+    report = []
+    for row in audit:
+        skip = quality == "filter" and not row["accepted"]
+        report.append(dict(source_index=row["source_index"], quality=row, skipped=skip))
+        if not skip:
+            selected.append(row["source_index"])
+    if not selected:
+        raise FrameQualityError("No frames passed quality checks", report)
+    try:
+        image, placements = _stitch_pyramid([frames[i] for i in selected], axis, curve,
+                                            blend_width, low_band_width, correct_rotation, options)
+    except ValueError as exc:
+        raise FrameQualityError(f"Stitching failed on selected frames: {exc}", report) from exc
+    for i, placement in zip(selected, placements):
+        report[i].update(placement)
+    return image, report
+
+
+def _stitch_pyramid(frames, axis, curve, blend_width, low_band_width, correct_rotation, options):
     if correct_rotation and frames:
         from mars_isp.ops.geo import rotate
         leveled = [frames[0]]
@@ -940,6 +1023,8 @@ __all__ = [
     "align_horizontal_sectors",
     "align_sad",
     "align_pyramid",
+    "frame_quality",
+    "FrameQualityError",
     "stitch_pyramid_with_report",
     "align_vertical_sectors",
     "equalize_seam_ramp",

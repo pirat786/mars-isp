@@ -26,6 +26,18 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(seam["overlap"], 16)
 
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_frame_quality(self):
+        import random
+        raw = random.Random(24).randbytes(64 * 64)
+        a = mars.Image.from_buffer(bytearray(raw), 64, 64, 1)
+        dark = mars.Image.from_buffer(bytearray(64 * 64), 64, 64, 1)
+        image, report = mars.stitch.stitch_pyramid_with_report([a, dark, a], quality="filter")
+        self.assertEqual(bytes(image.buffer), raw)
+        self.assertTrue(report[1]["skipped"])
+        self.assertIn("underexposed", report[1]["quality"]["reasons"])
+        self.assertEqual(report[2]["quality"]["reference"], 0)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_pyramid(self):
         import random
         rng = random.Random(123)

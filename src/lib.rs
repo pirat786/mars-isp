@@ -44,6 +44,7 @@ pub use geometry::{
 };
 #[cfg(not(target_os = "android"))]
 pub use stitch::{
+    mars_isp_stitch_quality_v1, FrameQuality, QualityLimits,
     mars_isp_close_panorama_v1, mars_isp_estimate_rotation_v1,
     mars_isp_stitch_align_horizontal_sectors_v1, mars_isp_stitch_align_sad_v1,
     mars_isp_stitch_align_vertical_sectors_v1, mars_isp_stitch_equalize_ramp_v1,

@@ -6,6 +6,8 @@ pub mod image;
 pub mod pipeline;
 mod pyramid;
 mod ring;
+mod quality;
+pub use quality::{mars_isp_stitch_quality_v1, FrameQuality, QualityLimits};
 pub use ring::{mars_isp_close_panorama_v1, mars_isp_estimate_rotation_v1};
 pub use pyramid::{mars_isp_stitch_pyramid_v1, PyramidPlacement};
 pub mod seam;

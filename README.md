@@ -23,6 +23,10 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Frame quality before stitching
+
+`mars.stitch.frame_quality(frames)` audits a nonempty sequence of matching uint8 gray, RGB or RGBA frames (at least 3×3). Each row lists the original index, acceptance decision, all reasons and measurements. In `stitch_pyramid_with_report`, `quality="off"` preserves the old behavior, `"report"` retains all frames and `"filter"` skips flagged frames before registration. Pass screening thresholds in `quality_options`. The latter two modes return one row per source, with nested `quality` and `skipped` status. If registration fails, `FrameQualityError.report` retains the audit. Review the thresholds for your camera and scene before enabling filtering.
+
 ### Small rotation and 360° seam closure
 
 `mars.stitch.estimate_rotation(reference, moving, dx=0, dy=0)` estimates the relative angle in the sign convention of `mars.rotate`. Give the approximate canvas origin of the second frame. The common area must span at least 32 pixels on the shorter side and 64 on the longer one. `correct_tilt` returns the corrected frame and report. Use `correct_rotation=True` in `stitch_pyramid_with_report` for incremental correction with a second correlation check.
@@ -213,6 +217,46 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Контроль кадров перед сшивкой
+
+```python
+import mars_isp as mars
+
+frames = [mars.imread(name) for name in ("a.png", "b.png", "c.png")]
+options = dict(min_focus=20, min_focus_ratio=0.15, duplicate_mae=0, lookback=1)
+for row in mars.stitch.frame_quality(frames, **options):
+    print(row["source_index"], row["focus"], row["reasons"])
+
+try:
+    panorama, report = mars.stitch.stitch_pyramid_with_report(
+        frames, quality="filter", quality_options=options
+    )
+except mars.stitch.FrameQualityError as exc:
+    print(exc.report)
+    raise
+```
+
+Вход — непустая серия одинаковых кадров uint8 в градациях серого, RGB или RGBA. Поддерживаются `Image` и массивы NumPy. Для отдельной проверки достаточно 3×3, для пирамидальной сшивки требуется минимум 16×16. Альфа-канал при оценке игнорируется.
+
+| Режим сшивки | Поведение |
+|---|---|
+| `quality="off"` | По умолчанию. Сохраняет прежний формат отчёта и не запускает проверку. |
+| `quality="report"` | Проверяет всю серию и передаёт все кадры на совмещение. |
+| `quality="filter"` | До совмещения исключает кадры с причинами отбраковки. Исходные данные не изменяются. |
+
+При включённой проверке на каждый входной кадр приходится строка с исходным индексом `source_index` от нуля, флагом `skipped` и словарём `quality`. Пропущенные кадры не получают координат. Если серия полностью отклонена или совмещение не удалось, отчёт доступен через `FrameQualityError.report`. После пропуска кадра перекрытия соседей может не хватить для сшивки.
+
+| Причина | Условие по умолчанию |
+|---|---|
+| `low_focus` | Дисперсия лапласиана ниже `min_focus=20` или ниже `min_focus_ratio=0.15` от медианной резкости серии. |
+| `overexposed` | Средняя яркость выше `max_mean=240` или доля пикселей яркостью от 250 выше `max_clipped_pct=10` процентов. |
+| `underexposed` | Средняя яркость ниже `min_mean=15` или доля пикселей яркостью до 5 включительно выше `max_dark_pct=60` процентов. |
+| `duplicate` | Средняя абсолютная разница цветовых отсчётов не превышает `duplicate_mae=0` при сравнении с последними `lookback=1` принятыми кадрами. |
+
+Резкость считается через `focus_score` по всей яркостной плоскости. Для RGB яркость равна (77R + 150G + 29B + 128) с целочисленным делением на 256. Экспозиция проверяется без внешней рамки шириной один пиксель, как в `frame_stats(step=1)` на этой плоскости. Для медианы берутся кадры, прошедшие абсолютный порог резкости и проверку экспозиции. При пустой выборке действует только абсолютный порог. Поле `focus_threshold` показывает итоговую границу. Низкая детализация тоже снижает резкость, поэтому сначала проверьте пороги на своей серии. Для отключения относительного критерия задайте `min_focus_ratio=0`.
+
+Сравнение с предыдущими кадрами выполняется без выравнивания. Поля `reference` и `mae` показывают индекс ближайшего по содержанию принятого кадра и среднее отличие. Значение `lookback=0` отключает проверку дублей. Положительный `duplicate_mae` допускает небольшие различия и может привести к пропуску кадров при медленном движении.
 
 ### Коррекция наклона и замыкание панорамы 360°
 

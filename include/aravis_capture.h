@@ -626,6 +626,27 @@ MarsStitchResult mars_isp_stitch_sad_v1(
     float min_confidence, const MarsStitchConfig *cfg_ptr,
     MarsStitchAlignment *out_alignments, size_t out_alignments_cap);
 typedef struct {
+    double min_focus, min_focus_ratio, min_mean, max_mean, max_clipped_pct, max_dark_pct, duplicate_mae;
+    size_t lookback;
+} MarsQualityLimits;
+
+enum {
+    MARS_LOW_FOCUS = 1, MARS_OVEREXPOSED = 2,
+    MARS_UNDEREXPOSED = 4, MARS_DUPLICATE = 8
+};
+
+typedef struct {
+    double focus, focus_threshold, mean, clipped_pct, dark_pct, mae;
+    size_t reference;
+    uint32_t reasons;
+} MarsFrameQuality;
+
+/* Matching uint8 frames >=3x3. One output per frame. reference is a zero-based
+ * source index or SIZE_MAX when mae=-1. lookback=0 disables duplicate checks. */
+int mars_isp_stitch_quality_v1(const MarsStitchFrame *frames, size_t count,
+    const MarsQualityLimits *limits, MarsFrameQuality *out);
+
+typedef struct {
     double x, y, dx, dy, confidence, phase_gap;
     uint32_t method, levels, linked;
 } MarsPyramidPlacement;
