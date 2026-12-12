@@ -295,8 +295,7 @@ fn gaussian_blur_typed_with_scratch<T: BlurSample>(
     });
 }
 
-#[cfg(test)]
-pub(super) fn gaussian_blur_f32_plane(src: &[f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
+pub(crate) fn gaussian_blur_f32_plane(src: &[f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
     gaussian_blur_typed(src, dst, w, h, 1, sigma);
 }
 

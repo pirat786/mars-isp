@@ -26,6 +26,24 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(rgb[3 * i], max(0, min(255, (total + 8) >> 4)))
 
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_photography_without_numpy(self):
+        def plane(level):
+            return mars.Image.from_buffer(bytearray([level]*16), 4, 4, dtype="uint8")
+        a, b = plane(20), plane(40)
+        dark = mars.temperature_profile([(0, a), (20, b)], 10)
+        self.assertEqual(dark[0, 0], 30)
+        self.assertEqual(mars.temporal_raw([a, b], threshold=20)[0, 0], 30)
+        self.assertAlmostEqual(mars.merge_hdr([a, b], [1, 2])[0, 0], 40 / 255)
+        self.assertLess(mars.exposure_fusion([a, b], [1, 2])[0, 0], 40 / 255)
+        chart = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
+        self.assertEqual(mars.fit_ccm(chart, chart), (1, 0, 0, 0, 1, 0, 0, 0, 1))
+        rgb = mars.Image(7, 5, 3, dtype="float32")
+        rgb[2, 3, 0] = 2.
+        aligned = mars.correct_chromatic(rgb, red=(1, 0, 1))
+        self.assertEqual(aligned[2, 2, 0], 2.)
+        self.assertAlmostEqual(mars.local_tone_map(aligned, shadows=0)[2, 2, 0], 2/3)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_calibrate_without_numpy(self):
         def plane(values):
             return mars.Image.from_buffer(bytearray(values), 2, 2, dtype="uint8")

@@ -55,6 +55,10 @@ from mars_isp.ops.color import (
     srgb_lut,
     try_apply,
 )
+from mars_isp.ops.photography import (
+    temperature_profile, correct_chromatic, fit_ccm, merge_hdr,
+    exposure_fusion, temporal_raw, local_tone_map,
+)
 from mars_isp.ops.color_space import (
     apply_linear_rgb, rgb_to_xyz, xyz_to_rgb, rgb_to_yuv, yuv_to_rgb, rgb_to_lab, lab_to_rgb, delta_e76,
 )
@@ -110,6 +114,8 @@ from mars_isp.ops.geo import (
 
 __all__ = [
     "mse", "psnr", "ssim", "seam_metrics",
+    "temperature_profile", "correct_chromatic", "fit_ccm", "merge_hdr",
+    "exposure_fusion", "temporal_raw", "local_tone_map",
     "apply_linear_rgb", "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
     "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
     "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",

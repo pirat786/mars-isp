@@ -1,6 +1,6 @@
 # Настройки mars-isp
 
-Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 165 функций под 314 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
+Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 172 функции под 328 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
 
 ## Где менять параметры
 
@@ -206,6 +206,13 @@
 | `flip_rgb`, `ops.flip_rgb` | `frame`, `hflip=False`, `vflip=False`, `out=None` |
 | `flip_roi_norm` | `roi`, `hflip=False`, `vflip=False` |
 | `focus_score`, `cv.focus_score`, `ops.focus_score` | `src`, `strict=False` |
+| `temperature_profile`, `ops.temperature_profile` | `profiles`, `temperature`, `out=None` |
+| `correct_chromatic`, `ops.correct_chromatic` | `src`, `red=(0,0,1)`, `blue=(0,0,1)`, `center=None`, `out=None` |
+| `fit_ccm`, `ops.fit_ccm` | `measured`, `target` |
+| `merge_hdr`, `ops.merge_hdr` | `frames`, `exposures`, `reference=None`, `white_level=None`, `motion=0.08`, `out=None` |
+| `exposure_fusion`, `ops.exposure_fusion` | `frames`, `exposures`, `reference=None`, `white_level=None`, `motion=0.08`, `out=None` |
+| `temporal_raw`, `ops.temporal_raw` | `frames`, `reference=-1`, `threshold=12.0`, `out=None` |
+| `local_tone_map`, `ops.local_tone_map` | `src`, `sigma=3.0`, `shadows=0.5`, `shoulder=1.0`, `out=None` |
 | `calibrate_raw`, `ops.calibrate_raw` | `raw`, `dark=None`, `flat=None`, `pattern="RGGB"`, `white_level=None`, `equalize_green=False`, `max_gain=4.0`, `out=None` |
 | `recommend_exposure`, `ops.recommend_exposure` | `raw`, `current_us`, `white_level=None`, `roi=None`, `target=0.35`, `clip_frac=0.98`, `max_clipped=0.01`, `max_step_ev=0.25`, `min_us=1`, `max_us=1000000` |
 | `frame_stats`, `ops.frame_stats` | `buf`, `white_level=None`, `clip_frac=0.98`, `step=0` |

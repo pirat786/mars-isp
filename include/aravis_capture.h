@@ -340,6 +340,29 @@ int mars_isp_flip_rgb_inplace_v1(
 int mars_isp_flip_rgb_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     int32_t hflip, int32_t vflip, size_t sample_bytes);
+/* All outputs must be writable and disjoint from the inputs.
+   Use native-endian contiguous buffers. Functions return 0 on success or -1 on invalid input. */
+int mars_isp_temperature_profile_v1(
+    const float *low_plane, const float *high_plane, float *dst, size_t samples,
+    double low_c, double high_c, double temperature_c);
+/* RGB8/16/F32. params = red dx,dy,scale, blue dx,dy,scale, center x,y. */
+int mars_isp_correct_chromatic_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    size_t sample_bytes, const float params[8]);
+/* Each patch is measured RGB followed by target RGB in linear units. */
+int mars_isp_fit_ccm_v1(const double *patches, size_t count, double matrix[9]);
+enum MarsIspBracketMode {
+    MARS_ISP_MERGE_HDR = 0, MARS_ISP_EXPOSURE_FUSION = 1, MARS_ISP_TEMPORAL_RAW = 2
+};
+/* Modes 0/1 use count positive exposure times and float32 output (1 or 3 channels).
+   Mode 2 uses one integer channel, times may be NULL, and output matches the input type.
+   reference is zero-based. Threshold is normalized for modes 0/1 and in DN for mode 2. */
+int mars_isp_bracket_v1(
+    const uint8_t *const *frames, size_t count, size_t pixels, size_t channels, size_t sample_bytes,
+    const double *times, size_t reference, double white, double threshold, uint32_t mode, uint8_t *dst);
+int mars_isp_local_tone_map_v1(
+    const float *src, float *dst, size_t width, size_t height, float sigma, float shadows, float shoulder);
+
 /* Calibrate Bayer samples. dark and flat are nullable float32 planes in sensor units.
    The output is disjoint, aligned and has the same dtype and dimensions as the input. */
 int mars_isp_calibrate_raw_v1(

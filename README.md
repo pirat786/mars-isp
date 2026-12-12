@@ -29,6 +29,10 @@ High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / G
 
 `mars.recommend_exposure(raw, current_us, white_level=4095)` returns a suggestion only. Set the white level for your sensor. The defaults are 255 for uint8 and 1023 for uint16. Pass the actual exposure of each frame. See the [packing table and example](#raw-packing).
 
+### Sensor profiles and registered exposures
+
+`temperature_profile` interpolates dark or flat reference planes in sensor units. Use `fit_ccm` with paired **linear** RGB chart samples and assign the nine coefficients to `cfg.isp.ccm`. `correct_chromatic` samples red and blue relative to green. For matching, registered inputs use `temporal_raw` at a fixed exposure or `merge_hdr` and `exposure_fusion` for a bracket. `local_tone_map` compresses linear HDR RGB into [0,1] before display encoding. See the [examples and parameter ranges](#sensor-p5).
+
 ### Camera profiles and processing settings
 
 Use a matching native build with `mars_isp_swap_options_v1`. Changes take effect on the next configured call. The example assumes a Bayer frame `raw` and overlapping frames `frames`. See [parameter tables and function index](CONFIG_AUDIT.md).
@@ -690,6 +694,40 @@ rgb = mars.Config().set_bit_depth(12).run(clean)
 Передайте хотя бы один эталон. Подходят uint8, uint16 и float32 в единицах сенсора, включая результат `RawStacker.result()`. Выбирайте эталоны для соответствующих настроек сенсора. Функция вычитает один и тот же dark из RAW и исходного flat. Для уже скорректированного flat применяйте операции отдельно. Поправка равна среднему полезному сигналу соответствующей фазы, делённому на полезный сигнал пикселя, с ограничением `max_gain` сверху. При `equalize_green=True` целевое значение обеих зелёных фаз равно среднему их двух средних.
 
 Пиксели flat с неположительным полезным сигналом или значением от `white_level` исключаются из расчёта и получают только коррекцию dark. При отсутствии пригодных значений в любой фазе возникает `ValueError`. Задайте реальный уровень насыщения сенсора. Для калибровки по умолчанию используется максимум типа. Результат ограничивается диапазоном от нуля до уровня насыщения, округляется до ближайшего целого с половиной вверх и сохраняет тип RAW (uint8 или uint16). Отдельный `out` должен совпадать по типу и форме, быть плотным, выровненным и доступным для записи. Не применяйте повторно ту же поправку через black level или LSC.
+
+<a id="sensor-p5"></a>
+
+#### Температура сенсора, цветовая мишень и серия экспозиций
+
+```python
+# dark_10 и dark_35 сняты при одинаковой выдержке и усилении.
+dark = mars.temperature_profile([(10, dark_10), (35, dark_35)], temperature=22)
+filtered = mars.temporal_raw([raw1, raw2, raw3], threshold=12)
+clean = mars.calibrate_raw(filtered, dark=dark, white_level=4095)
+cfg = mars.Config().set_bit_depth(12)
+cfg.isp.ccm = mars.fit_ccm(measured_patches, target_patches)
+cfg.configure("correct_chromatic", red=(0.3, 0, 1.001), blue=(-0.2, 0, 0.999))
+rgb = cfg.run(clean, linear_hook=lambda image: cfg.call("correct_chromatic", image))
+```
+
+- `temperature_profile` принимает пары «температура сенсора в °C, эталон H×W». Для двух соседних температур Rust линейно интерполирует каждый отсчёт. За пределами таблицы выбирается ближайший край. Температуры должны быть различны. Выход float32. Для dark и flat используйте отдельные таблицы.
+- `temporal_raw` принимает от двух совмещённых RAW одной выдержки и фазы Bayer (uint8 или uint16). Для каждого пикселя усредняются отсчёты, отличающиеся от опорного не более чем на `threshold` единиц сенсора. Опорный кадр по умолчанию последний. Половины округляются вверх. Результат того же типа. Порог отсекает заметные изменения, но не компенсирует сдвиг камеры.
+- `fit_ccm` принимает два ряда соответствующих троек **линейного** RGB в одинаковом масштабе после баланса белого. Нужны хотя бы три линейно независимых цвета. Для каждой выходной компоненты решается задача наименьших квадратов методом QR без свободного члена. Полученный кортеж из девяти чисел по строкам подходит для `cfg.isp.ccm` и `apply_linear_rgb`. Плашки нужно измерить заранее.
+- `correct_chromatic` принимает RGB uint8, uint16 или float32. Для красного и синего задайте `(dx, dy, scale)`. Координаты чтения равны `center + (pixel - center) * scale + (dx, dy)`. Смещения указаны в пикселях. По умолчанию центр находится в середине кадра, смещения нулевые, масштаб 1. Билинейная интерполяция повторяет крайние пиксели. Зелёный канал и тип сохраняются.
+
+```python
+# Три совмещённых линейных кадра RGB с одинаковым усилением.
+frames = [short_rgb, middle_rgb, long_rgb]
+times = [500, 2000, 8000]  # мкс
+hdr = mars.merge_hdr(frames, times, reference=1, white_level=4095, motion=0.08)
+mapped = mars.local_tone_map(hdr, sigma=3, shadows=0.5, shoulder=1.0)
+fused = mars.exposure_fusion(frames, times, reference=1, white_level=4095)
+```
+
+- Для `merge_hdr` и `exposure_fusion` нужны минимум два совмещённых линейных кадра H×W или H×W×3 с положительными выдержками в одинаковых единицах. Отношение опорной выдержки к каждой другой должно лежать в диапазоне 1e−12…1e12. По умолчанию индекс опорного кадра равен `len(frames) // 2`. Укажите уровень насыщения сенсора, по умолчанию он равен 255, 65535 или 1 для uint8, uint16 и float32. Отрицательные и нечисловые значения недопустимы.
+- Оба режима сравнивают пиксели в масштабе более длинной выдержки с учётом насыщения. Разница хотя бы по одному каналу выше `motion` (0…1) исключает пиксель из смешивания. Вес равен `p * (1 - p)`, где p — наибольшая нормированная компонента пикселя. При нулевой сумме весов используется опорный пиксель. `merge_hdr` пересчитывает яркость к опорной выдержке и возвращает float32, включая значения выше 1. `exposure_fusion` смешивает отсчёты без пересчёта яркости и возвращает float32 в диапазоне 0…1. Детали восстанавливаются только при наличии полезного сигнала хотя бы на одном кадре.
+- `local_tone_map` принимает неотрицательный линейный RGB float32 с уровнем белого 1. Размытая яркость с зеркальными границами задаёт локальное усиление теней. `sigma` от 0,05 до 128 пикселей. `shadows` и `shoulder` от 0 до 16 регулируют подъём теней и сжатие светов. На пиксель применяется единый множитель для трёх каналов. Результат — линейный RGB float32 в диапазоне 0…1 без кодирования sRGB.
+- Функции работают с `Image` и NumPy. Для каждого вызова типы и размеры кадров серии должны совпадать. Неконтинуальные входы NumPy приводятся к плотному виду. Все операции с изображениями принимают отдельный плотный выровненный записываемый `out` соответствующей формы и типа. Используйте отдельные выходы и настройки для параллельных вызовов. Ошибочные размеры, несовместимые диапазоны и вырожденная мишень вызывают `ValueError`.
 
 Для заимствования памяти нужен выровненный буфер с доступом на запись, плотными строками и системным порядком байтов. Сохраняйте доступ к буферу камеры до конца обработки. Для независимой копии используйте `copy=True`. Для упакованного Mars Mono10 используйте `mars.unpack_mono10(data, width, height, as_image=True)`.
 

@@ -44,6 +44,8 @@ from mars_isp.capture import (
     set_gentl_log_fn,
 )
 from mars_isp.ops import (
+    temperature_profile, correct_chromatic, fit_ccm, merge_hdr,
+    exposure_fusion, temporal_raw, local_tone_map,
     mse, psnr, ssim, seam_metrics,
     apply_linear_rgb, rgb_to_xyz, xyz_to_rgb, rgb_to_yuv, yuv_to_rgb, rgb_to_lab, lab_to_rgb, delta_e76,
     where, clip, normalize, diff, cumsum, bincount, interp, roll, stack, concatenate, copy_contiguous,
@@ -153,6 +155,8 @@ from mars_isp.config import Config
 __all__ = [
     "Config",
     "mse", "psnr", "ssim", "seam_metrics",
+    "temperature_profile", "correct_chromatic", "fit_ccm", "merge_hdr",
+    "exposure_fusion", "temporal_raw", "local_tone_map",
     "apply_linear_rgb", "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
     "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
     "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",

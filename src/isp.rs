@@ -24,6 +24,10 @@ mod color;
 #[cfg(not(target_os = "android"))]
 mod exposure;
 #[cfg(not(target_os = "android"))]
+mod profiles;
+#[cfg(not(target_os = "android"))]
+mod bracket;
+#[cfg(not(target_os = "android"))]
 mod color_space;
 #[cfg(not(target_os = "android"))]
 pub use color_space::{mars_isp_color_space_v1, mars_isp_delta_e76_v1};

@@ -1,4 +1,5 @@
 mod blur_edges;
+pub(crate) use blur_edges::gaussian_blur_f32_plane;
 mod filters;
 mod morph_denoise;
 mod ops;
