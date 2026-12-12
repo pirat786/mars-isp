@@ -10,7 +10,9 @@
       "block_size": 4096,
       "reuse_buffers": false,
       "timings": true,
-      "fuse_color": true
+      "fuse_color": true,
+      "fuse_demosaic": true,
+      "inplace_post": true
     },
     "isp": {
       "pattern": "RGGB",
@@ -174,7 +176,9 @@
           "block_size": 4096,
           "reuse_buffers": false,
           "timings": true,
-          "fuse_color": true
+          "fuse_color": true,
+          "fuse_demosaic": true,
+          "inplace_post": true
         },
         "isp": {
           "pattern": "RGGB",
@@ -338,7 +342,9 @@
           "block_size": 4096,
           "reuse_buffers": false,
           "timings": false,
-          "fuse_color": true
+          "fuse_color": true,
+          "fuse_demosaic": true,
+          "inplace_post": true
         },
         "isp": {
           "pattern": "RGGB",

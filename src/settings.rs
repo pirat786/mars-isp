@@ -72,6 +72,18 @@ pub(crate) fn scoped<T>(options: ProcessingOptions, f: impl FnOnce() -> T) -> T 
     f()
 }
 
+/// Temporarily lower the caller's processing limit without changing other options.
+/// Returns the previous thread-local value (zero inherits the global limit).
+#[unsafe(no_mangle)]
+pub extern "C" fn mars_isp_swap_thread_limit_v1(threads: u32) -> i32 {
+    if threads > 1024 { return -1; }
+    CURRENT.with(|cell| {
+        let saved = cell.get();
+        cell.set(ProcessingOptions { threads, ..saved });
+        saved.threads as i32
+    })
+}
+
 /// Exchange settings for this calling thread. The returned state restores the prior scope.
 /// # Safety
 /// The pointer must be writable and aligned for one initialized ProcessingOptions.
@@ -86,6 +98,18 @@ pub unsafe extern "C" fn mars_isp_swap_options_v1(options: *mut ProcessingOption
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_limit_preserves_other_overrides() {
+        let saved = ProcessingOptions { threads: 8, disable_avx2: 1, ..current() };
+        scoped(saved, || {
+            assert_eq!(mars_isp_swap_thread_limit_v1(2), 8);
+            assert_eq!(current(), ProcessingOptions { threads: 2, ..saved });
+            assert_eq!(mars_isp_swap_thread_limit_v1(1025), -1);
+            assert_eq!(mars_isp_swap_thread_limit_v1(8), 2);
+            assert_eq!(current(), saved);
+        });
+    }
 
     #[test]
     fn workers_inherit_options_and_invalid_settings_do_not_leak() {

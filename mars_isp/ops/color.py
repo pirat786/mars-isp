@@ -106,6 +106,7 @@ def _malvar_grid(raw, pattern, step):
 def _malvar_finish(raw, pattern, gains, matrix, lift, lut, white_level, *, use_ccm,
                    highlight_threshold, shade, out, green_clip_frac):
     buffers = storage(raw)
+    matrix = buffers.require(matrix, dtype=buffers.float32, requirements=["C", "A"])
     gains_arr = buffers.ascontiguousarray(gains, dtype=buffers.float32)
     shade_arr = None if shade is None else buffers.ascontiguousarray(shade, dtype=buffers.float32)
     if (gains_arr.shape != (3,) or matrix.shape != (3, 3)
@@ -291,7 +292,7 @@ def denoise_chroma_defringe(
     out: np.ndarray | None = None,
     inplace: bool = False,
 ) -> np.ndarray | None:
-    """Fused chroma denoise + purple-fringe suppression in a single native pass."""
+    """Fuse chroma and fringe filtering. inplace=True needs private writable RGB8."""
     src = _require_rgb3d(rgb, writeable=inplace)
     if src is None:
         return None

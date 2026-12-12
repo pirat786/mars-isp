@@ -80,11 +80,30 @@ Use one config per concurrent camera. `with cfg.active():` applies only native o
 
 Bayer8 defect correction can write bytes directly when it is the last RAW operation at an 8-bit white level. Direct calls can request `mars.correct_defect_pixels(raw, 255, keep_u8=True)`. Older libraries fall back to float32. Reusable workspaces alternate the two output buffers during postprocessing. Copy any results you need before processing the next frame.
 
+### Streaming and the pipeline memory budget
+
+```python
+cfg = mars.Config("balanced").set_bit_depth(10)
+cfg.runtime.threads = 8
+cfg.runtime.memory_limit_mb = 40
+cfg.runtime.fuse_demosaic = True
+cfg.runtime.inplace_post = True
+cfg.isp.sharpen.enabled = True
+plan = cfg.memory_plan(raw)
+print(plan["peak_stage"], plan["peak_bytes"], plan["threads"], plan["tile_size"])
+if plan["fits"]:
+    rgb = cfg.run(raw)
+```
+
+For 16-bit storage including Bayer10, Malvar can compute only the rows sampled for AWB and finish the full frame in short strips. This path requires a sampling stride of at least two, color fusion, a matching DLL, no linear hook and normal color output. The RGB8 chroma and fringe pair can reuse the output by retaining boundary rows. Switch off `fuse_demosaic` and `inplace_post` to compare with the original processing path.
+
+`memory_plan(raw)` reports estimated active image bytes per stage, including the output and reusable buffers. The default budget of zero disables preflight. With a positive budget, `run` can shrink Bayer NR and sharpening strips and reduce the native thread limit for one call. If no plan fits it raises `MemoryError` before in-place RAW edits. Estimates exclude caller-owned input, calibration data, hooks, inactive caches, stacks, Python and allocator overhead. Process RSS may exceed the budget.
+
 ### Local filters and scratch memory
 
 Bayer radius 1–8 counts samples of the same CFA phase, separated by two pixels. The default 2 gives a 5×5 window per phase. Sharpening radius 1–64 counts RGB pixels. The default 1 gives a 3×3 box. The detail threshold is a fraction of full scale, independent of 3×3 spike suppression. Set `spike_thresh=0` to disable spike suppression.
 
-For these two filters, `tile_size` caps the number of full-width output rows per strip and `memory_limit_mb` caps temporary image buffers per invocation in MiB. Zero removes that limit. The budget excludes input, output, worker stacks, allocator overhead and other stages. A budget too small for one strip with halo raises `MemoryError`. Strips trade throughput for memory. `runtime.auto_threads=True` selects `threads=0`. Use a matching v2 filter build for custom options.
+For direct calls to these two filters, `tile_size` caps the number of full-width output rows per strip and `memory_limit_mb` caps temporary image buffers per invocation in MiB. Zero removes that limit. The budget excludes input, output, worker stacks, allocator overhead and other stages. A budget too small for one strip with halo raises `MemoryError`. Strips trade throughput for memory. `runtime.auto_threads=True` selects `threads=0`. Use a matching v2 filter build for custom options.
 
 ### Frame quality before stitching
 
@@ -361,11 +380,33 @@ print(cfg.timings)
 - Если DPC завершает RAW-обработку Bayer8 с уровнем белого до 255.5, результат записывается сразу в uint8. Для отдельного вызова используйте `mars.correct_defect_pixels(raw, 255, keep_u8=True)`. Со старой DLL возможен возврат float32.
 - При повторном использовании памяти постобработка чередует два буфера. Скопируйте кадр перед следующим вызовом, если его нужно сохранить. [Сравнение времени и пиковой памяти](BENCHMARKS.md).
 
+### Поточная демозаика и бюджет памяти ISP
+
+```python
+cfg = mars.Config("balanced").set_bit_depth(10)
+cfg.runtime.threads = 8
+cfg.runtime.memory_limit_mb = 40
+cfg.runtime.fuse_demosaic = True
+cfg.runtime.inplace_post = True
+cfg.isp.sharpen.enabled = True
+plan = cfg.memory_plan(raw)
+print(plan["peak_stage"], plan["peak_bytes"], plan["threads"], plan["tile_size"])
+if plan["fits"]:
+    rgb = cfg.run(raw)
+```
+
+Для Bayer10 в uint16 с демозаикой Malvar библиотека сначала формирует выборку RGB для AWB. Остальную демозаику и цветовую обработку Rust выполняет короткими полосами. Путь включается при шаге выборки не меньше двух, включённом `fuse_color`, отсутствии `linear_hook` и выключенном `raw_only`. Для RGB8 соседние этапы `chroma_nr` и `defringe` могут работать в одном буфере с сохранением граничных строк. Для сравнения с прежней реализацией отключите `fuse_demosaic` и `inplace_post`. Старые сборки автоматически используют доступные операции.
+
+- `cfg.memory_plan(raw)` и `pipe.memory_plan(raw, white_level=1023)` возвращают оценку по этапам в байтах, пик, выбранное число потоков и высоту полосы. Ноль в `tile_size` означает обработку локальных фильтров целиком.
+- При положительном `memory_limit_mb` конвейер учитывает одновременно используемые буферы изображений, результат и повторно используемые буферы. При необходимости он уменьшает высоту полос Bayer NR и резкости и ограничивает число потоков на время вызова. Если места недостаточно, `run` выдаёт `MemoryError` до изменения входного кадра. Ноль отключает предварительное ограничение.
+- Это оценка для одного запуска. Входной массив пользователя, калибровочные данные, внешние обработчики, неактивные кэши, стеки, Python и накладные расходы аллокатора исключены. Рабочий набор процесса может быть больше. Для нескольких камер учитывайте сумму их бюджетов.
+- На 3840 × 2160 с включённой резкостью и восемью потоками бюджет 40 МиБ даёт полосы по 293 строки. При 36 МиБ не помещаются одновременно исправленный Bayer16 и выходной RGB8. Фактическое время и память процесса см. в [замерах](BENCHMARKS.md).
+
 ### Радиусы фильтров и память
 
 - `isp.denoise.radius` от 1 до 8 задаёт радиус в отсчётах одного цвета Bayer с шагом два пикселя. По умолчанию 2 даёт окно 5×5 на каждой из четырёх фаз. Для включения нужен шаг `bayer_nr`. При силе 0 этап пропускается. Старые JSON с `bayer_nr_strength` загружаются автоматически.
 - `isp.sharpen.radius` от 1 до 64 задаёт радиус размытия в пикселях RGB. По умолчанию 1 даёт окно 3×3. При `threshold=0.02` усиление применяется, если модуль разницы с размытой яркостью превышает 2% полной шкалы. Подавление выбросов 3×3 работает отдельно и отключается через `spike_thresh=0`.
-- Только для этих двух фильтров `tile_size` ограничивает число выходных строк в полосе на всю ширину кадра. `memory_limit_mb` ограничивает временные буферы изображений одного вызова в МиБ. Вход, выход, стеки, накладные расходы аллокатора и другие этапы сюда не входят. Ноль отключает соответствующее ограничение. Если даже одна строка с полями не помещается, возникает `MemoryError`. Полосы экономят память ценой скорости.
+- При прямом вызове этих двух фильтров `tile_size` ограничивает число выходных строк в полосе на всю ширину кадра. `memory_limit_mb` ограничивает временные буферы изображений одного вызова в МиБ. Вход, выход, стеки, накладные расходы аллокатора и другие этапы сюда не входят. Ноль отключает соответствующее ограничение. Если даже одна строка с полями не помещается, возникает `MemoryError`. Полосы экономят память ценой скорости.
 - `runtime.auto_threads=True` выбирает `threads=0`. Для новых настроек фильтров требуется сборка с символами v2. Прямые вызовы `mars.sharpen_y` и `mars.denoise_bayer` меняют переданный буфер на месте.
 
 ### Контроль кадров перед сшивкой

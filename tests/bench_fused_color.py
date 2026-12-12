@@ -69,6 +69,8 @@ def main():
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--repeats", type=int, default=15)
     parser.add_argument("--current-first", action="store_true")
+    parser.add_argument("--repeat-image", action="store_true",
+                        help="Tile the PNG for synthetic sizes larger than the original")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
@@ -76,16 +78,21 @@ def main():
     im = mars.imread(args.image)
     height, width, channels = im.shape
     w, h = args.width, args.height
-    if (args.repeats < 1 or not 16 <= w <= width or not 16 <= h <= height or channels < 3
+    if (args.repeats < 1 or min(w, h) < 16 or channels < 3
+            or (not args.repeat_image and (w > width or h > height))
             or args.json and args.json.resolve() == args.image.resolve()):
         parser.error("Check RGB crop, positive repeats and distinct report path")
+    rgb = np.frombuffer(im.buffer, np.uint8).reshape(im.shape)
+    if args.repeat_image:
+        rgb = np.tile(rgb, ((h+height-1)//height, (w+width-1)//width, 1))
+        height, width = rgb.shape[:2]
     x, y = (width - w)//2, (height - h)//2
-    rgb = np.frombuffer(im.buffer, np.uint8).reshape(im.shape)[y:y+h, x:x+w]
+    rgb = rgb[y:y+h, x:x+w]
     raw = rgb[..., 1].copy()
     raw[::2, ::2] = rgb[::2, ::2, 0]
     raw[1::2, 1::2] = rgb[1::2, 1::2, 2]
     report = dict(image=args.image.name, sha256=hashlib.sha256(args.image.read_bytes()).hexdigest(),
-                  width=w, height=h, threads=8, numpy=np.__version__, rows=[])
+                  width=w, height=h, repeat_image=args.repeat_image, threads=8, numpy=np.__version__, rows=[])
     variants = [("previous", args.previous.resolve()), ("current", root)]
     if args.current_first:
         variants.reverse()

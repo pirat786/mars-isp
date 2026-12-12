@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from ctypes import c_float
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from math import isfinite
 from typing import Any, Callable
@@ -11,7 +11,8 @@ from time import perf_counter_ns
 from mars_isp._buffers import storage
 from mars_isp.image import Image, _Buffer, _DType
 from mars_isp import ops
-from mars_isp.ops.color import _packed_finish, _malvar_grid, _malvar_finish, _malvar_functions, _inplace_chroma
+from mars_isp.ops.color import _packed_finish, _malvar_grid, _malvar_finish
+from ._memory import MIB, inplace_pair, malvar_step, memory_plan, planned_threads
 
 _IDENTITY_CCM = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
@@ -172,13 +173,14 @@ _DIRECT_OPS: dict[str, Callable[..., Any]] = {
 
 
 class IspWorkspace:
-    """Reusable preallocated buffers for single-thread zero-alloc IspPipeline execution across frame series."""
+    """Reusable frame buffers for sequential IspPipeline calls on one thread."""
 
     def __init__(self) -> None:
         self._raw: Any = None
         self._demosaic: Any = None
         self._out: Any = None
         self._post: Any = None
+        self._budget_key = None
 
     @staticmethod
     def _alloc_or_reuse(buf: Any, shape: tuple[int, ...], dtype: Any):
@@ -367,10 +369,38 @@ class IspPipeline:
         parts.extend(self.post_steps)
         return " -> ".join(parts)
 
-    def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0, *, workspace: IspWorkspace | None = None, timings=None):
-        """Execute the configured pipeline on a 2D uint8/uint16 Bayer array."""
+    def memory_plan(self, raw, white_level=1023.0, *, workspace=None):
+        """Estimate live ISP image buffers, excluding caller inputs and external hooks."""
+        return memory_plan(self, raw, float(white_level), workspace is not None)
+
+    def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0, *,
+            workspace: IspWorkspace | None = None, timings=None):
+        """Preflight a requested image-buffer budget before any in-place RAW operation."""
         if timings is not None:
             timings.clear()
+        if not self.memory_limit_mb:
+            if workspace is not None:
+                workspace._budget_key = None
+            return self._run(raw, pattern, white_level, workspace, timings)
+        plan = self.memory_plan(raw, white_level, workspace=workspace)
+        if not plan["fits"]:
+            raise MemoryError(f"ISP {plan['peak_stage']} needs an estimated "
+                              f"{plan['peak_bytes'] / MIB:.2f} MiB of image buffers, "
+                              f"memory_limit_mb={self.memory_limit_mb}")
+        if workspace is not None:
+            # Drop stale buffers when geometry, output format or retained stages change.
+            key = (type(raw), raw.shape, str(raw.dtype), white_level, self.out16, self.raw_only,
+                   tuple(self.raw_steps), tuple(self.post_steps), plan["malvar_step"], self.inplace_post,
+                   self.hflip, self.vflip, self.defringe_strength > 0, self.post_hook is not None)
+            if workspace._budget_key != key:
+                workspace._raw = workspace._demosaic = workspace._out = workspace._post = None
+                workspace._budget_key = key
+        selected = replace(self, tile_size=plan["tile_size"])
+        with planned_threads(plan["threads"]):
+            return selected._run(raw, pattern, white_level, workspace, timings)
+
+    def _run(self, raw, pattern, white_level, workspace, timings):
+        if timings is not None:
             last = perf_counter_ns()
 
         def mark(name):
@@ -412,7 +442,6 @@ class IspPipeline:
         else:
             work_dem = work
 
-        from ._memory import malvar_step
         step = malvar_step(self, work_dem)
         if step:
             work_dem = buffers.require(work_dem, requirements=["C", "A"])
@@ -536,9 +565,7 @@ class IspPipeline:
         while idx < len(steps):
             step = steps[idx]
             if step == "chroma_nr" and idx + 1 < len(steps) and steps[idx + 1] == "defringe":
-                inplace = (self.inplace_post and self.post_hook is None and out.itemsize == 1
-                           and self.defringe_strength > 0 and _inplace_chroma() is not None
-                           and not (workspace is not None and "flip" in steps[idx+2:]))
+                inplace = out.itemsize == 1 and inplace_pair(self, idx, workspace is not None)
                 post_buf = None if inplace else _get_post_buf(workspace, out)
                 kw = dict(self.defringe_params) if self.defringe_params else {}
                 fused = ops.denoise_chroma_defringe(

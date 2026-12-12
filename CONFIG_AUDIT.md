@@ -27,6 +27,8 @@
 | `runtime.reuse_buffers` | `False` | — | — | — |
 | `runtime.timings` | `False` | — | — | — |
 | `runtime.fuse_color` | `True` | — | — | — |
+| `runtime.fuse_demosaic` | `True` | — | — | — |
+| `runtime.inplace_post` | `True` | — | — | — |
 | `isp.pattern` | `RGGB` | — | — | RGGB, GRBG, GBRG, BGGR |
 | `isp.white_level` | `1023.0` | 1 | 65535 | — |
 | `isp.raw_steps` | `('dpc',)` | — | — | hotpix, dpc, bayer_nr, lsc_mesh, black_level |
@@ -130,7 +132,9 @@
 
 Псевдонимы не дублируются в JSON. `runtime.auto_threads = True` устанавливает `runtime.threads = 0` с наследованием глобальной настройки. Значение `False` сохраняет явный лимит либо выбирает один поток. Старое имя `isp.bayer_nr_strength` читается и записывается через `isp.denoise.strength`.
 
-`runtime.tile_size` задаёт максимальную высоту полосы в строках. `runtime.memory_limit_mb` задаёт бюджет временных буферов одного вызова в МиБ. Оба ограничения действуют только для `denoise_bayer` и `sharpen_y` в `cfg.run` и `cfg.call`. Ноль отключает соответствующее ограничение. Для прямого вызова задайте те же аргументы функции.
+`runtime.tile_size` задаёт высоту полос локальных фильтров. В `cfg.run` параметр `runtime.memory_limit_mb` задаёт бюджет активных буферов изображений ISP, включая результат. `cfg.memory_plan(raw)` показывает оценку, ограничивающий этап, число потоков и высоту полос. В `cfg.call` эти параметры относятся к временным буферам отдельных вызовов `denoise_bayer` и `sharpen_y`. Ноль отключает соответствующее ограничение.
+
+`runtime.fuse_demosaic` объединяет Malvar для uint16 и финишную обработку при разреженной выборке AWB. `runtime.inplace_post` разрешает повторное использование RGB8 для пары chroma_nr и defringe с положительной силой коррекции. При наличии `post_hook` или при последующем отражении с workspace сохраняется отдельный выход.
 
 ## Справочник функций
 
@@ -307,10 +311,10 @@
 
 | Класс | Методы |
 | --- | --- |
-| `Config` | `active`, `align`, `as_dict`, `call`, `close_panorama`, `configure`, `enable_step`, `for_camera`, `frame_quality`, `from_dict`, `load`, `operations`, `phase_correlate`, `pipeline`, `ranges`, `remember_camera`, `reset`, `run`, `save`, `set_bit_depth`, `stitch_frames`, `to_dict`, `update`, `validate` |
+| `Config` | `active`, `align`, `as_dict`, `call`, `close_panorama`, `configure`, `enable_step`, `for_camera`, `frame_quality`, `from_dict`, `load`, `memory_plan`, `operations`, `phase_correlate`, `pipeline`, `ranges`, `remember_camera`, `reset`, `run`, `save`, `set_bit_depth`, `stitch_frames`, `to_dict`, `update`, `validate` |
 | `Image` | `argmax`, `argmin`, `bincount`, `clip`, `copy`, `count_nonzero`, `cumsum`, `diff`, `from_buffer`, `gamma`, `interp`, `mean`, `median`, `normalize`, `percentile`, `quantile`, `resize`, `roll`, `save`, `statistics`, `std`, `sum`, `var` |
 | `NativeBayerStream` | `open`, `read_into`, `verify` |
-| `IspPipeline` | `describe`, `fisheye`, `from_dict`, `run`, `standard`, `to_dict` |
+| `IspPipeline` | `describe`, `fisheye`, `from_dict`, `memory_plan`, `run`, `standard`, `to_dict` |
 | `IspWorkspace` | `get_demosaic`, `get_out`, `get_post`, `get_raw` |
 | `AravisBackend` | `BufferStatus`, `Camera`, `get_device_id`, `get_n_devices`, `update_device_list` |
 | `AravisCamera` | `apply_capture_controls`, `apply_normalized_roi`, `close`, `configure_software_trigger`, `create_capture_stream`, `execute_command`, `get_boolean`, `get_device`, `get_float`, `get_height`, `get_height_bounds`, `get_integer`, `get_integer_increment`, `get_region`, `get_sensor_size`, `get_string`, `get_width`, `get_width_bounds`, `new`, `pick_capture_format`, `set_binning`, `set_boolean`, `set_float`, `set_integer`, `set_region`, `set_string`, `software_trigger`, `start_acquisition`, `stop_acquisition` |

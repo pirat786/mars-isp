@@ -11,6 +11,19 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_streamed_isp_without_numpy(self):
+        import random
+        raw = mars.Image.from_buffer(bytearray(random.Random(1).randbytes(301 * 211 * 2)),
+                                     301, 211, dtype="uint16")
+        cfg = mars.Config()
+        cfg.isp.awb.target_samples = 6000
+        cfg.runtime.memory_limit_mb = 8
+        self.assertEqual(cfg.memory_plan(raw)["malvar_step"], 3)
+        streamed = bytes(cfg.run(raw).buffer)
+        cfg.runtime.fuse_demosaic = cfg.runtime.inplace_post = False
+        self.assertEqual(streamed, bytes(cfg.run(raw).buffer))
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_packed_color_without_numpy(self):
         import random
         raw = mars.Image.from_buffer(bytearray(random.Random(9).randbytes(65 * 83)), 83, 65)

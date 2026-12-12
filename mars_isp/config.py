@@ -440,6 +440,14 @@ class Config(_Section):
                 kw["post_steps"] += (step,)
         return IspPipeline(**{**kw, **overrides})
 
+    def memory_plan(self, raw, *, white_level=None, workspace=None, **overrides):
+        """Return the buffer plan for the next run without touching the input."""
+        if workspace is None and self.runtime.reuse_buffers:
+            workspace = self._workspace
+        with self.active():
+            return self.pipeline(**overrides).memory_plan(
+                raw, self.isp.white_level if white_level is None else white_level, workspace=workspace)
+
     def run(self, raw, *, pattern=None, white_level=None, workspace=None, **overrides):
         if workspace is None and self.runtime.reuse_buffers:
             workspace = self._workspace

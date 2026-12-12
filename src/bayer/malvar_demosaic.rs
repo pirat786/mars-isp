@@ -588,21 +588,16 @@ pub unsafe extern "C" fn mars_isp_malvar_grid_u16_v1(
     let Some(len) = crate::checked_samples(sw, sh, 3) else { return -1 };
     let Some(src) = (unsafe { crate::ffi_slice(raw, n) }) else { return -1 };
     let Some(dst) = (unsafe { crate::ffi_slice_mut(grid, len) }) else { return -1 };
-    crate::parallel_rows_mut(dst, sw * 3, sh, sw * sh, 16_384, |start, rows| {
+    // Use the identical row kernel for the grid and final frame. Its SIMD
+    // interior and scalar edges must agree with the standalone Malvar path.
+    let avx2 = crate::has_avx2();
+    crate::parallel_rows_mut(dst, sw * 3, sh, width * sh, 65_536, |start, rows| {
+        let mut line = vec![0u16; width * 3];
         for (dy, row) in rows.chunks_exact_mut(sw * 3).enumerate() {
             let y = (start + dy) * step;
-            let source = |offset: isize| {
-                let r = reflect_cfa(y as isize + offset, height);
-                &src[r * width..(r + 1) * width]
-            };
-            let (a, b, c, d, e) = (source(-2), source(-1), source(0), source(1), source(2));
-            let phases = &colors[(y % 2) * 2..][..2];
-            let red = phases.contains(&0);
-            for (sx, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let x = sx * step;
-                let col = |offset: isize| reflect_cfa(x as isize + offset, width);
-                *pixel = malvar_pixel(a, b, c, d, e, col(-2), col(-1), x, col(1), col(2),
-                                      phases[x % 2], red, 65535);
+            demosaic_malvar_rows(src, &mut line, y, width, height, colors, 65535, avx2);
+            for (dst, src) in row.chunks_exact_mut(3).zip(line.chunks_exact(3).step_by(step)) {
+                dst.copy_from_slice(src);
             }
         }
     });
@@ -648,3 +643,30 @@ pub unsafe extern "C" fn mars_isp_demosaic_malvar_v1(
     }
 }
 
+
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    #[test]
+    fn odd_steps_match_full_rows_at_green_sites_and_edges() {
+        let (w, h) = (53usize, 37usize);
+        let raw: Vec<u16> = (0..w*h).map(|i| ((i * 41 + i / 3) % 1024) as u16).collect();
+        let mut full = vec![0u16; w*h*3];
+        for pattern in 0..4 {
+            demosaic_malvar(&raw, &mut full, w, h, super::super::PATTERNS[pattern], 65535);
+            for step in [2, 3, 5, 9] {
+                let mut grid = vec![0u16; w.div_ceil(step)*h.div_ceil(step)*3];
+                let rc = unsafe { mars_isp_malvar_grid_u16_v1(raw.as_ptr(), grid.as_mut_ptr(), w, h, pattern, step) };
+                assert_eq!(rc, 0);
+                for (i, p) in grid.chunks_exact(3).enumerate() {
+                    let x = i % w.div_ceil(step) * step;
+                    let y = i / w.div_ceil(step) * step;
+                    let start = (y*w+x)*3;
+                    assert_eq!(p, &full[start..start+3]);
+                }
+            }
+        }
+    }
+}
