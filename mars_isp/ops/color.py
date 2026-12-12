@@ -76,6 +76,14 @@ class _AutoWbConfig(ctypes.Structure):
     ]
 
 
+_FINISH_ARGS = (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_INT,
+                _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE)
+
+
+def _packed_finish():
+    return _isp_function("mars_isp_still_finish_packed_v1", _FINISH_ARGS + (_C_SIZE, _C_INT, _C_FLOAT))
+
+
 def finish_still_rgb(
     rgb: np.ndarray,
     gains: Any,
@@ -89,9 +97,10 @@ def finish_still_rgb(
     gamma: float = 1.0,
     shoulder: float = 0.0,
     shade: tuple[float, ...] | None = None,
+    green_clip_frac: float | None = None,
     out: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """Fused linear WB -> optional radial shade -> CCM (highlight protection) -> lift -> sRGB LUT."""
+    """Finish RGB without changing the source. Set green_clip_frac to neutralize before shading."""
     buffers = storage(rgb)
 
     if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
@@ -108,43 +117,37 @@ def finish_still_rgb(
     h, w = rgb.shape[:2]
     out = _alloc_out_buf(out, (h, w, 3), lut_arr.dtype, rgb, lut_arr)
 
-    if rgb.dtype == buffers.dtype("uint16"):
-        fn_u16 = _isp_function(
-            "mars_isp_still_finish_u16_v1",
-            (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE),
-        )
-        if fn_u16 is not None:
-            shade_arr = None
-            if shade is not None:
-                shade_arr = buffers.ascontiguousarray(shade, dtype=buffers.float32)
-                if shade_arr.shape != (7,):
-                    return None
-            src_u16 = buffers.require(rgb, dtype=buffers.uint16, requirements=["C", "A"])
-            status = fn_u16(
-                src_u16.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, mat_arr.ctypes.data,
-                int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
-                shade_arr.ctypes.data if shade_arr is not None else 0,
-                lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
-            )
-            return out if status == 0 else None
-
-    fn_v3 = _isp_function(
-        "mars_isp_still_finish_v3",
-        (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_INT, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE),
-    )
-    if fn_v3 is None:
-        return None
-    src = buffers.require(rgb, dtype=buffers.float32, requirements=["C", "A"])
+    fn = None
+    extra = ()
+    dtype = rgb.dtype
+    if green_clip_frac is None and dtype == buffers.dtype("uint16"):
+        fn = _isp_function("mars_isp_still_finish_u16_v1", _FINISH_ARGS)
+    elif dtype in (buffers.dtype("uint8"), buffers.dtype("uint16")):
+        fn = _packed_finish()
+        if fn is not None:
+            extra = (int(rgb.itemsize), int(green_clip_frac is not None),
+                     .98 if green_clip_frac is None else float(green_clip_frac))
+    if fn is None:
+        fn = _isp_function("mars_isp_still_finish_v3", _FINISH_ARGS)
+        if fn is None:
+            return None
+        dtype = buffers.float32
+    src = buffers.require(rgb, dtype=dtype, requirements=["C", "A"])
+    if green_clip_frac is not None and not extra:
+        if buffers.shares_memory(src, rgb):
+            src = src.copy()
+        if neutralize_clipped(src, white_level, gains_arr, green_frac=green_clip_frac) is None:
+            return None
     shade_arr = None
     if shade is not None:
         shade_arr = buffers.ascontiguousarray(shade, dtype=buffers.float32)
         if shade_arr.shape != (7,):
             return None
-    status = fn_v3(
+    status = fn(
         src.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, mat_arr.ctypes.data,
         int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
         shade_arr.ctypes.data if shade_arr is not None else 0,
-        lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize),
+        lut_arr.ctypes.data, int(lut_arr.size), int(lut_arr.itemsize), *extra,
     )
     return out if status == 0 else None
 
@@ -417,7 +420,9 @@ def auto_wb_lift(
     candidates = (
         [("mars_isp_auto_wb_lift_u16_v2", v_cfg_args, buffers.uint16, True),
          ("mars_isp_auto_wb_lift_u16_v1", v_flat_args, buffers.uint16, False)]
-        if rgb.dtype == buffers.dtype("uint16") else []
+        if rgb.dtype == buffers.dtype("uint16") else
+        [("mars_isp_auto_wb_lift_u8_v1", v_cfg_args, buffers.uint8, True)]
+        if rgb.dtype == buffers.dtype("uint8") else []
     ) + [
         ("mars_isp_auto_wb_lift_v3", v_cfg_args, buffers.float32, True),
         ("mars_isp_auto_wb_lift_v2", v_flat_args, buffers.float32, False),

@@ -2,7 +2,7 @@ mod still_finish;
 mod stream;
 
 pub use still_finish::{
-    mars_isp_still_finish_u16_v1, mars_isp_still_finish_v1, mars_isp_still_finish_v2,
+    mars_isp_still_finish_packed_v1, mars_isp_still_finish_u16_v1, mars_isp_still_finish_v1, mars_isp_still_finish_v2,
     mars_isp_still_finish_v3,
 };
 pub use stream::{call_camera_isp_apply_v1, mars_isp_apply_flipped_v1};
@@ -36,7 +36,7 @@ pub use array::{
 };
 #[cfg(not(target_os = "android"))]
 pub use color::{
-    mars_isp_auto_wb_lift_u16_v1, mars_isp_auto_wb_lift_u16_v2, mars_isp_auto_wb_lift_v1,
+    mars_isp_auto_wb_lift_u8_v1, mars_isp_auto_wb_lift_u16_v1, mars_isp_auto_wb_lift_u16_v2, mars_isp_auto_wb_lift_v1,
     mars_isp_auto_wb_lift_v2, mars_isp_auto_wb_lift_v3, mars_isp_flip_rgb_v1,
     mars_isp_frame_stats_v1, mars_isp_frame_stats_v2, mars_isp_neutralize_clipped_v1,
     mars_isp_neutralize_clipped_v2, mars_isp_srgb_lut_v1,

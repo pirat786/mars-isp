@@ -44,14 +44,16 @@ fn defect_mask(center: __m256, mn: __m256, mx: __m256, abs: __m256, rel: __m256)
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn dpc_row_f32_avx2(
-    r_top: &[f32],
-    r_mid: &[f32],
-    r_bot: &[f32],
-    out_row: &mut [f32],
+unsafe fn dpc_row_avx2<T: Copy + Into<f32>>(
+    r_top: &[T],
+    r_mid: &[T],
+    r_bot: &[T],
+    out_row: &mut [T],
     width: usize,
     abs_thr: f32,
     rel_thr: f32,
+    load: impl Fn(*const T) -> __m256,
+    from_median: impl Fn(f32) -> T,
 ) -> (usize, usize) {
     use core::arch::x86_64::*;
 
@@ -63,15 +65,15 @@ unsafe fn dpc_row_f32_avx2(
 
     while x + 8 <= limit {
         unsafe {
-            let n0 = _mm256_loadu_ps(r_top.as_ptr().add(x - 2));
-            let n1 = _mm256_loadu_ps(r_top.as_ptr().add(x));
-            let n2 = _mm256_loadu_ps(r_top.as_ptr().add(x + 2));
-            let n3 = _mm256_loadu_ps(r_mid.as_ptr().add(x - 2));
-            let center = _mm256_loadu_ps(r_mid.as_ptr().add(x));
-            let n5 = _mm256_loadu_ps(r_mid.as_ptr().add(x + 2));
-            let n6 = _mm256_loadu_ps(r_bot.as_ptr().add(x - 2));
-            let n7 = _mm256_loadu_ps(r_bot.as_ptr().add(x));
-            let n8 = _mm256_loadu_ps(r_bot.as_ptr().add(x + 2));
+            let n0 = load(r_top.as_ptr().add(x - 2));
+            let n1 = load(r_top.as_ptr().add(x));
+            let n2 = load(r_top.as_ptr().add(x + 2));
+            let n3 = load(r_mid.as_ptr().add(x - 2));
+            let center = load(r_mid.as_ptr().add(x));
+            let n5 = load(r_mid.as_ptr().add(x + 2));
+            let n6 = load(r_bot.as_ptr().add(x - 2));
+            let n7 = load(r_bot.as_ptr().add(x));
+            let n8 = load(r_bot.as_ptr().add(x + 2));
 
             let mn01 = _mm256_min_ps(n0, n1);
             let mn23 = _mm256_min_ps(n2, n3);
@@ -88,21 +90,18 @@ unsafe fn dpc_row_f32_avx2(
             let mask = defect_mask(center, mn, mx, abs_v, rel_v);
             let bad = _mm256_movemask_ps(mask);
 
-            if bad == 0 {
-                _mm256_storeu_ps(out_row.as_mut_ptr().add(x), center);
-            } else {
+            out_row[x..x + 8].copy_from_slice(&r_mid[x..x + 8]);
+            if bad != 0 {
                 for k in 0..8 {
                     let xi = x + k;
                     let c = r_mid[xi];
                     if (bad & (1 << k)) != 0 {
-                        out_row[xi] = median9([
+                        out_row[xi] = from_median(median9([
                             r_top[xi - 2], r_top[xi], r_top[xi + 2],
                             r_mid[xi - 2], c,         r_mid[xi + 2],
                             r_bot[xi - 2], r_bot[xi], r_bot[xi + 2],
-                        ]);
+                        ].map(Into::into)));
                         fixed += 1;
-                    } else {
-                        out_row[xi] = c;
                     }
                 }
             }
@@ -275,13 +274,64 @@ fn dpc_rows(
         |r_top, r_mid, r_bot, out_row| {
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
-                return unsafe { dpc_row_f32_avx2(r_top, r_mid, r_bot, out_row, width, abs_thr, rel_thr) };
+                return unsafe {
+                    dpc_row_avx2(r_top, r_mid, r_bot, out_row, width, abs_thr, rel_thr,
+                                 |p| core::arch::x86_64::_mm256_loadu_ps(p), |x| x)
+                };
             }
             let _ = (r_top, r_mid, r_bot, out_row);
             (2, 0)
         },
         |a, b, c, d, e, f, g, h, i| dpc_pixel(a, b, c, d, e, f, g, h, i, abs_thr, rel_thr),
     )
+}
+
+fn dpc_rows_u8(
+    src: &[u8], dst: &mut [u8], start: usize, width: usize, height: usize,
+    abs_thr: f32, rel_thr: f32,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = crate::has_avx2();
+    dpc_rows_impl(
+        src, dst, start, width, height,
+        |top, mid, bot, out| {
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                use core::arch::x86_64::*;
+                // Load exactly eight bytes even at the last interior block.
+                return unsafe {
+                    dpc_row_avx2(top, mid, bot, out, width, abs_thr, rel_thr,
+                        |p| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(p.cast()))),
+                        |x| x as u8)
+                };
+            }
+            let _ = (top, mid, bot, out);
+            (2, 0)
+        },
+        |a, b, c, d, e, f, g, h, i| {
+            let (v, hit) = dpc_pixel_u16(a.into(), b.into(), c.into(), d.into(), e.into(),
+                                          f.into(), g.into(), h.into(), i.into(), abs_thr, rel_thr);
+            (v as u8, hit)
+        },
+    )
+}
+
+/// Correct a Bayer8 plane directly. The median of nine bytes is always a byte.
+/// # Safety
+/// Supply separate width * height byte planes, valid coordinate arrays for
+/// defect_count pairs when present, and an optional writable count.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_dpc_u8_v1(
+    src: *const u8, dst: *mut u8, width: usize, height: usize,
+    white_level: f32, abs_thr_10bit: f32, rel_thr: f32,
+    defect_ys: *const i32, defect_xs: *const i32, defect_count: usize,
+    out_fixed: *mut usize,
+) -> i32 {
+    unsafe {
+        dpc_ffi_common(src, dst, width, height, white_level, abs_thr_10bit, rel_thr,
+                       defect_ys, defect_xs, defect_count, out_fixed,
+                       dpc_rows_u8, f32::from, |x| x as u8)
+    }
 }
 
 fn dpc_rows_u16(

@@ -276,6 +276,11 @@ int mars_isp_dpc_u16_to_f32_v1(
     float white_level, float abs_thr_10bit, float rel_thr,
     const int32_t *defect_ys, const int32_t *defect_xs, size_t defect_count,
     size_t *out_fixed);
+int mars_isp_dpc_u8_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    float white_level, float abs_thr_10bit, float rel_thr,
+    const int32_t *defect_ys, const int32_t *defect_xs, size_t defect_count,
+    size_t *out_fixed);
 int mars_isp_dpc_u16_v1(
     const uint16_t *src, uint16_t *dst, size_t width, size_t height,
     float white_level, float abs_thr_10bit, float rel_thr,
@@ -294,6 +299,12 @@ int mars_isp_bayer8_stream_v1(
     const uint8_t *bayer, uint8_t *dst, size_t width, size_t height,
     size_t pattern, int32_t hflip, int32_t vflip,
     const int16_t matrix[9], const uint8_t wb[3][256], const uint8_t tone[256]);
+int mars_isp_still_finish_packed_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height,
+    const float gains[3], const float matrix[9], int32_t use_ccm,
+    float lift, float white_level, float highlight_threshold,
+    const float shade_params[7], const uint8_t *lut, size_t lut_len, size_t out_bytes,
+    size_t in_bytes, int32_t neutralize, float green_frac);
 int mars_isp_still_finish_u16_v1(
     const uint16_t *src, uint8_t *dst, size_t width, size_t height,
     const float gains[3], const float matrix[9], int32_t use_ccm,
@@ -328,6 +339,10 @@ int mars_isp_auto_wb_lift_u16_v1(
     int32_t use_ccm, float white_level, int32_t compute_wb,
     float ring_lo, float ring_hi, float chroma_max, float target_med,
     float in_out_gains[3], float *out_lift);
+int mars_isp_auto_wb_lift_u8_v1(
+    const uint8_t *rgb, size_t width, size_t height, const float matrix[9],
+    int32_t use_ccm, float white_level, int32_t compute_wb,
+    const MarsIspAutoWbConfig *cfg, float in_out_gains[3], float *out_lift);
 int mars_isp_auto_wb_lift_u16_v2(
     const uint16_t *rgb, size_t width, size_t height, const float matrix[9],
     int32_t use_ccm, float white_level, int32_t compute_wb,

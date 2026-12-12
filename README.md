@@ -74,6 +74,12 @@ print(camera.timings)
 
 Use one config per concurrent camera. `with cfg.active():` applies only native overrides on the current thread and workers for synchronous calls. Avoid awaiting inside that scope. `cfg.pipeline()` captures ISP settings at that moment. Call `cfg.run()` for live settings and timings. `reuse_buffers=True` allows subsequent calls to overwrite previous output. Copy frames before retaining them. `threads=0` inherits the global limit. `scalar` disables the library's AVX2 dispatch on x86-64. NEON, compiler vectorization and FFT dispatch are independent.
 
+### Packed Bayer and RGB paths
+
+`cfg.runtime.fuse_color` defaults to true. RGB8 white balance reads bytes directly. Rust widens one row per worker for color finishing and optionally neutralizes clipped pixels before shading. The correction retains float precision until the output LUT. A linear hook keeps the full float32 image. Set `cfg.runtime.fuse_color = False` for a color-stage comparison. The existing direct RGB16 path stays active when neutralization is off.
+
+Bayer8 defect correction can write bytes directly when it is the last RAW operation at an 8-bit white level. Direct calls can request `mars.correct_defect_pixels(raw, 255, keep_u8=True)`. Older libraries fall back to float32. Reusable workspaces alternate the two output buffers during postprocessing. Copy any results you need before processing the next frame.
+
 ### Local filters and scratch memory
 
 Bayer radius 1–8 counts samples of the same CFA phase, separated by two pixels. The default 2 gives a 5×5 window per phase. Sharpening radius 1–64 counts RGB pixels. The default 1 gives a 3×3 box. The detail threshold is a fraction of full scale, independent of 3×3 spike suppression. Set `spike_thresh=0` to disable spike suppression.
@@ -336,6 +342,24 @@ print(camera.timings)
 - `cfg.pipeline()` создаёт снимок ISP. Для живых изменений используйте `cfg.run`. `cfg.timings` содержит миллисекунды последнего вызова. Объединённые операции измеряются вместе. `cfg.configure` задаёт аргументы одноимённого `cfg.call`. Явные аргументы имеют приоритет.
 - Для каждой параллельной камеры создайте отдельный экземпляр. Блок `with cfg.active():` применяет нативные настройки к текущему потоку и его рабочим потокам. Внутри используйте синхронные вызовы без `await`. При `cfg.runtime.reuse_buffers = True` копируйте сохраняемые кадры до следующего запуска.
 - `threads=0` наследует глобальный лимит. Режим `scalar` выключает выбор AVX2 библиотекой на x86-64. На NEON, автовекторизацию и внутреннюю реализацию FFT он не влияет.
+
+### Объединение цветовых операций
+
+```python
+cfg = mars.Config().set_bit_depth(10)
+cfg.runtime.fuse_color = True
+cfg.runtime.reuse_buffers = True
+cfg.runtime.timings = True
+cfg.isp.do_neutralize_clipped = True
+cfg.isp.green_clip_frac = 0.98
+rgb = cfg.run(raw)
+print(cfg.timings)
+```
+
+- По умолчанию Rust читает RGB8 для AWB напрямую. Для RGB8 и при коррекции пересветов RGB16 каждому рабочему потоку достаточно одной строки float32. Коррекция выполняется перед радиальной поправкой, балансом белого, CCM и LUT без промежуточного округления. В таймерах она входит в `neutralize+finish`.
+- Для сравнения цветовых этапов установите `cfg.runtime.fuse_color = False`. Пользовательский обработчик `linear_hook` всегда получает целый кадр float32. Для RGB16 без коррекции пересветов сохранён прежний прямой путь. При отсутствии новых символов библиотека использует прежние операции.
+- Если DPC завершает RAW-обработку Bayer8 с уровнем белого до 255.5, результат записывается сразу в uint8. Для отдельного вызова используйте `mars.correct_defect_pixels(raw, 255, keep_u8=True)`. Со старой DLL возможен возврат float32.
+- При повторном использовании памяти постобработка чередует два буфера. Скопируйте кадр перед следующим вызовом, если его нужно сохранить. [Сравнение времени и пиковой памяти](BENCHMARKS.md).
 
 ### Радиусы фильтров и память
 

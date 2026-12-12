@@ -79,7 +79,7 @@ pub use raw::{
 #[cfg(not(target_os = "android"))]
 pub use bayer::{mars_isp_demosaic_ahd_v1, mars_isp_demosaic_rcd_v1};
 #[allow(unused_imports)]
-pub use bayer::{mars_isp_dpc_u16_to_f32_v1, mars_isp_dpc_u16_v1};
+pub use bayer::{mars_isp_dpc_u8_v1, mars_isp_dpc_u16_to_f32_v1, mars_isp_dpc_u16_v1};
 
 /// Return the native library ABI version (currently 4).
 #[unsafe(no_mangle)]
@@ -404,13 +404,13 @@ pub(crate) use pool::{
 
 mod isp;
 pub use isp::{
-    call_camera_isp_apply_v1, mars_isp_apply_flipped_v1, mars_isp_still_finish_u16_v1,
+    call_camera_isp_apply_v1, mars_isp_apply_flipped_v1, mars_isp_still_finish_packed_v1, mars_isp_still_finish_u16_v1,
     mars_isp_still_finish_v1, mars_isp_still_finish_v2, mars_isp_still_finish_v3,
 };
 #[cfg(not(target_os = "android"))]
 pub use isp::{
     mars_isp_absdiff_v1, mars_isp_add_weighted_v1, mars_isp_apply_lut_v1,
-    mars_isp_auto_wb_lift_u16_v1, mars_isp_auto_wb_lift_u16_v2, mars_isp_auto_wb_lift_v1,
+    mars_isp_auto_wb_lift_u8_v1, mars_isp_auto_wb_lift_u16_v1, mars_isp_auto_wb_lift_u16_v2, mars_isp_auto_wb_lift_v1,
     mars_isp_auto_wb_lift_v2, mars_isp_auto_wb_lift_v3, mars_isp_autocontrast_v1,
     mars_isp_convert_v1, mars_isp_equalize_v1, mars_isp_flip_rgb_v1, mars_isp_frame_stats_v1,
     mars_isp_frame_stats_v2, mars_isp_histogram_v1, mars_isp_invert_v1,

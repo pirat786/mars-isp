@@ -11,6 +11,19 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_packed_color_without_numpy(self):
+        import random
+        raw = mars.Image.from_buffer(bytearray(random.Random(9).randbytes(65 * 83)), 83, 65)
+        cfg = mars.Config().set_bit_depth(8)
+        cfg.isp.do_neutralize_clipped = True
+        cfg.runtime.timings = True
+        cfg.runtime.reuse_buffers = True
+        result = bytes(cfg.run(raw).buffer)
+        self.assertIn("neutralize+finish", cfg.timings)
+        cfg.runtime.fuse_color = False
+        self.assertEqual(bytes(cfg.run(raw).buffer), result)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_config_without_optional_packages(self):
         raw = mars.Image.from_buffer(bytearray(64 * 64 * 2), 64, 64, dtype="uint16")
         cfg = mars.Config.from_dict(mars.Config().to_dict())

@@ -400,6 +400,29 @@ pub unsafe extern "C" fn mars_isp_auto_wb_lift_v2(
     }
 }
 
+/// Estimate WB and lift directly on packed RGB8 samples.
+/// # Safety
+/// Same contracts as the u16 version, with width * height * 3 readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_auto_wb_lift_u8_v1(
+    rgb: *const u8,
+    width: usize,
+    height: usize,
+    matrix: *const [f32; 9],
+    use_ccm: i32,
+    white_level: f32,
+    compute_wb: i32,
+    cfg: *const AutoWbConfig,
+    in_out_gains: *mut [f32; 3],
+    out_lift: *mut f32,
+) -> i32 {
+    unsafe {
+        auto_wb_lift_ffi(
+            rgb, f32::from, width, height, matrix, use_ccm, white_level, compute_wb, cfg, in_out_gains, out_lift,
+        )
+    }
+}
+
 /// Zero-alloc `uint16` version of `mars_isp_auto_wb_lift_v3`.
 ///
 /// # Safety
@@ -665,15 +688,7 @@ pub unsafe extern "C" fn mars_isp_neutralize_clipped_v2(
     let Some(samples) = pixels.checked_mul(3) else {
         return -1;
     };
-    let g = unsafe { *gains };
-    let g0 = g[0].max(1e-3);
-    let g1 = g[1].max(1e-3);
-    let g2 = g[2].max(1e-3);
-    let inv0 = 1.0 / g0;
-    let inv1 = 1.0 / g1;
-    let inv2 = 1.0 / g2;
-    let gf = if green_frac.is_finite() && green_frac > 0.0 { green_frac } else { 0.98 };
-    let green_thr = gf * white_level;
+    let clip = super::still_finish::Clip::new(unsafe { *gains }, white_level, green_frac);
     let row_elems = width * 3;
 
     fn run_typed<T: Copy + Send + Sync>(
@@ -681,29 +696,15 @@ pub unsafe extern "C" fn mars_isp_neutralize_clipped_v2(
         height: usize,
         pixels: usize,
         row_elems: usize,
-        white_level: f32,
-        green_thr: f32,
-        g: [f32; 3],
-        inv: [f32; 3],
+        clip: super::still_finish::Clip,
         to_f32: impl Fn(T) -> f32 + Sync,
         from_f32: impl Fn(f32) -> T + Sync,
     ) {
         parallel_rows_mut(buf, row_elems, height, pixels, 131_072, |_, chunk| {
             for px in chunk.as_chunks_mut::<3>().0 {
-                let r = to_f32(px[0]);
-                let gr = to_f32(px[1]);
-                let b = to_f32(px[2]);
-                if gr < green_thr {
-                    continue;
-                }
-                let wr = r * g[0];
-                let wg = gr * g[1];
-                let wb = b * g[2];
-                let top = wr.max(wg).max(wb);
-                if top >= white_level {
-                    px[0] = from_f32(top * inv[0]);
-                    px[1] = from_f32(top * inv[1]);
-                    px[2] = from_f32(top * inv[2]);
+                let values = [to_f32(px[0]), to_f32(px[1]), to_f32(px[2])];
+                if let Some(neutral) = clip.correct(values) {
+                    *px = neutral.map(&from_f32);
                 }
             }
         });
@@ -713,8 +714,7 @@ pub unsafe extern "C" fn mars_isp_neutralize_clipped_v2(
         2 => {
             let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb.cast::<u16>(), samples) }) else { return -1; };
             run_typed(
-                buf, height, pixels, row_elems, white_level, green_thr,
-                [g0, g1, g2], [inv0, inv1, inv2],
+                buf, height, pixels, row_elems, clip,
                 f32::from,
                 |v| (v + 0.5).clamp(0.0, 65535.0) as u16,
             );
@@ -723,8 +723,7 @@ pub unsafe extern "C" fn mars_isp_neutralize_clipped_v2(
         4 => {
             let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb.cast::<f32>(), samples) }) else { return -1; };
             run_typed(
-                buf, height, pixels, row_elems, white_level, green_thr,
-                [g0, g1, g2], [inv0, inv1, inv2],
+                buf, height, pixels, row_elems, clip,
                 |v| v,
                 |v| v,
             );
@@ -867,6 +866,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_finish_matches_unrounded_neutralization() {
+        let gains = [1.73, 1.0, 0.81];
+        let matrix = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        let src: [u8; 51] = core::array::from_fn(|i| (i * 43 + 97) as u8);
+        let mut floats = src.map(f32::from);
+        let lut: [u8; 256] = core::array::from_fn(|i| i as u8);
+        let mut actual = [0; 51];
+        let mut expected = [0; 51];
+        unsafe {
+            assert_eq!(mars_isp_neutralize_clipped_v2(floats.as_mut_ptr().cast(), 17, 1, 255.,
+                                                       &gains, 0.5, 4), 0);
+            assert_eq!(crate::mars_isp_still_finish_v3(floats.as_ptr(), expected.as_mut_ptr(),
+                17, 1, &gains, &matrix, 1, 0.6, 255., 0.7, core::ptr::null(), lut.as_ptr(), 256, 1), 0);
+            assert_eq!(crate::mars_isp_still_finish_packed_v1(src.as_ptr(), actual.as_mut_ptr(),
+                17, 1, &gains, &matrix, 1, 0.6, 255., 0.7, core::ptr::null(), lut.as_ptr(), 256, 1, 1, 1, 0.5), 0);
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]

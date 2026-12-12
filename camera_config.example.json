@@ -9,7 +9,8 @@
       "memory_limit_mb": 512,
       "block_size": 4096,
       "reuse_buffers": false,
-      "timings": true
+      "timings": true,
+      "fuse_color": true
     },
     "isp": {
       "pattern": "RGGB",
@@ -172,7 +173,8 @@
           "memory_limit_mb": 512,
           "block_size": 4096,
           "reuse_buffers": false,
-          "timings": true
+          "timings": true,
+          "fuse_color": true
         },
         "isp": {
           "pattern": "RGGB",
@@ -335,7 +337,8 @@
           "memory_limit_mb": 0,
           "block_size": 4096,
           "reuse_buffers": false,
-          "timings": false
+          "timings": false,
+          "fuse_color": true
         },
         "isp": {
           "pattern": "RGGB",

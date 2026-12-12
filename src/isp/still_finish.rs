@@ -448,9 +448,71 @@ unsafe fn finish_still_v3_row_neon<L: FinishOutput>(
     )
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Clip {
+    gains: [f32; 3],
+    inv: [f32; 3],
+    white: f32,
+    green: f32,
+}
+
+impl Clip {
+    pub(super) fn new(gains: [f32; 3], white: f32, frac: f32) -> Self {
+        let gains = gains.map(|g| g.max(1e-3));
+        let frac = if frac.is_finite() && frac > 0.0 { frac } else { 0.98 };
+        Self { gains, inv: gains.map(|g| 1.0 / g), white, green: frac * white }
+    }
+
+    #[inline]
+    pub(super) fn correct(&self, [r, g, b]: [f32; 3]) -> Option<[f32; 3]> {
+        if g < self.green { return None; }
+        let top = (r * self.gains[0]).max(g * self.gains[1]).max(b * self.gains[2]);
+        (top >= self.white).then(|| self.inv.map(|v| top * v))
+    }
+}
+
+// Float callers borrow the original row. Integer callers widen only one row
+// per worker, preserving fractional and over-range values until color finishing.
+trait FinishSource: Copy + Send + Sync {
+    fn prepare<'a>(row: &'a [Self], scratch: &'a mut Vec<f32>, clip: Option<Clip>) -> &'a [f32];
+}
+
+impl FinishSource for f32 {
+    fn prepare<'a>(row: &'a [Self], _: &'a mut Vec<f32>, _: Option<Clip>) -> &'a [f32] {
+        row
+    }
+}
+
+fn widen<'a, T: Copy + Into<f32>>(row: &[T], scratch: &'a mut Vec<f32>, clip: Option<Clip>) -> &'a [f32] {
+    scratch.resize(row.len(), 0.0);
+    if let Some(clip) = clip {
+        for (src, dst) in row.as_chunks::<3>().0.iter().zip(scratch.as_chunks_mut::<3>().0) {
+            let px = src.map(Into::into);
+            *dst = clip.correct(px).unwrap_or(px);
+        }
+    } else {
+        for (dst, &src) in scratch.iter_mut().zip(row) {
+            *dst = src.into();
+        }
+    }
+    scratch
+}
+
+impl FinishSource for u8 {
+    fn prepare<'a>(row: &[Self], scratch: &'a mut Vec<f32>, clip: Option<Clip>) -> &'a [f32] {
+        widen(row, scratch, clip)
+    }
+}
+
+impl FinishSource for u16 {
+    fn prepare<'a>(row: &[Self], scratch: &'a mut Vec<f32>, clip: Option<Clip>) -> &'a [f32] {
+        widen(row, scratch, clip)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn finish_still_v3_typed<L: FinishOutput>(
-    src_slice: &[f32],
+fn finish_still_v3_typed<S: FinishSource, L: FinishOutput>(
+    src_slice: &[S],
     dst_slice: &mut [L],
     lut_slice: &[L],
     width: usize,
@@ -463,6 +525,7 @@ fn finish_still_v3_typed<L: FinishOutput>(
     white_level: f32,
     hi_thr: f32,
     max_idx: f32,
+    clip: Option<Clip>,
 ) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     let invalid = AtomicBool::new(false);
@@ -471,7 +534,8 @@ fn finish_still_v3_typed<L: FinishOutput>(
     #[allow(unused_variables)]
     let use_avx2 = crate::has_avx2();
 
-    let run_rows = |y0: usize, s_chunk: &[f32], d_chunk: &mut [L]| {
+    let run_rows = |y0: usize, s_chunk: &[S], d_chunk: &mut [L]| {
+        let mut scratch = Vec::new();
         let cy = sh.map_or(0.0, |p| p[1]);
         let shade_params = sh.map(|[cx, _cy, edge, start, slope, ref_r, boost]| {
             let ref_scale = if ref_r > start && boost > 1.0 { 1.0 + (ref_r - start) / slope } else { 1.0 };
@@ -479,6 +543,7 @@ fn finish_still_v3_typed<L: FinishOutput>(
             (cx, edge, start, 1.0 / slope, ref_scale, max_gain)
         });
         for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
+            let sr = S::prepare(sr, &mut scratch, clip);
             // Check float input while this row is hot, only for the linear API.
             if L::linear(dr).is_some() && !sr.iter().all(|v| v.is_finite()) {
                 invalid.store(true, Ordering::Relaxed);
@@ -622,6 +687,44 @@ unsafe fn still_finish_dispatch<S: Copy>(
     }
 }
 
+/// Packed RGB to sRGB with optional highlight neutralization before shading.
+/// # Safety
+/// The disjoint src and dst buffers hold width * height * 3 samples of the
+/// indicated sizes. Matrix, gains, optional shade and LUT follow v3.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_still_finish_packed_v1(
+    src: *const u8, dst: *mut u8, width: usize, height: usize,
+    gains: *const [f32; 3], matrix: *const [f32; 9], use_ccm: i32,
+    lift: f32, white: f32, threshold: f32, shade: *const [f32; 7],
+    lut: *const u8, lut_len: usize, out_bytes: usize,
+    in_bytes: usize, neutralize: i32, green_frac: f32,
+) -> i32 {
+    if !matches!(neutralize, 0 | 1) { return -1; }
+    macro_rules! dispatch {
+        ($sample:ty) => {{
+            unsafe {
+                still_finish_dispatch(
+                    src.cast::<$sample>(), dst, width, height, gains, matrix, use_ccm, lift,
+                    white, threshold, shade, lut, lut_len, out_bytes,
+                    |s, d, l, sh, g, m, ccm, hi, max_i| {
+                        let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
+                        finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white, hi, max_i, clip);
+                    },
+                    |s, d, l, sh, g, m, ccm, hi, max_i| {
+                        let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
+                        finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white, hi, max_i, clip);
+                    },
+                )
+            }
+        }};
+    }
+    match in_bytes {
+        1 => dispatch!(u8),
+        2 => dispatch!(u16),
+        _ => -1,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mars_isp_still_finish_v3(
     src: *const f32,
@@ -644,10 +747,10 @@ pub unsafe extern "C" fn mars_isp_still_finish_v3(
             src, dst, width, height, gains, matrix, use_ccm, lift, white_level,
             highlight_threshold, shade_params, lut, lut_len, out_bytes,
             |s, d, l, sh, g, m, ccm, hi, max_i| {
-                finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i);
+                finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i, None);
             },
             |s, d, l, sh, g, m, ccm, hi, max_i| {
-                finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i);
+                finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i, None);
             },
         )
     }
@@ -897,7 +1000,7 @@ pub unsafe extern "C" fn mars_isp_linear_rgb_v1(
         4 => {
             let Some(s) = (unsafe { ffi_slice(src.cast::<f32>(), len) }) else { return -1 };
             if !finish_still_v3_typed(s, d, &[], width, height, None, g, m, on,
-                                      exposure, white, threshold, 0.0) {
+                                      exposure, white, threshold, 0.0, None) {
                 return -2;
             }
         }

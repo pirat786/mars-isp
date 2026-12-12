@@ -143,16 +143,24 @@ def correct_defect_pixels(
     abs_thr_10bit: float = 12.0,
     rel_thr: float = 0.30,
     keep_u16: bool = False,
+    keep_u8: bool = False,
     out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int] | None:
-    """Correct hot/cold and static defect pixels on a 2D Bayer plane, returning (array, n_fixed) or None."""
+    """Correct defects and return (array, n_fixed) or None.
+
+    keep_u8 requests a byte result for Bayer8. Older native builds fall back to float32.
+    """
     buffers = storage(plane)
 
     if plane is None or getattr(plane, "ndim", 0) != 2:
         return None
     use_u16_out = plane.dtype == buffers.uint16 and (keep_u16 or (out is not None and out.dtype == buffers.uint16))
     use_u16_in = plane.dtype == buffers.uint16
-    if use_u16_out:
+    use_u8 = keep_u8 and plane.dtype == buffers.uint8
+    if use_u8:
+        fn_name = "mars_isp_dpc_u8_v1"
+        target_dtype = buffers.dtype("uint8")
+    elif use_u16_out:
         fn_name = "mars_isp_dpc_u16_v1"
         target_dtype = buffers.dtype("uint16")
     elif use_u16_in:
@@ -165,8 +173,9 @@ def correct_defect_pixels(
         fn_name,
         (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_FLOAT, _C_PTR, _C_PTR, _C_SIZE, ctypes.POINTER(_C_SIZE)),
     )
-    if native is None and use_u16_out:
-        fn_name = "mars_isp_dpc_u16_to_f32_v1"
+    if native is None and (use_u16_out or use_u8):
+        fn_name = "mars_isp_dpc_u16_to_f32_v1" if use_u16_out else "mars_isp_dpc_v1"
+        use_u8 = False
         target_dtype = buffers.dtype("float32")
         native = _isp_function(
             fn_name,
@@ -174,7 +183,8 @@ def correct_defect_pixels(
         )
     if native is None:
         return None
-    src = buffers.require(plane, dtype=buffers.uint16 if use_u16_in else buffers.float32, requirements=["C", "A"])
+    source_dtype = buffers.uint8 if use_u8 else (buffers.uint16 if use_u16_in else buffers.float32)
+    src = buffers.require(plane, dtype=source_dtype, requirements=["C", "A"])
     h, w = src.shape
     if h == 0 or w == 0:
         return src.copy(), 0

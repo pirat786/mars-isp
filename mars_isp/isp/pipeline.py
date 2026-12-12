@@ -11,6 +11,7 @@ from time import perf_counter_ns
 from mars_isp._buffers import storage
 from mars_isp.image import Image, _Buffer, _DType
 from mars_isp import ops
+from mars_isp.ops.color import _packed_finish
 
 _IDENTITY_CCM = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
@@ -46,21 +47,15 @@ def _step_hotpix(work, pipe: IspPipeline, _wl: float):
     return res if res is not None else work
 
 
-def _step_dpc(work, pipe: IspPipeline, wl: float, ws: IspWorkspace | None = None):
+def _step_dpc(work, pipe: IspPipeline, wl: float, ws: IspWorkspace | None = None, *, keep_u8=False):
     buffers = storage(work)
-
-    if work.dtype == buffers.dtype("uint16"):
-        buf = ws.get_raw(work.shape, work.dtype) if ws is not None else None
-        res = ops.correct_defect_pixels(
-            work, wl, pipe.defect_map,
-            abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
-            keep_u16=True, out=buf,
-        )
-    else:
-        res = ops.correct_defect_pixels(
-            work, wl, pipe.defect_map,
-            abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
-        )
+    direct = work.dtype == buffers.dtype("uint16") or (keep_u8 and work.dtype == buffers.dtype("uint8"))
+    buf = ws.get_raw(work.shape, work.dtype) if direct and ws is not None else None
+    res = ops.correct_defect_pixels(
+        work, wl, pipe.defect_map,
+        abs_thr_10bit=float(pipe.dpc_abs_thr), rel_thr=float(pipe.dpc_rel_thr),
+        keep_u16=True, keep_u8=keep_u8, out=buf,
+    )
     return res[0] if res is not None else work
 
 
@@ -89,7 +84,7 @@ def _step_black_level(work, pipe: IspPipeline, wl: float):
 
 def _get_post_buf(ws: IspWorkspace | None, out):
     buf = ws.get_post(out.shape, out.dtype) if ws is not None else None
-    return None if buf is out else buf
+    return ws.get_out(out.shape, out.dtype) if buf is out else buf
 
 
 def _step_chroma_nr(out, pipe: IspPipeline, ws: IspWorkspace | None = None):
@@ -300,6 +295,7 @@ class IspPipeline:
     sharpen_threshold: float = 0.0
     tile_size: int = 0
     memory_limit_mb: int = 0
+    fuse_color: bool = True
 
     def _exposure_factor(self) -> float:
         ev = float(self.exposure_ev)
@@ -389,9 +385,12 @@ class IspPipeline:
         work = buffers.ascontiguousarray(raw)
         wl = float(white_level)
 
-        for step in self.raw_steps:
+        for index, step in enumerate(self.raw_steps):
             if step == "dpc":
-                work = _step_dpc(work, self, wl, workspace)
+                # Preserve float intermediates expected by subsequent RAW operations.
+                final_u8 = (index + 1 == len(self.raw_steps) and wl <= 255.5
+                            and (self.black_level_pct <= 0 or "black_level" in self.raw_steps))
+                work = _step_dpc(work, self, wl, workspace, keep_u8=final_u8)
             else:
                 work = RAW_STEPS[step](work, self, wl)
             if timings is not None:
@@ -418,6 +417,7 @@ class IspPipeline:
         if rgb is None:
             raise RuntimeError(f"mars_isp.demosaic unavailable for method={self.demosaic!r}")
 
+        del work, work_dem, dem_buf
         if self.raw_only:
             out_dtype = buffers.uint16 if self.out16 else buffers.uint8
             table = _raw_table(_DType(str(rgb.dtype)), _DType("uint16" if self.out16 else "uint8"), wl)
@@ -427,12 +427,13 @@ class IspPipeline:
             out = ops.apply_lut(rgb, table, out=dest, strict=True)
             if timings is not None:
                 mark("raw_lut")
+            del rgb
             if self.ring_mask is not None and "mask_ring" in self.post_steps:
                 out = _step_mask_ring(out, self)
                 if timings is not None:
                     mark("post.mask_ring")
             if "flip" in self.post_steps:
-                out = _step_flip(out, self)
+                out = _step_flip(out, self, workspace)
                 if timings is not None:
                     mark("post.flip")
             return out
@@ -453,13 +454,17 @@ class IspPipeline:
         else:
             gains_in = None
 
-        if rgb.dtype == buffers.dtype("uint16") and self.linear_hook is None and not self.do_neutralize_clipped:
+        direct_u16 = rgb.dtype == buffers.dtype("uint16") and not self.do_neutralize_clipped
+        packed = (self.linear_hook is None and not direct_u16 and self.fuse_color
+                  and _packed_finish() is not None)
+        if packed or (direct_u16 and self.linear_hook is None):
             rgb_in = rgb
         else:
             rgb_in = buffers.ascontiguousarray(rgb, dtype=buffers.float32)
             if self.linear_hook is not None:
                 rgb_in = buffers.ascontiguousarray(self.linear_hook(rgb_in), dtype=buffers.float32)
 
+        del rgb
         wb_lift = ops.auto_wb_lift(
             rgb_in, ccm_arr, wl,
             use_ccm=self.use_ccm, gains=gains_in,
@@ -476,7 +481,8 @@ class IspPipeline:
         if timings is not None:
             mark("awb_lift")
 
-        if self.do_neutralize_clipped:
+        fused_clip = packed and self.do_neutralize_clipped
+        if self.do_neutralize_clipped and not fused_clip:
             ops.neutralize_clipped(rgb_in, wl, gains, green_frac=float(self.green_clip_frac))
             if timings is not None:
                 mark("neutralize")
@@ -493,11 +499,13 @@ class IspPipeline:
             rgb_in, gains, ccm_arr, lift_val, lut=lut, white_level=wl,
             use_ccm=self.use_ccm, highlight_threshold=float(self.highlight_threshold),
             shade=self.shade, out=out_buf,
+            green_clip_frac=self.green_clip_frac if fused_clip else None,
         )
+        del rgb_in, out_buf
         if out is None:
             raise RuntimeError("mars_isp.finish_still_rgb unavailable")
         if timings is not None:
-            mark("finish")
+            mark("neutralize+finish" if fused_clip else "finish")
 
         if self.post_hook is not None:
             out = buffers.ascontiguousarray(self.post_hook(out))
@@ -507,9 +515,7 @@ class IspPipeline:
         while idx < len(steps):
             step = steps[idx]
             if step == "chroma_nr" and idx + 1 < len(steps) and steps[idx + 1] == "defringe":
-                post_buf = workspace.get_post(out.shape, out.dtype) if workspace is not None else None
-                if post_buf is not None and post_buf is out:
-                    post_buf = None
+                post_buf = _get_post_buf(workspace, out)
                 kw = dict(self.defringe_params) if self.defringe_params else {}
                 fused = ops.denoise_chroma_defringe(
                     out,

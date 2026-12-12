@@ -224,7 +224,7 @@ mod rcd;
 pub use hq::{mars_isp_demosaic_ahd_v1, mars_isp_demosaic_rcd_v1};
 
 #[allow(unused_imports)]
-pub use dpc::{mars_isp_dpc_u16_to_f32_v1, mars_isp_dpc_u16_v1, mars_isp_dpc_v1};
+pub use dpc::{mars_isp_dpc_u8_v1, mars_isp_dpc_u16_to_f32_v1, mars_isp_dpc_u16_v1, mars_isp_dpc_v1};
 #[allow(unused_imports)]
 pub use ea_demosaic::mars_isp_demosaic_v1;
 pub(crate) use ea_demosaic::demosaic_u8_single_row;

@@ -26,6 +26,7 @@
 | `runtime.block_size` | `4096` | 64 | 1048576 | — |
 | `runtime.reuse_buffers` | `False` | — | — | — |
 | `runtime.timings` | `False` | — | — | — |
+| `runtime.fuse_color` | `True` | — | — | — |
 | `isp.pattern` | `RGGB` | — | — | RGGB, GRBG, GBRG, BGGR |
 | `isp.white_level` | `1023.0` | 1 | 65535 | — |
 | `isp.raw_steps` | `('dpc',)` | — | — | hotpix, dpc, bayer_nr, lsc_mesh, black_level |
@@ -125,6 +126,8 @@
 | `quality.duplicate_mae` | `0.0` | 0 | 255 | — |
 | `quality.lookback` | `1` | 0 | 2147483647 | — |
 
+`runtime.fuse_color` разрешает построчное преобразование RGB8 и объединение коррекции пересветов с цветовой обработкой. `linear_hook` сохраняет полный буфер float32. Прямой путь DPC для Bayer8 включается независимо, когда DPC завершает RAW-этап и уровень белого не выше 255.5.
+
 Псевдонимы не дублируются в JSON. `runtime.auto_threads = True` устанавливает `runtime.threads = 0` с наследованием глобальной настройки. Значение `False` сохраняет явный лимит либо выбирает один поток. Старое имя `isp.bayer_nr_strength` читается и записывается через `isp.denoise.strength`.
 
 `runtime.tile_size` задаёт максимальную высоту полосы в строках. `runtime.memory_limit_mb` задаёт бюджет временных буферов одного вызова в МиБ. Оба ограничения действуют только для `denoise_bayer` и `sharpen_y` в `cfg.run` и `cfg.call`. Ноль отключает соответствующее ограничение. Для прямого вызова задайте те же аргументы функции.
@@ -167,7 +170,7 @@
 | `copy_contiguous`, `ops.copy_contiguous` | `src`, `out=None` |
 | `copy_masked`, `cv.copy_masked`, `ops.copy_masked` | `src`, `mask`, `dst`, `strict=False` |
 | `copy_stream_plane` | `plane` |
-| `correct_defect_pixels`, `ops.correct_defect_pixels` | `plane`, `white_level`, `defect_map=None`, `abs_thr_10bit=12.0`, `rel_thr=0.3`, `keep_u16=False`, `out=None` |
+| `correct_defect_pixels`, `ops.correct_defect_pixels` | `plane`, `white_level`, `defect_map=None`, `abs_thr_10bit=12.0`, `rel_thr=0.3`, `keep_u16=False`, `keep_u8=False`, `out=None` |
 | `count_nonzero`, `ops.count_nonzero` | `src`, `**options` |
 | `crop`, `ops.crop` | `src`, `x0`, `y0`, `width`, `height`, `out=None`, `strict=False` |
 | `crop_roi` | `frame`, `roi`, `min_side=128` |
@@ -193,7 +196,7 @@
 | `estimate_cfa_black`, `ops.estimate_cfa_black` | `raw`, `pattern='RGGB'`, `white_level=1023.0`, `max_dn8=20.0`, `skip_dn8=1.0`, `rim_frac=0.9`, `hi_rim_frac=0.15`, `hi_fb_frac=0.08`, `percentile=0.05` |
 | `extract_jpeg_roi_tag` | `jpeg` |
 | `filter2d`, `cv.filter2d`, `ops.filter2d` | `src`, `kernel`, `out=None`, `strict=False` |
-| `finish_still_rgb`, `ops.finish_still_rgb` | `rgb`, `gains`, `matrix`, `lift`, `lut=None`, `white_level=255.0`, `use_ccm=True`, `highlight_threshold=0.7`, `gamma=1.0`, `shoulder=0.0`, `shade=None`, `out=None` |
+| `finish_still_rgb`, `ops.finish_still_rgb` | `rgb`, `gains`, `matrix`, `lift`, `lut=None`, `white_level=255.0`, `use_ccm=True`, `highlight_threshold=0.7`, `gamma=1.0`, `shoulder=0.0`, `shade=None`, `green_clip_frac=None`, `out=None` |
 | `flip`, `ops.flip` | `src`, `hflip=False`, `vflip=False`, `out=None`, `strict=False` |
 | `flip_rgb`, `ops.flip_rgb` | `frame`, `hflip=False`, `vflip=False`, `out=None` |
 | `flip_roi_norm` | `roi`, `hflip=False`, `vflip=False` |
