@@ -782,8 +782,35 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
     ) else {
         return -1;
     };
-    let planes = super::chroma_denoise::compute_chroma_planes(s, width, height, strength_nr, 1.0, 128.0, nr_config);
+    fused_chroma_u8(Some(s), d, width, height, strength_nr, nr_config, strength_df, df_config)
+}
+
+/// Process a private RGB8 output in place. No concurrent reads from another band's writes.
+/// # Safety
+/// Supply width*height*3 writable bytes and valid optional configuration pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_chroma_defringe_inplace_v1(
+    dst: *mut u8, width: usize, height: usize, strength_nr: usize,
+    nr_cfg: *const super::chroma_denoise::ChromaDenoiseConfig,
+    strength_df: f32, df_cfg: *const DefringeConfig,
+) -> i32 {
+    if strength_nr == 0 || !strength_df.is_finite() || strength_df <= 0.0 { return -1; }
+    let Some(samples) = crate::checked_samples(width, height, 3) else { return -1 };
+    let Some(d) = (unsafe { crate::ffi_slice_mut(dst, samples) }) else { return -1 };
+    let nr = unsafe { nr_cfg.as_ref() }.copied().unwrap_or_default().sanitize();
+    let df = unsafe { df_cfg.as_ref() }.copied().unwrap_or_default().sanitize();
+    fused_chroma_u8(None, d, width, height, strength_nr, nr, strength_df, df)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fused_chroma_u8(
+    src: Option<&[u8]>, d: &mut [u8], width: usize, height: usize, strength_nr: usize,
+    nr_config: super::chroma_denoise::ChromaDenoiseConfig, strength_df: f32, df_config: DefringeConfig,
+) -> i32 {
+    let pixels = width * height;
+    let planes = super::chroma_denoise::compute_chroma_planes(src.unwrap_or(d), width, height, strength_nr, 1.0, 128.0, nr_config);
     if strength_df <= 0.0 {
+        let Some(s) = src else { return -1 };
         let stride = width * 3;
         let use_avx2 = crate::has_avx2();
         crate::parallel_rows_mut(d, stride, height, pixels, 131_072, |y_start, dst_chunk| {
@@ -805,6 +832,17 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
     let max_bw = (DEFRINGE_TILE_W + 2 * pad).min(width);
     let sub_h = DEFRINGE_BAND_ROWS;
     let use_avx2 = crate::has_avx2();
+
+    // With no separate source, snapshot only the rows crossing band boundaries.
+    // Within each band the rolling overlap already contains every overwritten row.
+    let halos: Vec<_> = if src.is_none() {
+        (1..num_bands).map(|i| {
+            let seam = i * band_rows;
+            d[(seam - pad) * stride..(seam + pad).min(height) * stride].to_vec()
+        }).collect()
+    } else {
+        Vec::new()
+    };
 
     let run_band = |b_idx: usize, chunk: &mut [u8]| {
         let y0 = b_idx * band_rows;
@@ -842,9 +880,19 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
 
             for y in fill_from..sub_b {
                 let l_off = (y - sub_a) * stride;
+                let (input, offset): (&[u8], usize) = if let Some(s) = src {
+                    (s, y)
+                } else if y < y0 {
+                    (&halos[b_idx - 1], y + pad - y0)
+                } else if y >= y1 {
+                    (&halos[b_idx], y + pad - y1)
+                } else {
+                    debug_assert!(y >= abs_sy0);
+                    (chunk, y - y0)
+                };
                 super::chroma_denoise::apply_chroma_row(
                     &planes,
-                    &s[y * stride..(y + 1) * stride],
+                    &input[offset * stride..(offset + 1) * stride],
                     &mut local_src[l_off..l_off + stride],
                     y,
                     width,

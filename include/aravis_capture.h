@@ -299,6 +299,19 @@ int mars_isp_bayer8_stream_v1(
     const uint8_t *bayer, uint8_t *dst, size_t width, size_t height,
     size_t pattern, int32_t hflip, int32_t vflip,
     const int16_t matrix[9], const uint8_t wb[3][256], const uint8_t tone[256]);
+/* Grid stores ceil(width/step)*ceil(height/step) RGB16 pixels. */
+int mars_isp_malvar_grid_u16_v1(const uint16_t *raw, uint16_t *grid,
+    size_t width, size_t height, size_t pattern, size_t step);
+int mars_isp_malvar_finish_u16_v1(
+    const uint16_t *raw, uint8_t *dst, size_t width, size_t height,
+    const float gains[3], const float matrix[9], int32_t use_ccm,
+    float lift, float white_level, float highlight_threshold,
+    const float shade_params[7], const uint8_t *lut, size_t lut_len, size_t out_bytes,
+    size_t pattern, int32_t neutralize, float green_frac);
+/* Optional configs follow chroma denoise v3 and defringe v2. RGB8 only. */
+int mars_isp_chroma_defringe_inplace_v1(
+    uint8_t *dst, size_t width, size_t height, size_t strength_nr,
+    const void *nr_cfg, float strength_df, const void *df_cfg);
 int mars_isp_still_finish_packed_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     const float gains[3], const float matrix[9], int32_t use_ccm,

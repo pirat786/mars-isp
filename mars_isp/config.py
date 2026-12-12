@@ -78,7 +78,7 @@ _SCHEMA = {
                     tile_size=_R(0, 0, 1048576),
                     memory_limit_mb=_R(0, 0, min(1048576, ct.c_size_t(-1).value >> 20)),
                     block_size=_R(4096, 64, 1048576), reuse_buffers=_R(False), timings=_R(False),
-                    fuse_color=_R(True)),
+                    fuse_color=_R(True), fuse_demosaic=_R(True), inplace_post=_R(True)),
     "isp": dict(
         pattern=_choice("RGGB", "RGGB", "GRBG", "GBRG", "BGGR"), white_level=_R(1023., 1, 65535),
         raw_steps=_choice(("dpc",), *RAW_STEPS), post_steps=_choice(("chroma_nr", "defringe"), *POST_STEPS),
@@ -425,6 +425,8 @@ class Config(_Section):
         kw["bayer_nr_radius"] = denoise["radius"]
         kw["bayer_nr_strength"] = denoise["strength"]
         kw["fuse_color"] = self.runtime.fuse_color
+        kw["fuse_demosaic"] = self.runtime.fuse_demosaic
+        kw["inplace_post"] = self.runtime.inplace_post
         kw["tile_size"] = self.runtime.tile_size
         kw["memory_limit_mb"] = self.runtime.memory_limit_mb
         sharp = kw.pop("sharpen")

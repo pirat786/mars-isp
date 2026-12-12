@@ -2,7 +2,7 @@ mod still_finish;
 mod stream;
 
 pub use still_finish::{
-    mars_isp_still_finish_packed_v1, mars_isp_still_finish_u16_v1, mars_isp_still_finish_v1, mars_isp_still_finish_v2,
+    mars_isp_malvar_finish_u16_v1, mars_isp_still_finish_packed_v1, mars_isp_still_finish_u16_v1, mars_isp_still_finish_v1, mars_isp_still_finish_v2,
     mars_isp_still_finish_v3,
 };
 pub use stream::{call_camera_isp_apply_v1, mars_isp_apply_flipped_v1};

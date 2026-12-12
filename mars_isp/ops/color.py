@@ -84,6 +84,44 @@ def _packed_finish():
     return _isp_function("mars_isp_still_finish_packed_v1", _FINISH_ARGS + (_C_SIZE, _C_INT, _C_FLOAT))
 
 
+def _malvar_functions():
+    grid = _isp_function("mars_isp_malvar_grid_u16_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_SIZE))
+    finish = _isp_function("mars_isp_malvar_finish_u16_v1", _FINISH_ARGS + (_C_SIZE, _C_INT, _C_FLOAT))
+    return grid, finish
+
+
+def _malvar_grid(raw, pattern, step):
+    buffers = storage(raw)
+    code = _bayer_pattern_id(pattern)
+    if code is None:
+        raise ValueError("Invalid Bayer pattern")
+    h, w = raw.shape
+    grid = buffers.empty(((h + step - 1) // step, (w + step - 1) // step, 3), dtype=raw.dtype)
+    fn, _ = _malvar_functions()
+    if fn(raw.ctypes.data, grid.ctypes.data, w, h, code, step):
+        raise ValueError("Malvar sample grid failed")
+    return grid
+
+
+def _malvar_finish(raw, pattern, gains, matrix, lift, lut, white_level, *, use_ccm,
+                   highlight_threshold, shade, out, green_clip_frac):
+    buffers = storage(raw)
+    gains_arr = buffers.ascontiguousarray(gains, dtype=buffers.float32)
+    shade_arr = None if shade is None else buffers.ascontiguousarray(shade, dtype=buffers.float32)
+    if (gains_arr.shape != (3,) or matrix.shape != (3, 3)
+            or (shade_arr is not None and shade_arr.shape != (7,))):
+        raise ValueError("Invalid color parameters")
+    h, w = raw.shape
+    out = _alloc_out_buf(out, (h, w, 3), lut.dtype, raw, lut)
+    _, fn = _malvar_functions()
+    rc = fn(raw.ctypes.data, out.ctypes.data, w, h, gains_arr.ctypes.data, matrix.ctypes.data,
+            int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
+            shade_arr.ctypes.data if shade_arr is not None else 0,
+            lut.ctypes.data, int(lut.size), int(lut.itemsize), _bayer_pattern_id(pattern),
+            int(green_clip_frac is not None), .98 if green_clip_frac is None else float(green_clip_frac))
+    return out if rc == 0 else None
+
+
 def finish_still_rgb(
     rgb: np.ndarray,
     gains: Any,
@@ -230,6 +268,11 @@ def denoise_chroma(
     return out if rc == 0 else None
 
 
+def _inplace_chroma():
+    return _isp_function("mars_isp_chroma_defringe_inplace_v1",
+                         (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_FLOAT, _C_PTR))
+
+
 def denoise_chroma_defringe(
     rgb: np.ndarray,
     *,
@@ -246,17 +289,24 @@ def denoise_chroma_defringe(
     luma_shift: float = 0.704,
     max_frac: float = 0.12,
     out: np.ndarray | None = None,
+    inplace: bool = False,
 ) -> np.ndarray | None:
     """Fused chroma denoise + purple-fringe suppression in a single native pass."""
-    src = _require_rgb3d(rgb)
+    src = _require_rgb3d(rgb, writeable=inplace)
     if src is None:
         return None
     h, w = src.shape[:2]
-    out = _alloc_out_buf(out, src.shape, src.dtype, src)
-    fn = _isp_function(
-        "mars_isp_chroma_defringe_v1",
-        (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_FLOAT, _C_PTR, _C_SIZE),
-    )
+    if inplace:
+        if out is not None or src.itemsize != 1 or defringe_strength <= 0:
+            raise ValueError("In-place filtering requires RGB8, positive defringe strength and no out")
+        fn = _inplace_chroma()
+        out = src
+    else:
+        out = _alloc_out_buf(out, src.shape, src.dtype, src)
+        fn = _isp_function(
+            "mars_isp_chroma_defringe_v1",
+            (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_FLOAT, _C_PTR, _C_SIZE),
+        )
     if fn is None:
         return None
     nr_cfg = _ChromaDenoiseConfig(int(bool(gray_floor)), float(gray_y_lo), float(gray_y_span))
@@ -264,11 +314,9 @@ def denoise_chroma_defringe(
         float(contrast_lo), float(contrast_hi), float(bright_lo),
         float(bright_span), float(sobel_gain), float(luma_shift), float(max_frac),
     )
-    rc = fn(
-        src.ctypes.data, out.ctypes.data, w, h,
-        max(1, int(chroma_strength)), ctypes.byref(nr_cfg),
-        float(defringe_strength), ctypes.byref(df_cfg), int(src.itemsize),
-    )
+    args = (out.ctypes.data, w, h, max(1, int(chroma_strength)), ctypes.byref(nr_cfg),
+            float(defringe_strength), ctypes.byref(df_cfg))
+    rc = fn(*args) if inplace else fn(src.ctypes.data, *args, int(src.itemsize))
     return out if rc == 0 else None
 
 

@@ -497,7 +497,7 @@ pub(super) unsafe fn malvar_row_u8_neon(
     chunks * 4
 }
 
-fn demosaic_malvar_rows<T: Sample>(
+pub(crate) fn demosaic_malvar_rows<T: Sample>(
     src: &[T],
     dst_rows: &mut [T],
     y_start: usize,
@@ -571,6 +571,42 @@ fn demosaic_malvar_rows<T: Sample>(
             out_row[x * 3..x * 3 + 3].copy_from_slice(&rgb);
         }
     }
+}
+
+/// Compute the exact Malvar pixels used by the white balance sampling lattice.
+/// # Safety
+/// Supply separate raw and RGB16 buffers for width*height and
+/// 3*ceil(width/step)*ceil(height/step) samples respectively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_malvar_grid_u16_v1(
+    raw: *const u16, grid: *mut u16, width: usize, height: usize, pattern: usize, step: usize,
+) -> i32 {
+    if step == 0 { return -1; }
+    let Some(colors) = super::bayer_colors(pattern) else { return -1 };
+    let Some(n) = crate::checked_samples(width, height, 1) else { return -1 };
+    let (sw, sh) = (width.div_ceil(step), height.div_ceil(step));
+    let Some(len) = crate::checked_samples(sw, sh, 3) else { return -1 };
+    let Some(src) = (unsafe { crate::ffi_slice(raw, n) }) else { return -1 };
+    let Some(dst) = (unsafe { crate::ffi_slice_mut(grid, len) }) else { return -1 };
+    crate::parallel_rows_mut(dst, sw * 3, sh, sw * sh, 16_384, |start, rows| {
+        for (dy, row) in rows.chunks_exact_mut(sw * 3).enumerate() {
+            let y = (start + dy) * step;
+            let source = |offset: isize| {
+                let r = reflect_cfa(y as isize + offset, height);
+                &src[r * width..(r + 1) * width]
+            };
+            let (a, b, c, d, e) = (source(-2), source(-1), source(0), source(1), source(2));
+            let phases = &colors[(y % 2) * 2..][..2];
+            let red = phases.contains(&0);
+            for (sx, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let x = sx * step;
+                let col = |offset: isize| reflect_cfa(x as isize + offset, width);
+                *pixel = malvar_pixel(a, b, c, d, e, col(-2), col(-1), x, col(1), col(2),
+                                      phases[x % 2], red, 65535);
+            }
+        }
+    });
+    0
 }
 
 fn demosaic_malvar<T: Sample>(

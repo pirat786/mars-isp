@@ -215,7 +215,7 @@ mod dpc;
 mod ea_demosaic;
 #[cfg(not(target_os = "android"))]
 mod hq;
-mod malvar_demosaic;
+pub(crate) mod malvar_demosaic;
 mod raw_pack;
 #[cfg(not(target_os = "android"))]
 mod rcd;

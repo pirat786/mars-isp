@@ -517,6 +517,7 @@ fn finish_still_v3_typed<S: FinishSource, L: FinishOutput>(
     lut_slice: &[L],
     width: usize,
     height: usize,
+    origin: Option<usize>,
     sh: Option<[f32; 7]>,
     gains: [f32; 3],
     m: [f32; 9],
@@ -596,7 +597,11 @@ fn finish_still_v3_typed<S: FinishSource, L: FinishOutput>(
         }
     };
 
-    parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
+    if let Some(y0) = origin {
+        run_rows(y0, src_slice, dst_slice);
+    } else {
+        parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
+    }
     !invalid.into_inner()
 }
 
@@ -621,6 +626,7 @@ unsafe fn still_finish_dispatch<S: Copy>(
     lut: *const u8,
     lut_len: usize,
     out_bytes: usize,
+    source_channels: usize,
     run_u8: impl FnOnce(&[S], &mut [u8], &[u8], Option<[f32; 7]>, [f32; 3], [f32; 9], bool, f32, f32),
     run_u16: impl FnOnce(&[S], &mut [u16], &[u16], Option<[f32; 7]>, [f32; 3], [f32; 9], bool, f32, f32),
 ) -> i32 {
@@ -645,7 +651,7 @@ unsafe fn still_finish_dispatch<S: Copy>(
     let Some(samples) = pixels.checked_mul(3) else {
         return -1;
     };
-    let Some(src_slice) = (unsafe { crate::ffi_slice(src, samples) }) else {
+    let Some(src_slice) = (unsafe { crate::ffi_slice(src, pixels * source_channels) }) else {
         return -1;
     };
     let sh = if shade_params.is_null() {
@@ -705,14 +711,14 @@ pub unsafe extern "C" fn mars_isp_still_finish_packed_v1(
             unsafe {
                 still_finish_dispatch(
                     src.cast::<$sample>(), dst, width, height, gains, matrix, use_ccm, lift,
-                    white, threshold, shade, lut, lut_len, out_bytes,
+                    white, threshold, shade, lut, lut_len, out_bytes, 3,
                     |s, d, l, sh, g, m, ccm, hi, max_i| {
                         let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
-                        finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white, hi, max_i, clip);
+                        finish_still_v3_typed(s, d, l, width, height, None, sh, g, m, ccm, lift, white, hi, max_i, clip);
                     },
                     |s, d, l, sh, g, m, ccm, hi, max_i| {
                         let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
-                        finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white, hi, max_i, clip);
+                        finish_still_v3_typed(s, d, l, width, height, None, sh, g, m, ccm, lift, white, hi, max_i, clip);
                     },
                 )
             }
@@ -745,12 +751,12 @@ pub unsafe extern "C" fn mars_isp_still_finish_v3(
     unsafe {
         still_finish_dispatch(
             src, dst, width, height, gains, matrix, use_ccm, lift, white_level,
-            highlight_threshold, shade_params, lut, lut_len, out_bytes,
+            highlight_threshold, shade_params, lut, lut_len, out_bytes, 3,
             |s, d, l, sh, g, m, ccm, hi, max_i| {
-                finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i, None);
+                finish_still_v3_typed(s, d, l, width, height, None, sh, g, m, ccm, lift, white_level, hi, max_i, None);
             },
             |s, d, l, sh, g, m, ccm, hi, max_i| {
-                finish_still_v3_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i, None);
+                finish_still_v3_typed(s, d, l, width, height, None, sh, g, m, ccm, lift, white_level, hi, max_i, None);
             },
         )
     }
@@ -847,6 +853,7 @@ fn finish_still_u16_typed<L: FinishOutput>(
     lut_slice: &[L],
     width: usize,
     height: usize,
+    origin: Option<usize>,
     sh: Option<[f32; 7]>,
     gains: [f32; 3],
     m: [f32; 9],
@@ -915,7 +922,71 @@ fn finish_still_u16_typed<L: FinishOutput>(
             }
         }
     };
-    parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
+    if let Some(y0) = origin {
+        run_rows(y0, src_slice, dst_slice);
+    } else {
+        parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn malvar_finish<L: FinishOutput>(
+    raw: &[u16], dst: &mut [L], lut: &[L], width: usize, height: usize, colors: [usize; 4],
+    shade: Option<[f32; 7]>, gains: [f32; 3], matrix: [f32; 9], ccm: bool, lift: f32,
+    white: f32, hi: f32, max_idx: f32, clip: Option<Clip>,
+) {
+    // Small strips keep linear RGB local. Both kernels use absolute row numbers
+    // for CFA parity, reflected neighbors and the radial shading center.
+    let stride = width * 3;
+    let rows = (16_384 / stride).clamp(1, 16).min(height);
+    let avx2 = crate::has_avx2();
+    crate::parallel_rows_mut(dst, stride, height, width * height, 131_072, |start, chunk| {
+        let mut scratch = vec![0u16; rows * stride];
+        for (i, out) in chunk.chunks_mut(rows * stride).enumerate() {
+            let y = start + i * rows;
+            let rgb = &mut scratch[..out.len()];
+            crate::bayer::malvar_demosaic::demosaic_malvar_rows(
+                raw, rgb, y, width, height, colors, 65535, avx2,
+            );
+            let count = out.len() / stride;
+            if clip.is_some() {
+                finish_still_v3_typed(rgb, out, lut, width, count, Some(y), shade, gains,
+                                      matrix, ccm, lift, white, hi, max_idx, clip);
+            } else {
+                finish_still_u16_typed(rgb, out, lut, width, count, Some(y), shade, gains,
+                                       matrix, ccm, lift, white, hi, max_idx);
+            }
+        }
+    });
+}
+
+/// Malvar demosaic and finish without materializing a complete linear RGB frame.
+/// # Safety
+/// Same contracts as packed finish except src contains width*height Bayer16 samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_malvar_finish_u16_v1(
+    src: *const u16, dst: *mut u8, width: usize, height: usize,
+    gains: *const [f32; 3], matrix: *const [f32; 9], use_ccm: i32,
+    lift: f32, white: f32, threshold: f32, shade: *const [f32; 7],
+    lut: *const u8, lut_len: usize, out_bytes: usize,
+    pattern: usize, neutralize: i32, green_frac: f32,
+) -> i32 {
+    let Some(colors) = crate::bayer::bayer_colors(pattern) else { return -1 };
+    if !matches!(neutralize, 0 | 1) { return -1; }
+    unsafe {
+        still_finish_dispatch(
+            src, dst, width, height, gains, matrix, use_ccm, lift, white, threshold, shade,
+            lut, lut_len, out_bytes, 1,
+            |s, d, l, sh, g, m, ccm, hi, max_i| {
+                let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
+                malvar_finish(s, d, l, width, height, colors, sh, g, m, ccm, lift, white, hi, max_i, clip);
+            },
+            |s, d, l, sh, g, m, ccm, hi, max_i| {
+                let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
+                malvar_finish(s, d, l, width, height, colors, sh, g, m, ccm, lift, white, hi, max_i, clip);
+            },
+        )
+    }
 }
 
 /// Zero-alloc `uint16` version of `mars_isp_still_finish_v3` (skips 240 MB float32 conversion).
@@ -942,12 +1013,12 @@ pub unsafe extern "C" fn mars_isp_still_finish_u16_v1(
     unsafe {
         still_finish_dispatch(
             src, dst, width, height, gains, matrix, use_ccm, lift, white_level,
-            highlight_threshold, shade_params, lut, lut_len, out_bytes,
+            highlight_threshold, shade_params, lut, lut_len, out_bytes, 3,
             |s, d, l, sh, g, m, ccm, hi, max_i| {
-                finish_still_u16_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i);
+                finish_still_u16_typed(s, d, l, width, height, None, sh, g, m, ccm, lift, white_level, hi, max_i);
             },
             |s, d, l, sh, g, m, ccm, hi, max_i| {
-                finish_still_u16_typed(s, d, l, width, height, sh, g, m, ccm, lift, white_level, hi, max_i);
+                finish_still_u16_typed(s, d, l, width, height, None, sh, g, m, ccm, lift, white_level, hi, max_i);
             },
         )
     }
@@ -995,11 +1066,11 @@ pub unsafe extern "C" fn mars_isp_linear_rgb_v1(
         }
         2 => {
             let Some(s) = (unsafe { ffi_slice(src.cast::<u16>(), len) }) else { return -1 };
-            finish_still_u16_typed(s, d, &[], width, height, None, g, m, on, exposure, white, threshold, 0.0);
+            finish_still_u16_typed(s, d, &[], width, height, None, None, g, m, on, exposure, white, threshold, 0.0);
         }
         4 => {
             let Some(s) = (unsafe { ffi_slice(src.cast::<f32>(), len) }) else { return -1 };
-            if !finish_still_v3_typed(s, d, &[], width, height, None, g, m, on,
+            if !finish_still_v3_typed(s, d, &[], width, height, None, None, g, m, on,
                                       exposure, white, threshold, 0.0, None) {
                 return -2;
             }

@@ -11,7 +11,7 @@ from time import perf_counter_ns
 from mars_isp._buffers import storage
 from mars_isp.image import Image, _Buffer, _DType
 from mars_isp import ops
-from mars_isp.ops.color import _packed_finish
+from mars_isp.ops.color import _packed_finish, _malvar_grid, _malvar_finish, _malvar_functions, _inplace_chroma
 
 _IDENTITY_CCM = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
@@ -296,6 +296,8 @@ class IspPipeline:
     tile_size: int = 0
     memory_limit_mb: int = 0
     fuse_color: bool = True
+    fuse_demosaic: bool = True
+    inplace_post: bool = True
 
     def _exposure_factor(self) -> float:
         ev = float(self.exposure_ev)
@@ -410,14 +412,24 @@ class IspPipeline:
         else:
             work_dem = work
 
-        dem_buf = workspace.get_demosaic((*work_dem.shape, 3), work_dem.dtype) if workspace is not None else None
-        rgb = ops.demosaic(work_dem, pattern, out=dem_buf, method=self.demosaic)
-        if timings is not None:
-            mark("demosaic")
-        if rgb is None:
-            raise RuntimeError(f"mars_isp.demosaic unavailable for method={self.demosaic!r}")
+        from ._memory import malvar_step
+        step = malvar_step(self, work_dem)
+        if step:
+            work_dem = buffers.require(work_dem, requirements=["C", "A"])
+            rgb = _malvar_grid(work_dem, pattern, step)
+            if timings is not None:
+                mark("malvar_grid")
+        else:
+            dem_buf = workspace.get_demosaic((*work_dem.shape, 3), work_dem.dtype) if workspace is not None else None
+            rgb = ops.demosaic(work_dem, pattern, out=dem_buf, method=self.demosaic)
+            if timings is not None:
+                mark("demosaic")
+            if rgb is None:
+                raise RuntimeError(f"mars_isp.demosaic unavailable for method={self.demosaic!r}")
 
-        del work, work_dem, dem_buf
+            del dem_buf
+            del work_dem
+        del work
         if self.raw_only:
             out_dtype = buffers.uint16 if self.out16 else buffers.uint8
             table = _raw_table(_DType(str(rgb.dtype)), _DType("uint16" if self.out16 else "uint8"), wl)
@@ -472,7 +484,7 @@ class IspPipeline:
             wb_floor=self.wb_floor, wb_ceil=self.wb_ceil,
             gain_min=self.wb_gain_min, gain_max=self.wb_gain_max,
             lift_max=self.lift_max, lift_deadband=self.lift_deadband,
-            luma_floor=self.wb_luma_floor, target_samples=self.wb_target_samples,
+            luma_floor=self.wb_luma_floor, target_samples=0xffffffff if step else self.wb_target_samples,
         )
         if wb_lift is not None:
             gains, auto_lift = wb_lift
@@ -494,18 +506,27 @@ class IspPipeline:
                 raise ValueError("Combined lift and exposure exceed float32 range")
         lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16, native_buffer=native_buffer)
         out_dtype = buffers.uint16 if self.out16 else buffers.uint8
-        out_buf = workspace.get_out(rgb_in.shape, out_dtype) if workspace is not None else None
-        out = ops.finish_still_rgb(
-            rgb_in, gains, ccm_arr, lift_val, lut=lut, white_level=wl,
+        shape = (*work_dem.shape, 3) if step else rgb_in.shape
+        out_buf = workspace.get_out(shape, out_dtype) if workspace is not None else None
+        if step:
+            del rgb_in
+            finish, inputs = _malvar_finish, (work_dem, pattern)
+        else:
+            finish, inputs = ops.finish_still_rgb, (rgb_in,)
+            del rgb_in
+        out = finish(
+            *inputs, gains, ccm_arr, lift_val, lut=lut, white_level=wl,
             use_ccm=self.use_ccm, highlight_threshold=float(self.highlight_threshold),
             shade=self.shade, out=out_buf,
             green_clip_frac=self.green_clip_frac if fused_clip else None,
         )
-        del rgb_in, out_buf
+        del inputs, out_buf
+        if step:
+            del work_dem
         if out is None:
             raise RuntimeError("mars_isp.finish_still_rgb unavailable")
         if timings is not None:
-            mark("neutralize+finish" if fused_clip else "finish")
+            mark(("demosaic+" if step else "") + ("neutralize+finish" if fused_clip else "finish"))
 
         if self.post_hook is not None:
             out = buffers.ascontiguousarray(self.post_hook(out))
@@ -515,7 +536,10 @@ class IspPipeline:
         while idx < len(steps):
             step = steps[idx]
             if step == "chroma_nr" and idx + 1 < len(steps) and steps[idx + 1] == "defringe":
-                post_buf = _get_post_buf(workspace, out)
+                inplace = (self.inplace_post and self.post_hook is None and out.itemsize == 1
+                           and self.defringe_strength > 0 and _inplace_chroma() is not None
+                           and not (workspace is not None and "flip" in steps[idx+2:]))
+                post_buf = None if inplace else _get_post_buf(workspace, out)
                 kw = dict(self.defringe_params) if self.defringe_params else {}
                 fused = ops.denoise_chroma_defringe(
                     out,
@@ -524,7 +548,7 @@ class IspPipeline:
                     gray_y_lo=float(self.chroma_gray_y_lo),
                     gray_y_span=float(self.chroma_gray_y_span),
                     defringe_strength=float(self.defringe_strength),
-                    out=post_buf,
+                    out=post_buf, inplace=inplace,
                     **kw,
                 )
                 if fused is not None:
