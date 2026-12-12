@@ -4,6 +4,8 @@ pub mod align;
 pub mod blend;
 pub mod image;
 pub mod pipeline;
+mod pyramid;
+pub use pyramid::{mars_isp_stitch_pyramid_v1, PyramidPlacement};
 pub mod seam;
 pub mod sink;
 
@@ -157,7 +159,7 @@ unsafe fn collect_views<'a>(
     if frames.is_null() || frame_count == 0 {
         return Err(-1);
     }
-    let raw_frames = unsafe { slice::from_raw_parts(frames, frame_count) };
+    let raw_frames = unsafe { crate::ffi_slice(frames, frame_count) }.ok_or(-1)?;
     let mut views = Vec::with_capacity(frame_count);
     for f in raw_frames {
         if f.data.is_null() || f.width == 0 || f.height == 0 {
@@ -173,7 +175,7 @@ unsafe fn collect_views<'a>(
             .checked_mul(f.height - 1)
             .and_then(|v| v.checked_add(min_row))
             .ok_or(-2)?;
-        let bytes = unsafe { slice::from_raw_parts(f.data, total) };
+        let bytes = unsafe { crate::ffi_slice(f.data, total) }.ok_or(-2)?;
         let view = ImageView::with_stride(f.width, f.height, stride, fmt, bytes).map_err(|_| -4)?;
         views.push(view);
     }
@@ -450,18 +452,18 @@ pub unsafe extern "C" fn mars_isp_stitch_placed_v1(
     let coords_raw = unsafe { slice::from_raw_parts(placements_xy, frame_count * 2) };
     let placements: Vec<(isize, isize)> = coords_raw.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
     let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
-    let (_cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
+    let (cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
     let ramp = if curve == "linear" { RampCurve::Linear } else { RampCurve::Cosine };
 
     let res = match curve {
-        "hard" => StitchPipeline::new(FixedStepAligner::new(0, 0), HardCutBlender, StitchConfig::default())
+        "hard" => StitchPipeline::new(FixedStepAligner::new(0, 0), HardCutBlender, cfg)
             .stitch_placed_to_memory(&views, &placements),
-        "overwrite" => StitchPipeline::new(FixedStepAligner::new(0, 0), OverwriteBlender, StitchConfig::default())
+        "overwrite" => StitchPipeline::new(FixedStepAligner::new(0, 0), OverwriteBlender, cfg)
             .stitch_placed_to_memory(&views, &placements),
         "twoband" => StitchPipeline::new(
             FixedStepAligner::new(0, 0),
             TwoBandBlender::new(lbw.unwrap_or(32), bw.unwrap_or(8)),
-            StitchConfig::default(),
+            cfg,
         )
         .stitch_placed_to_memory(&views, &placements),
         _ => {
@@ -469,7 +471,7 @@ pub unsafe extern "C" fn mars_isp_stitch_placed_v1(
                 Some(w) => FeatherBlender::with_max_width(ramp, w),
                 None => FeatherBlender::new(ramp),
             };
-            StitchPipeline::new(FixedStepAligner::new(0, 0), blender, StitchConfig::default())
+            StitchPipeline::new(FixedStepAligner::new(0, 0), blender, cfg)
                 .stitch_placed_to_memory(&views, &placements)
         }
     };

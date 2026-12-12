@@ -625,6 +625,18 @@ MarsStitchResult mars_isp_stitch_sad_v1(
     size_t stride_step, int32_t metric, float roi_margin, int32_t coarse_to_fine,
     float min_confidence, const MarsStitchConfig *cfg_ptr,
     MarsStitchAlignment *out_alignments, size_t out_alignments_cap);
+typedef struct {
+    double x, y, dx, dy, confidence, phase_gap;
+    uint32_t method, levels, linked;
+} MarsPyramidPlacement;
+
+/* Forward frame origins, one result per input. method: 0 origin, 1 phase,
+ * 2 SAD, 3 ZNCC. Returns 0 on success, -1 for invalid input, positive
+ * zero-based index of the first frame with no reliable match otherwise. */
+int mars_isp_stitch_pyramid_v1(
+    const MarsStitchFrame *frames, size_t count, size_t min_overlap, size_t max_drift,
+    uint32_t vertical, uint32_t sad, double phase_threshold, double min_confidence,
+    uint32_t correct_drift, MarsPyramidPlacement *out);
 MarsStitchResult mars_isp_stitch_placed_v1(
     const MarsStitchFrame *frames, const ptrdiff_t *placements_xy,
     size_t frame_count, const MarsStitchConfig *cfg_ptr);

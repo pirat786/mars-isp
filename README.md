@@ -23,6 +23,10 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Pyramid registration for panoramas
+
+Use `mars.stitch.align_pyramid(frames)` for a placement report or `mars.stitch.stitch_pyramid_with_report(frames)` for the panorama and report. Frames must be matching uint8 gray, RGB or RGBA strips of at least 16×16 in forward order. Use `axis="vertical"` for downward motion. Pair estimates describe frame origins on the canvas. A coarse phase estimate seeds a local search at increasing resolutions. Low phase confidence or failed verification triggers a broader ZNCC search (optional `fallback="sad"`). Flat, tied or insufficiently correlated matches can raise ValueError with the failing frame index. With `correct_drift=True`, additional overlapping pairs two frames apart constrain a least-squares fit. Only final origins are rounded to integer pixels for rendering.
+
 ### Phase correlation
 
 `dx, dy, confidence = mars.phase_correlate(reference, moving, window=False)` measures motion from the first image to the second, positive right and down. Negate both values to align the second image to the first. Inputs must match in shape and dtype (gray or RGB, uint8/uint16/float32, at least 8×8). Translation wraps into [−size/2, size/2) on each axis. Enable the Hann window for nonperiodic edges. Confidence is the normalized gap between the main peak and its strongest competitor outside a wrapped 5×5 neighborhood. It ranges from 0 to 1. Treat low scores as ambiguous. Flat inputs return three zeros.
@@ -203,6 +207,25 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Пирамидальная сшивка панорамы
+
+```python
+import mars_isp as mars
+
+frames = [mars.imread(name) for name in ("a.png", "b.png", "c.png")]
+panorama, report = mars.stitch.stitch_pyramid_with_report(
+    frames, axis="horizontal", max_drift=8, fallback="zncc", correct_drift=True
+)
+for row in report:
+    print(row["x"], row["y"], row["method"], row["confidence"], row["linked"])
+```
+
+Для расчёта одних координат используйте `mars.stitch.align_pyramid(frames)`. Кадры одного размера от 16×16, uint8, серые, RGB или RGBA. При поиске сдвига альфа-канал игнорируется. Порядок кадров — слева направо или сверху вниз (`axis="vertical"`). Координаты обозначают положение начала кадра на холсте относительно первого кадра. Поперечные координаты могут быть отрицательными. При сборке холст сдвигается к минимальным координатам.
+
+- `min_overlap` задаёт минимальное перекрытие вдоль движения в пикселях. По умолчанию берётся четверть размера, минимум 8. `max_drift` ограничивает поперечный сдвиг соседних кадров.
+- `phase_gap` показывает отрыв фазового пика на верхнем уровне пирамиды. При значении ниже `phase_threshold=0.15` или неудачной проверке запускается расширенный поиск ZNCC либо SAD. Результат проверяется по ZNCC (`confidence`, по умолчанию минимум 0,55). Если надёжное положение не найдено, функция выдаёт ошибку с индексом кадра от нуля.
+- `dx`, `dy` — исходные попарные оценки. `x`, `y` — накопленные координаты после согласования методом наименьших квадратов. Поле `linked` отмечает дополнительную проверку с кадром через один. При отсутствии таких перекрытий поправки нет. `correct_drift=False` отключает согласование. Округление выполняется при отрисовке.
 
 ### Сдвиг двух кадров с субпиксельной точностью
 

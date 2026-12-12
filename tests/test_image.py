@@ -11,6 +11,19 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_pyramid(self):
+        import random
+        rng = random.Random(123)
+        buf = rng.randbytes(96 * 64)
+        frames = [mars.Image.from_buffer(bytearray().join(
+            buf[i + x:i + x + 64] for i in range(0, len(buf), 96)), 64, 64, 1)
+                  for x in (0, 16, 32)]
+        result, rows = mars.stitch.stitch_pyramid_with_report(frames, curve="overwrite")
+        self.assertEqual(bytes(result.buffer), buf)
+        self.assertEqual(rows[-1]["x"], 32)
+        self.assertTrue(rows[-1]["linked"])
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_phase_correlate(self):
         a = bytearray(32 * 32)
         a[12 * 32 + 11] = 255

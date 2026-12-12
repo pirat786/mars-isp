@@ -398,14 +398,68 @@ def stitch_sad(
     return img
 
 
+class _PyramidPlacement(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_double) for name in
+                ("x", "y", "dx", "dy", "confidence", "phase_gap")] + [
+                    ("method", _C_UINT32), ("levels", _C_UINT32), ("linked", _C_UINT32)]
+
+
+def align_pyramid(frames, *, axis="horizontal", min_overlap=None, max_drift=8,
+                  phase_threshold=0.15, min_confidence=0.55, fallback="zncc",
+                  correct_drift=True):
+    """Estimate forward frame origins from matching uint8 gray/RGB/RGBA strips.
+
+    Returns a list of dictionaries. x/y are cumulative placements, dx/dy are
+    the original pair estimates. linked marks a constraint to frame i-2.
+    """
+    if not frames or axis not in ("horizontal", "vertical") or fallback not in ("sad", "zncc"):
+        raise ValueError("Expected frames, horizontal/vertical axis and sad/zncc fallback")
+    if any(f.dtype.name != "uint8" or f.shape != frames[0].shape for f in frames):
+        raise ValueError("Expected matching uint8 frames")
+    kept, inputs = _prepare_frames(frames)
+    h, w = kept[0].shape[:2]
+    along, across = (w, h) if axis == "horizontal" else (h, w)
+    if min_overlap is None:
+        min_overlap = max(8, along // 4)
+    if not (8 <= min_overlap <= along and 0 <= max_drift <= across // 2):
+        raise ValueError("Invalid minimum overlap or transverse drift bound")
+    fn = _require_fn("mars_isp_stitch_pyramid_v1",
+                     (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_UINT32, _C_UINT32,
+                      ctypes.c_double, ctypes.c_double, _C_UINT32, _C_PTR), _C_INT)
+    out = (_PyramidPlacement * len(kept))()
+    rc = fn(inputs, len(kept), min_overlap, max_drift, axis == "vertical",
+            fallback == "sad", phase_threshold, min_confidence, bool(correct_drift), out)
+    if rc > 0:
+        raise ValueError(f"No reliable alignment for frame {rc} (zero-based)")
+    if rc < 0:
+        raise ValueError("Expected at least 16x16 pixels and thresholds in [0, 1]")
+    methods = ("origin", "phase", "sad", "zncc")
+    return [dict(x=r.x, y=r.y, dx=r.dx, dy=r.dy, confidence=r.confidence,
+                 phase_gap=r.phase_gap, method=methods[r.method], levels=r.levels,
+                 linked=bool(r.linked)) for r in out]
+
+
+def stitch_pyramid_with_report(frames, *, axis="horizontal", curve="cosine",
+                               blend_width=None, low_band_width=None, **options):
+    """Align the sequence, round the final origins once and blend along the chosen axis."""
+    if curve not in _CURVE_CODES:
+        raise ValueError("Unknown blending curve")
+    report = align_pyramid(frames, axis=axis, **options)
+    positions = [(round(r["x"]), round(r["y"])) for r in report]
+    return stitch_placed(frames, positions, curve, blend_width, low_band_width, axis=axis), report
+
+
 def stitch_placed(
     frames: Sequence[npt.NDArray[np.uint8]],
     placements: Sequence[tuple[int, int]],
     curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "hard",
     blend_width: int | None = None,
     low_band_width: int | None = None,
+    *, axis: Literal["horizontal", "vertical"] = "horizontal",
 ) -> npt.NDArray[np.uint8]:
     """Stitch uint8 NumPy frames at explicit ``(x, y)`` coordinates."""
+    if axis not in ("horizontal", "vertical"):
+        raise ValueError("Invalid stitching axis")
     if len(frames) != len(placements):
         raise ValueError("frames and placements must have the same length")
     fn = _require_fn(
@@ -418,7 +472,7 @@ def stitch_placed(
     for i, (x, y) in enumerate(placements):
         coords[i * 2] = int(x)
         coords[i * 2 + 1] = int(y)
-    cfg = _make_cfg(curve=curve, blend_width=blend_width, low_band_width=low_band_width)
+    cfg = _make_cfg(axis=axis, curve=curve, blend_width=blend_width, low_band_width=low_band_width)
     res = fn(c_frames, coords, len(kept), ctypes.byref(cfg))
     return _result_to_array(res, kept[0])
 
@@ -855,6 +909,8 @@ __all__ = [
     "align_halves",
     "align_horizontal_sectors",
     "align_sad",
+    "align_pyramid",
+    "stitch_pyramid_with_report",
     "align_vertical_sectors",
     "equalize_seam_ramp",
     "estimate_halves_tilt",

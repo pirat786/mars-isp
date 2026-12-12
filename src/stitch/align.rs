@@ -94,7 +94,7 @@ impl Default for SadAligner {
     }
 }
 
-fn downscale_view(view: ImageView<'_>, factor: usize) -> Result<ImageBuf, StitchError> {
+pub(super) fn downscale_view(view: ImageView<'_>, factor: usize) -> Result<ImageBuf, StitchError> {
     let f = factor.max(1);
     let new_w = (view.width / f).max(16);
     let new_h = (view.height / f).max(16);

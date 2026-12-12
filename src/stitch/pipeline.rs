@@ -126,19 +126,44 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
 
         let mut placed: Vec<(isize, isize, usize, usize)> = Vec::with_capacity(frames.len());
         for (&(px, py), &frame) in placements.iter().zip(frames.iter()) {
-            // Only consider horizontal overlap with previously placed frames that overlap in Y
-            // and lie to the left of `px` (not full-width overwrite from another row).
-            let mut overlap_x = 0usize;
+            // Work in (along, across) coordinates so both axes use the same overlap rule.
+            let project = |x, y, w, h| match self.config.axis {
+                Axis::Horizontal => (x, y, w, h),
+                Axis::Vertical => (y, x, h, w),
+            };
+            let (x, y, w, h) = project(px, py, frame.width, frame.height);
+            // Split where transverse coverage changes. Newly exposed rows or
+            // columns must be copied directly, never blended against empty canvas.
+            let mut cuts = vec![0, h];
+            let mut spans = Vec::new();
             for &(ox, oy, ow, oh) in &placed {
-                let y_overlaps = py < oy + oh as isize && py + frame.height as isize > oy;
-                if y_overlaps && ox <= px && ox + ow as isize > px {
-                    let ov = (ox + ow as isize - px) as usize;
-                    if ov < frame.width {
-                        overlap_x = overlap_x.max(ov);
+                let (u, v, a, b) = project(ox, oy, ow, oh);
+                if y < v + b as isize && y + h as isize > v && u <= x && u + a as isize > x {
+                    let n = (u + a as isize - x) as usize;
+                    if n < w {
+                        let lo = (v.max(y) - y) as usize;
+                        let hi = ((v + b as isize).min(y + h as isize) - y) as usize;
+                        cuts.extend([lo, hi]);
+                        spans.push((lo, hi, n));
                     }
                 }
             }
-            sink.blit_frame(frame, px - min_x, py - min_y, overlap_x, &self.blender)?;
+            cuts.sort_unstable();
+            cuts.dedup();
+            for cut in cuts.windows(2) {
+                let start = cut[0];
+                let len = cut[1] - start;
+                let overlap = spans.iter().filter(|&&(lo, hi, _)| lo <= start && start < hi)
+                    .map(|&(_, _, n)| n).max().unwrap_or(0);
+                let (vx, vy, vw, vh) = project(0, start as isize, w, len);
+                let offset = vy as usize * frame.stride + vx as usize * format.channels();
+                let strip = ImageView::with_stride(vw, vh, frame.stride, format, &frame.data[offset..])?;
+                let (cx, cy) = (px - min_x + vx, py - min_y + vy);
+                match self.config.axis {
+                    Axis::Horizontal => sink.blit_frame(strip, cx, cy, overlap, &self.blender)?,
+                    Axis::Vertical => sink.blit_frame_vertical(strip, cx, cy, overlap, &self.blender)?,
+                }
+            }
             placed.push((px, py, frame.width, frame.height));
         }
         Ok(())
