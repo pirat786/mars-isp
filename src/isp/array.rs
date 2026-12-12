@@ -1,7 +1,7 @@
 //! Parallel array compute primitives replacing slow single-threaded NumPy operations on large frames.
 use crate::{ffi_slice, ffi_slice_mut, parallel_for, parallel_threads, parallel_zip_rows};
 
-use crate::pool::ARRAY_CHUNK as CHUNK;
+use crate::pool::array_chunk;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -58,9 +58,9 @@ unsafe fn binary_op<T: Copy + Send + Sync>(
     ) else {
         return -1;
     };
-    let rows = len.div_ceil(CHUNK);
-    parallel_zip_rows(sa, d, CHUNK, CHUNK, rows, len, 131_072, |r0, ca, cd| {
-        let cb = &sb[r0 * CHUNK..r0 * CHUNK + ca.len()];
+    let rows = len.div_ceil(array_chunk());
+    parallel_zip_rows(sa, d, array_chunk(), array_chunk(), rows, len, 131_072, |r0, ca, cd| {
+        let cb = &sb[r0 * array_chunk()..r0 * array_chunk() + ca.len()];
         let first = match weights {
             Some(_weights) if size_of::<T>() <= 2 => crate::simd_dispatch!(
                 avx2 => unsafe { weighted_integer_avx2(ca, cb, cd, _weights) },
@@ -175,8 +175,8 @@ fn scale_clamp_typed<S: ScaleIn, D: ScaleOut>(
     hi: f32,
 ) {
     let len = src.len();
-    let rows = len.div_ceil(CHUNK);
-    parallel_zip_rows(src, dst, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
+    let rows = len.div_ceil(array_chunk());
+    parallel_zip_rows(src, dst, array_chunk(), array_chunk(), rows, len, 131_072, |_, sc, dc| {
         for (&s, d) in sc.iter().zip(dc.iter_mut()) {
             *d = D::from_f32_clamped(s.to_f32() * gain + bias, lo, hi);
         }
@@ -186,9 +186,9 @@ fn scale_clamp_typed<S: ScaleIn, D: ScaleOut>(
 pub(super) fn map_integer<S, D, const N: usize>(
     src: &[S], dst: &mut [D], convert: impl Fn(usize) -> D + Sync,
 ) where S: Copy + Into<usize> + Sync, D: Copy + Send + Sync {
-    let rows = src.len().div_ceil(CHUNK);
+    let rows = src.len().div_ceil(array_chunk());
     if src.len() < N * 4 {
-        parallel_zip_rows(src, dst, CHUNK, CHUNK, rows, src.len(), 131_072, |_, a, b| {
+        parallel_zip_rows(src, dst, array_chunk(), array_chunk(), rows, src.len(), 131_072, |_, a, b| {
             for (&x, y) in a.iter().zip(b) { *y = convert(x.into()); }
         });
         return;
@@ -196,7 +196,7 @@ pub(super) fn map_integer<S, D, const N: usize>(
     // Keep the 65536-entry U16 table on the heap.
     let table: Vec<_> = (0..N).map(convert).collect();
     let lut: &[D; N] = table.as_slice().try_into().unwrap();
-    parallel_zip_rows(src, dst, CHUNK, CHUNK, rows, src.len(), 131_072, |_, a, b| {
+    parallel_zip_rows(src, dst, array_chunk(), array_chunk(), rows, src.len(), 131_072, |_, a, b| {
         for (&x, y) in a.iter().zip(b) { *y = lut[x.into()]; }
     });
 }
@@ -289,8 +289,8 @@ pub unsafe extern "C" fn mars_isp_apply_lut_v1(
              ffi_slice(lut.cast::<D>(), BINS))
         }) else { return -1; };
         let table: &[D; BINS] = table.try_into().unwrap();
-        let rows = len.div_ceil(CHUNK);
-        parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
+        let rows = len.div_ceil(array_chunk());
+        parallel_zip_rows(s, d, array_chunk(), array_chunk(), rows, len, 131_072, |_, sc, dc| {
             for (&v, out) in sc.iter().zip(dc) {
                 *out = table[v.into()];
             }
@@ -356,7 +356,7 @@ pub unsafe extern "C" fn mars_isp_median_mad_f32_v1(
 }
 
 fn split_typed<T: Copy + Send + Sync>(src: &[T], planes: &mut [&mut [T]], pixels: usize, ch: usize) {
-    let threads = parallel_threads(pixels.div_ceil(CHUNK), pixels, 65_536);
+    let threads = parallel_threads(pixels.div_ceil(array_chunk()), pixels, 65_536);
     let per = pixels.div_ceil(threads);
     let p_addrs: Vec<usize> = planes.iter_mut().map(|p| p.as_mut_ptr() as usize).collect();
     let p_addrs_ref = &p_addrs;
@@ -393,10 +393,10 @@ fn split_typed<T: Copy + Send + Sync>(src: &[T], planes: &mut [&mut [T]], pixels
 }
 
 fn merge_typed<T: Copy + Send + Sync>(planes: &[&[T]], dst: &mut [T], pixels: usize, ch: usize) {
-    let row = CHUNK * ch;
-    let rows = pixels.div_ceil(CHUNK);
+    let row = array_chunk() * ch;
+    let rows = pixels.div_ceil(array_chunk());
     crate::parallel_rows_mut(dst, row, rows, pixels, 65_536, |r0, d_chunk| {
-        let start = r0 * CHUNK;
+        let start = r0 * array_chunk();
         let cnt = d_chunk.len() / ch;
         if ch == 3 {
             let p0 = &planes[0][start..start + cnt];
@@ -523,7 +523,7 @@ pub unsafe extern "C" fn mars_isp_minmax_v1(
     if len == 0 || out_min.is_null() || out_max.is_null() {
         return -1;
     }
-    let threads = parallel_threads(len.div_ceil(CHUNK), len, 131_072);
+    let threads = parallel_threads(len.div_ceil(array_chunk()), len, 131_072);
     let per = len.div_ceil(threads);
     unsafe fn minmax_typed<T: Copy + PartialOrd + Send + Sync>(
         src: *const u8,
@@ -573,7 +573,7 @@ pub unsafe extern "C" fn mars_isp_minmax_v1(
 pub(crate) fn histogram<T: Copy + Into<usize> + Sync>(src: &[T], bins: &mut [u32]) {
     let len = src.len();
     // Bound the cost of zeroing and merging the larger 16-bit tables.
-    let threads = parallel_threads(len.div_ceil(CHUNK), len, 131_072)
+    let threads = parallel_threads(len.div_ceil(array_chunk()), len, 131_072)
         .min((len / (4 * bins.len())).max(1));
     let count = |samples: &[T], hist: &mut [u32]| {
         // Independent counters break the dependency chain on flat images.

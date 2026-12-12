@@ -145,7 +145,10 @@ from mars_isp.isp import (
 )
 from mars_isp import capture, cv, io, isp, ops, stitch
 
+from mars_isp.config import Config
+
 __all__ = [
+    "Config",
     "mse", "psnr", "ssim", "seam_metrics",
     "apply_linear_rgb", "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
     "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",

@@ -1,6 +1,6 @@
 //! Classical computer-vision operations: CLAHE, median blur, threshold/Otsu,
 //! in-range/masked copy, Laplacian/focus score, filter2D, integral image, and template matching.
-use crate::pool::ARRAY_CHUNK as CHUNK;
+use crate::pool::array_chunk;
 use crate::{
     checked_samples, ffi_slice, ffi_slice_mut, parallel_rows_mut, parallel_zip_rows,
 };
@@ -421,7 +421,7 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
     if len == 0 || !(0..=5).contains(&mode) {
         return -1;
     }
-    let rows = len.div_ceil(CHUNK);
+    let rows = len.div_ceil(array_chunk());
     match sample_bytes {
         1 => {
             let (Some(s), Some(d)) = (unsafe { ffi_slice(src, len) }, unsafe { ffi_slice_mut(dst, len) }) else {
@@ -438,7 +438,7 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
             let eff_mode = if mode == 5 { 0 } else { mode };
             #[allow(unused_variables)]
             let use_avx2 = crate::has_avx2();
-            parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
+            parallel_zip_rows(s, d, array_chunk(), array_chunk(), rows, len, 131_072, |_, sc, dc| {
                 #[allow(unused_mut)]
                 let mut i = 0usize;
                 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
@@ -491,7 +491,7 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
             };
             let mv = maxval.round().clamp(0.0, 65535.0) as u16;
             let eff_mode = if mode == 5 { 0 } else { mode };
-            parallel_zip_rows(s, d, CHUNK, CHUNK, rows, len, 131_072, |_, sc, dc| {
+            parallel_zip_rows(s, d, array_chunk(), array_chunk(), rows, len, 131_072, |_, sc, dc| {
                 for (&v, out) in sc.iter().zip(dc.iter_mut()) {
                     *out = match eff_mode {
                         0 => if v > thr_val { mv } else { 0 },
@@ -522,8 +522,8 @@ fn range_mask<T: Copy + PartialOrd + Sync>(
         let lower: [T; C] = lo[..C].try_into().unwrap();
         let upper: [T; C] = hi[..C].try_into().unwrap();
         let n = dst.len();
-        let rows = n.div_ceil(CHUNK);
-        parallel_zip_rows(src, dst, CHUNK * C, CHUNK, rows, n, 65_536, |_, sc, dc| {
+        let rows = n.div_ceil(array_chunk());
+        parallel_zip_rows(src, dst, array_chunk() * C, array_chunk(), rows, n, 65_536, |_, sc, dc| {
             for (px, out) in sc.chunks_exact(C).zip(dc) {
                 let mut ok = true;
                 for c in 0..C {
@@ -650,9 +650,9 @@ fn copy_masked_typed<T: Copy + Send + Sync>(
     src: &[T], mask: &[u8], dst: &mut [T], pixels: usize, ch: usize,
     prefix: impl Fn(&[T], &[u8], &mut [T]) -> usize + Sync,
 ) {
-    let rows = pixels.div_ceil(CHUNK);
-    parallel_zip_rows(src, dst, CHUNK * ch, CHUNK * ch, rows, pixels, 65_536, |r0, sc, dc| {
-        let start = r0 * CHUNK;
+    let rows = pixels.div_ceil(array_chunk());
+    parallel_zip_rows(src, dst, array_chunk() * ch, array_chunk() * ch, rows, pixels, 65_536, |r0, sc, dc| {
+        let start = r0 * array_chunk();
         let ms = &mask[start..start + dc.len() / ch];
         let first = prefix(sc, ms, dc);
         for (i, &m) in ms.iter().enumerate().skip(first) {

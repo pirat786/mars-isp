@@ -11,6 +11,16 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_config_without_optional_packages(self):
+        raw = mars.Image.from_buffer(bytearray(64 * 64 * 2), 64, 64, dtype="uint16")
+        cfg = mars.Config.from_dict(mars.Config().to_dict())
+        cfg.runtime.timings = True
+        cfg.runtime.reuse_buffers = True
+        self.assertIsInstance(cfg.run(raw), mars.Image)
+        self.assertIn("demosaic", cfg.timings)
+        self.assertIn("resize", cfg.operations())
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_rotation_and_closure(self):
         import random
         raw = random.Random(123).randbytes(128 * 128)

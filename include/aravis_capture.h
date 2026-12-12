@@ -625,6 +625,15 @@ MarsStitchResult mars_isp_stitch_sad_v1(
     size_t stride_step, int32_t metric, float roi_margin, int32_t coarse_to_fine,
     float min_confidence, const MarsStitchConfig *cfg_ptr,
     MarsStitchAlignment *out_alignments, size_t out_alignments_cap);
+/* Thread-local processing options. Exchange twice on the same thread to restore. */
+typedef struct {
+    uint32_t threads, disable_avx2, block_size, levels, coarse_size, radius;
+    uint32_t phase_enabled, window, band_divisor, grid, guard, rotation_tile;
+    uint32_t dark_level, bright_level;
+    double scale, link_threshold, residual, max_angle, rotation_gap, max_mad;
+} MarsProcessingOptions;
+int mars_isp_swap_options_v1(MarsProcessingOptions *options);
+
 typedef struct {
     double min_focus, min_focus_ratio, min_mean, max_mean, max_clipped_pct, max_dark_pct, duplicate_mae;
     size_t lookback;

@@ -60,16 +60,18 @@ fn inspect(view: ImageView<'_>, gray: &mut [u8], limits: &QualityLimits) -> Fram
         });
         &*gray
     };
+    let opt = crate::settings::current();
+    let clip = (opt.bright_level as f32 - 0.5) / 255.0;
     let mut focus = 0.0;
     let mut stats = [0f32; 5];
     // Dimensions and packing were checked; both outputs are independent stack values.
     unsafe {
         mars_isp_laplacian_v1(data.as_ptr(), std::ptr::null_mut(), w, h, 1, &mut focus);
-        mars_isp_frame_stats_v2(data.as_ptr(), w, h, 1, 1, 255., 0.98, 1, &mut stats);
+        mars_isp_frame_stats_v2(data.as_ptr(), w, h, 1, 1, 255., clip, 1, &mut stats);
     }
     // Match frame_stats(step=1): omit the outermost pixel on all sides.
     let dark: usize = data[w..w*(h-1)].chunks_exact(w)
-        .map(|r| r[1..w-1].iter().filter(|&&v| v <= 5).count()).sum();
+        .map(|r| r[1..w-1].iter().filter(|&&v| v <= opt.dark_level as u8).count()).sum();
     let dark_pct = dark as f64 * 100.0 / ((w-2)*(h-2)) as f64;
     let mean = f64::from(stats[2]);
     let clipped_pct = f64::from(stats[3]);

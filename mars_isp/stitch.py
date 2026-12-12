@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from time import perf_counter_ns
 from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 from mars_isp.image import Image
@@ -491,7 +492,7 @@ def align_pyramid(frames, *, axis="horizontal", min_overlap=None, max_drift=8,
 
 def stitch_pyramid_with_report(frames, *, axis="horizontal", curve="cosine",
                                blend_width=None, low_band_width=None, correct_rotation=False,
-                               quality="off", quality_options=None, **options):
+                               quality="off", quality_options=None, min_rotation=0.08, timings=None, **options):
     """Stitch with optional quality modes off, report (keep all), or filter.
 
     With checks enabled, each input has a report row. Skipped frames have no
@@ -499,14 +500,21 @@ def stitch_pyramid_with_report(frames, *, axis="horizontal", curve="cosine",
     """
     if curve not in _CURVE_CODES:
         raise ValueError("Unknown blending curve")
+    if not 0 <= min_rotation <= 45:
+        raise ValueError("Invalid minimum rotation")
+    if timings is not None:
+        timings.clear()
+        start = perf_counter_ns()
     if quality not in ("off", "report", "filter"):
         raise ValueError("Expected quality='off', 'report' or 'filter'")
     if quality == "off":
         if quality_options is not None:
             raise ValueError("Choose quality='report' or 'filter' to use quality_options")
         return _stitch_pyramid(frames, axis, curve, blend_width, low_band_width,
-                               correct_rotation, options)
+                               correct_rotation, options, min_rotation, timings)
     audit = frame_quality(frames, **(quality_options or {}))
+    if timings is not None:
+        timings["quality"] = (perf_counter_ns()-start)/1e6
     selected = []
     report = []
     for row in audit:
@@ -518,7 +526,7 @@ def stitch_pyramid_with_report(frames, *, axis="horizontal", curve="cosine",
         raise FrameQualityError("No frames passed quality checks", report)
     try:
         image, placements = _stitch_pyramid([frames[i] for i in selected], axis, curve,
-                                            blend_width, low_band_width, correct_rotation, options)
+                                            blend_width, low_band_width, correct_rotation, options, min_rotation, timings)
     except ValueError as exc:
         raise FrameQualityError(f"Stitching failed on selected frames: {exc}", report) from exc
     for i, placement in zip(selected, placements):
@@ -526,7 +534,9 @@ def stitch_pyramid_with_report(frames, *, axis="horizontal", curve="cosine",
     return image, report
 
 
-def _stitch_pyramid(frames, axis, curve, blend_width, low_band_width, correct_rotation, options):
+def _stitch_pyramid(frames, axis, curve, blend_width, low_band_width, correct_rotation, options, min_rotation, timings):
+    if timings is not None:
+        start = perf_counter_ns()
     if correct_rotation and frames:
         from mars_isp.ops.geo import rotate
         leveled = [frames[0]]
@@ -541,7 +551,7 @@ def _stitch_pyramid(frames, axis, curve, blend_width, low_band_width, correct_ro
                 raise ValueError(f"Cannot initialize rotation for frame {i}: {exc}") from exc
             rc, values = _rotation_result(previous, current, round(seed["dx"]), round(seed["dy"]))
             angle = 0.0
-            if rc == 0 and abs(values[0]) >= 0.08:
+            if rc == 0 and abs(values[0]) >= min_rotation:
                 candidate = rotate(current, -values[0], strict=True)
                 try:
                     check = align_pyramid([previous, candidate], axis=axis, **seed_options)[1]
@@ -552,12 +562,21 @@ def _stitch_pyramid(frames, axis, curve, blend_width, low_band_width, correct_ro
             angles.append(angle)
             leveled.append(current)
         frames = leveled
+        if timings is not None:
+            timings["rotation"] = (perf_counter_ns()-start)/1e6
+            start = perf_counter_ns()
     report = align_pyramid(frames, axis=axis, **options)
     if correct_rotation:
         for row, angle in zip(report, angles):
             row["tilt_deg"] = angle
     positions = [(round(r["x"]), round(r["y"])) for r in report]
-    return stitch_placed(frames, positions, curve, blend_width, low_band_width, axis=axis), report
+    if timings is not None:
+        timings["alignment"] = (perf_counter_ns()-start)/1e6
+        start = perf_counter_ns()
+    image = stitch_placed(frames, positions, curve, blend_width, low_band_width, axis=axis)
+    if timings is not None:
+        timings["blend"] = (perf_counter_ns()-start)/1e6
+    return image, report
 
 
 def stitch_placed(

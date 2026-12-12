@@ -1,6 +1,6 @@
 //! Encoded sRGB, D65 XYZ/Lab and signed full-range YUV. Packed RGB order.
 use crate::{ffi_slice, ffi_slice_mut, parallel_zip_rows};
-use crate::pool::ARRAY_CHUNK as CHUNK;
+use crate::pool::array_chunk;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -88,7 +88,7 @@ fn pixels<S: Channel, D: Channel>(
 ) -> i32 {
     let n = src.len() / 3;
     let invalid = AtomicBool::new(false);
-    parallel_zip_rows(src, dst, CHUNK * 3, CHUNK * 3, n.div_ceil(CHUNK), n, 131072, |_, a, b| {
+    parallel_zip_rows(src, dst, array_chunk() * 3, array_chunk() * 3, n.div_ceil(array_chunk()), n, 131072, |_, a, b| {
         for (&p, q) in a.as_chunks::<3>().0.iter().zip(b.as_chunks_mut::<3>().0) {
             let v = p.map(Into::into);
             if size_of::<S>() == 4 && !v.iter().all(|x| x.is_finite()) {
@@ -161,8 +161,8 @@ pub unsafe extern "C" fn mars_isp_delta_e76_v1(
     let Some(b) = (unsafe { ffi_slice(right, len) }) else { return -1 };
     let Some(d) = (unsafe { ffi_slice_mut(dst, pixels) }) else { return -1 };
     let invalid = AtomicBool::new(false);
-    parallel_zip_rows(a, d, CHUNK * 3, CHUNK, pixels.div_ceil(CHUNK), pixels, 131072, |row, l, out| {
-        let r = &b[row * CHUNK * 3..][..l.len()];
+    parallel_zip_rows(a, d, array_chunk() * 3, array_chunk(), pixels.div_ceil(array_chunk()), pixels, 131072, |row, l, out| {
+        let r = &b[row * array_chunk() * 3..][..l.len()];
         for ((x, y), v) in l.as_chunks::<3>().0.iter().zip(r.as_chunks::<3>().0).zip(out) {
             let dl = x[0] as f64 - y[0] as f64;
             let da = x[1] as f64 - y[1] as f64;

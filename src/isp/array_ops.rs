@@ -1,6 +1,6 @@
 //! Packed arrays are split into outer blocks, axis elements and inner lanes.
 use crate::{ffi_slice, ffi_slice_mut, parallel_rows_mut, parallel_zip_rows};
-use crate::pool::ARRAY_CHUNK as CHUNK;
+use crate::pool::array_chunk;
 
 const PARALLEL: usize = 131_072;
 
@@ -105,7 +105,7 @@ unsafe fn choose<T: Sample>(
     let a = unsafe { ffi_slice(x.cast::<T>(), if scalars & 1 == 0 { len } else { 1 }) }?;
     let b = unsafe { ffi_slice(y.cast::<T>(), if scalars & 2 == 0 { len } else { 1 }) }?;
     let d = unsafe { ffi_slice_mut(dst.cast::<T>(), len) }?;
-    let chunk = CHUNK * repeat;
+    let chunk = array_chunk() * repeat;
     parallel_rows_mut(d, chunk, len.div_ceil(chunk), len, PARALLEL, |row, sub| {
         let start = row * chunk;
         match repeat {
@@ -201,7 +201,7 @@ pub unsafe extern "C" fn mars_isp_interp_v1(
         }
         4 => {
             let Some(s) = (unsafe { ffi_slice(src.cast::<f32>(), len) }) else { return -1 };
-            parallel_zip_rows(s, d, CHUNK, CHUNK, len.div_ceil(CHUNK), len, PARALLEL, |_, a, b| {
+            parallel_zip_rows(s, d, array_chunk(), array_chunk(), len.div_ceil(array_chunk()), len, PARALLEL, |_, a, b| {
                 for (&x, y) in a.iter().zip(b) { *y = interpolate(x as f64, xs, ys); }
             });
         }

@@ -96,13 +96,14 @@ impl Workspace {
     // After removing the integer translation, fit the residual phase plane
     // near the origin. Low frequencies also tolerate bilinear interpolation.
     fn refine(&self, x: usize, y: usize) -> (f64, f64) {
+        let residual = crate::settings::current().residual;
         let (mut xx, mut xy, mut yy, mut xp, mut yp) = (0., 0., 0., 0., 0.);
         for &(i, j, z) in &self.samples {
             let u = i as f64 / self.w as f64;
             let v = j as f64 / self.h as f64;
             let phase = f64::from(z.arg()) / TAU + u*x as f64 + v*y as f64;
             let p = phase.round() - phase;
-            if p.abs() > 0.22 {
+            if p.abs() > residual {
                 continue;
             }
             xx += u*u;
@@ -133,9 +134,12 @@ impl Workspace {
             *z = if power > floor { *z / power.sqrt() } else { Complex32::default() };
         }
         self.samples.clear();
-        let ry = (h/6) as isize;
-        for i in (0..=w/6).step_by(w.div_ceil(384)) {
-            for j in (-ry..=ry).step_by(h.div_ceil(384)) {
+        let opt = crate::settings::current();
+        let divisor = opt.band_divisor as usize;
+        let guard = opt.guard as usize;
+        let ry = (h/divisor) as isize;
+        for i in (0..=w/divisor).step_by(w.div_ceil(opt.grid as usize)) {
+            for j in (-ry..=ry).step_by(h.div_ceil(opt.grid as usize)) {
                 let z = self.a[i*h + j.rem_euclid(h as isize) as usize];
                 if z.norm_sqr() > 0.5 {
                     self.samples.push((i, j, z));
@@ -157,7 +161,7 @@ impl Workspace {
             let dy = j.abs_diff(y);
             for (i, &v) in row.iter().enumerate() {
                 let dx = i.abs_diff(x);
-                if dx.min(w-dx) > 2 || dy.min(h-dy) > 2 {
+                if dx.min(w-dx) > guard || dy.min(h-dy) > guard {
                     other = other.max(v);
                 }
             }

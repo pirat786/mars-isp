@@ -35,7 +35,8 @@ fn rotation(a: ImageView<'_>, b: ImageView<'_>, dx: isize, dy: isize) -> Result<
     if a.format != b.format || w.min(h) < 32 || w.max(h) < 64 {
         return Err(-1);
     }
-    let size = (w.min(h) / 2).clamp(32, 96);
+    let opt = crate::settings::current();
+    let size = (w.min(h) / 2).clamp(32, opt.rotation_tile as usize);
     let mut left = gray(size, size)?;
     let mut right = gray(size, size)?;
     let mut points = Vec::new();
@@ -56,7 +57,7 @@ fn rotation(a: ImageView<'_>, b: ImageView<'_>, dx: isize, dy: isize) -> Result<
                     size, size, 1, 1, 1, shift.as_mut_ptr())
             };
             let [u, v, gap] = shift;
-            if rc == 0 && gap >= 0.055 && u.abs().max(v.abs()) < size as f64 * 0.42 {
+            if rc == 0 && gap >= opt.rotation_gap && u.abs().max(v.abs()) < size as f64 * 0.42 {
                 points.push((x as f64, y as f64, u, v, gap));
             }
         }
@@ -75,7 +76,7 @@ fn rotation(a: ImageView<'_>, b: ImageView<'_>, dx: isize, dy: isize) -> Result<
     let angle = median(&mut angles);
     let mut deviations: Vec<_> = angles.iter().map(|v| (v - angle).abs()).collect();
     let spread = median(&mut deviations);
-    if spread > 0.4 || angle.abs() > 5. { return Err(-2); }
+    if spread > opt.max_mad || angle.abs() > opt.max_angle { return Err(-2); }
     let gap = points.iter().map(|p| p.4).sum::<f64>() / points.len() as f64;
     Ok([angle, gap, spread])
 }

@@ -32,13 +32,31 @@ fn pyramid(view: ImageView<'_>, vertical: bool, overlap: usize) -> Result<Vec<Im
             gray.data[i] = gray_sample(p);
         }
     }
+    let opt = crate::settings::current();
     let mut levels = vec![gray];
     while let Some(last) = levels.last() {
-        if last.width.max(last.height) <= 128 || last.width.min(last.height) < 48
-            || overlap >> levels.len() < 6 {
+        if (opt.levels > 0 && levels.len() >= opt.levels as usize)
+            || last.width.max(last.height) <= opt.coarse_size as usize
+            || last.width.min(last.height) < 48 {
             break;
         }
-        let smaller = super::align::downscale_view(last.as_view(), 2).map_err(|_| -1)?;
+        let smaller = if opt.scale == 0.5 {
+            // Preserve the original integer box filter and rounding.
+            if overlap >> levels.len() < 6 { break; }
+            super::align::downscale_view(last.as_view(), 2).map_err(|_| -1)?
+        } else {
+            let nw = (last.width as f64 * opt.scale).round() as usize;
+            let nh = (last.height as f64 * opt.scale).round() as usize;
+            if nw.min(nh) < 16 || overlap as f64 * (nw as f64 / w as f64) < 6.0 { break; }
+            let mut dst = ImageBuf::new(nw, nh, PixelFormat::Gray8).map_err(|_| -1)?;
+            // Packed grayscale allocations are distinct and sized for their dimensions.
+            let rc = unsafe {
+                crate::mars_isp_resize_v1(last.data.as_ptr(), last.width, last.height,
+                                         dst.data.as_mut_ptr(), nw, nh, 1, 1, 1)
+            };
+            if rc != 0 { return Err(-1); }
+            dst
+        };
         levels.push(smaller);
     }
     Ok(levels)
@@ -92,8 +110,9 @@ pub(super) fn correlation(a: &ImageBuf, b: &ImageBuf, x: usize, y: isize) -> Opt
 fn search(a: &ImageBuf, b: &ImageBuf, bounds: (isize, isize),
           seed: Option<(isize, isize)>, sad: bool) -> Option<Candidate> {
     let (mx, my) = bounds;
+    let r = crate::settings::current().radius as isize;
     let (x0, x1, y0, y1) = match seed {
-        Some((x,y)) => ((x-2).max(0), (x+2).min(mx), (y-2).max(-my), (y+2).min(my)),
+        Some((x,y)) => ((x-r).max(0), (x+r).min(mx), (y-r).max(-my), (y+r).min(my)),
         None => (0, mx, -my, my),
     };
     if x0 > x1 || y0 > y1 { return None; }
@@ -150,12 +169,15 @@ fn pair(a: &[ImageBuf], b: &[ImageBuf], opt: &Options) -> Option<PyramidPlacemen
     let top = a.len()-1;
     let (w,h) = (a[top].width, a[top].height);
     let mut phase = [0.; 3];
-    // Both gray buffers are packed and the output is a separate three-double array.
-    let rc = unsafe {
-        mars_isp_phase_correlate_v1(a[top].data.as_ptr(), b[top].data.as_ptr(),
-                                   w, h, 1, 1, 0, phase.as_mut_ptr())
-    };
-    if rc != 0 { return None; }
+    let settings = crate::settings::current();
+    if settings.phase_enabled != 0 {
+        // Both gray buffers are packed and the output is a separate three-double array.
+        let rc = unsafe {
+            mars_isp_phase_correlate_v1(a[top].data.as_ptr(), b[top].data.as_ptr(),
+                                       w, h, 1, 1, settings.window, phase.as_mut_ptr())
+        };
+        if rc != 0 { return None; }
+    }
     let run = |fallback: bool| {
         let mut seed = if fallback { None } else {
             // Phase measures motion of image content, opposite to frame placement.
@@ -165,11 +187,24 @@ fn pair(a: &[ImageBuf], b: &[ImageBuf], opt: &Options) -> Option<PyramidPlacemen
         };
         let mut found = None;
         for level in (0..=top).rev() {
-            let scale = 1usize << level;
-            let bounds = ((a[0].width-opt.overlap).div_ceil(scale) as isize,
-                          opt.drift.div_ceil(scale) as isize);
+            let bounds = if settings.scale == 0.5 {
+                let scale = 1usize << level;
+                ((a[0].width-opt.overlap).div_ceil(scale) as isize,
+                 opt.drift.div_ceil(scale) as isize)
+            } else {
+                let scaled = |v, dim, full| (v as f64 * dim as f64 / full as f64).ceil() as isize;
+                (scaled(a[0].width-opt.overlap, a[level].width, a[0].width),
+                 scaled(opt.drift, a[level].height, a[0].height))
+            };
             let p = search(&a[level], &b[level], bounds, seed, fallback && opt.sad)?;
-            seed = Some((2*p.x, 2*p.y));
+            if level > 0 {
+                let expand = |v, dim, larger| {
+                    if settings.scale == 0.5 { 2*v }
+                    else { (v as f64 * larger as f64 / dim as f64).round() as isize }
+                };
+                seed = Some((expand(p.x, a[level].width, a[level-1].width),
+                             expand(p.y, a[level].height, a[level-1].height)));
+            }
             found = Some(p);
         }
         found.filter(|p| p.ncc >= opt.minimum)
@@ -260,7 +295,7 @@ pub unsafe extern "C" fn mars_isp_stitch_pyramid_v1(
             let seed = (x.round() as isize,y.round() as isize);
             if seed.0 <= limit {
                 if let Some(p) = search(&old[0],&next[0],(limit,(h/2) as isize),Some(seed),false) {
-                    if p.ncc >= minimum.max(0.75) {
+                    if p.ncc >= minimum.max(crate::settings::current().link_threshold) {
                         links[i] = Some(refine(&old[0],&next[0],p));
                     }
                 }

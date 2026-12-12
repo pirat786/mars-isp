@@ -92,6 +92,8 @@ static MAX_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomic
 
 #[cfg(not(target_os = "android"))]
 pub(crate) fn resolve_max_threads() -> usize {
+    let local = settings::current().threads;
+    if local > 0 { return local as usize; }
     let explicit = MAX_THREADS.load(core::sync::atomic::Ordering::Relaxed);
     if explicit > 0 {
         return explicit;
@@ -166,7 +168,7 @@ pub extern "C" fn mars_isp_get_num_threads_v1() -> usize {
 pub(crate) fn has_avx2() -> bool {
     #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
     {
-        std::arch::is_x86_feature_detected!("avx2")
+        settings::current().disable_avx2 == 0 && std::arch::is_x86_feature_detected!("avx2")
     }
     #[cfg(not(all(target_arch = "x86_64", not(target_os = "android"))))]
     {
@@ -228,7 +230,8 @@ macro_rules! simd_dispatch {
 #[unsafe(no_mangle)]
 pub extern "C" fn mars_isp_simd_caps_v1() -> u32 {
     let mut caps = 0u32;
-    if has_avx2() {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    if std::arch::is_x86_feature_detected!("avx2") {
         caps |= 1;
     }
     #[cfg(target_arch = "aarch64")]
@@ -388,6 +391,11 @@ pub(crate) fn median9_f32(mut v: [f32; 9]) -> f32 {
     }
     median9_network!(v, cs)
 }
+
+#[cfg(not(target_os = "android"))]
+mod settings;
+#[cfg(not(target_os = "android"))]
+pub use settings::{ProcessingOptions, mars_isp_swap_options_v1};
 
 mod pool;
 pub(crate) use pool::{

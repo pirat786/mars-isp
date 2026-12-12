@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from math import isfinite
 from typing import Any, Callable
+from time import perf_counter_ns
 
 from mars_isp._buffers import storage
 from mars_isp.image import Image, _Buffer, _DType
@@ -286,6 +287,8 @@ class IspPipeline:
     post_hook: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
 
     exposure_ev: float = 0.0
+    wb_luma_floor: float = 0.004
+    wb_target_samples: int = 80_000
 
     def _exposure_factor(self) -> float:
         ev = float(self.exposure_ev)
@@ -355,8 +358,18 @@ class IspPipeline:
         parts.extend(self.post_steps)
         return " -> ".join(parts)
 
-    def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0, *, workspace: IspWorkspace | None = None):
+    def run(self, raw: Any, pattern: str = "RGGB", white_level: float = 1023.0, *, workspace: IspWorkspace | None = None, timings=None):
         """Execute the configured pipeline on a 2D uint8/uint16 Bayer array."""
+        if timings is not None:
+            timings.clear()
+            last = perf_counter_ns()
+
+        def mark(name):
+            nonlocal last
+            now = perf_counter_ns()
+            timings[name] = timings.get(name, 0.) + (now-last)/1e6
+            last = now
+
         buffers = storage(raw)
 
         native_buffer = isinstance(raw, Image)
@@ -370,9 +383,13 @@ class IspPipeline:
                 work = _step_dpc(work, self, wl, workspace)
             else:
                 work = RAW_STEPS[step](work, self, wl)
+            if timings is not None:
+                mark("raw."+step)
 
         if self.black_level_pct > 0.0 and "black_level" not in self.raw_steps:
             work = _step_black_level(work, self, wl)
+            if timings is not None:
+                mark("raw.black_level")
 
         if work.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
             max_v = 255.0 if wl <= 255.5 else 65535.0
@@ -385,6 +402,8 @@ class IspPipeline:
 
         dem_buf = workspace.get_demosaic((*work_dem.shape, 3), work_dem.dtype) if workspace is not None else None
         rgb = ops.demosaic(work_dem, pattern, out=dem_buf, method=self.demosaic)
+        if timings is not None:
+            mark("demosaic")
         if rgb is None:
             raise RuntimeError(f"mars_isp.demosaic unavailable for method={self.demosaic!r}")
 
@@ -395,10 +414,16 @@ class IspPipeline:
                 table = buffers.asarray(table)
             dest = workspace.get_out(rgb.shape, out_dtype) if workspace is not None else None
             out = ops.apply_lut(rgb, table, out=dest, strict=True)
+            if timings is not None:
+                mark("raw_lut")
             if self.ring_mask is not None and "mask_ring" in self.post_steps:
                 out = _step_mask_ring(out, self)
+                if timings is not None:
+                    mark("post.mask_ring")
             if "flip" in self.post_steps:
                 out = _step_flip(out, self)
+                if timings is not None:
+                    mark("post.flip")
             return out
 
         if native_buffer:
@@ -431,14 +456,19 @@ class IspPipeline:
             wb_floor=self.wb_floor, wb_ceil=self.wb_ceil,
             gain_min=self.wb_gain_min, gain_max=self.wb_gain_max,
             lift_max=self.lift_max, lift_deadband=self.lift_deadband,
+            luma_floor=self.wb_luma_floor, target_samples=self.wb_target_samples,
         )
         if wb_lift is not None:
             gains, auto_lift = wb_lift
         else:
             gains, auto_lift = (gains_in or (1.0, 1.0, 1.0)), 1.0
+        if timings is not None:
+            mark("awb_lift")
 
         if self.do_neutralize_clipped:
             ops.neutralize_clipped(rgb_in, wl, gains, green_frac=float(self.green_clip_frac))
+            if timings is not None:
+                mark("neutralize")
 
         lift_val = float(self.lift) if self.lift is not None else float(auto_lift)
         if self.exposure_ev:
@@ -455,6 +485,8 @@ class IspPipeline:
         )
         if out is None:
             raise RuntimeError("mars_isp.finish_still_rgb unavailable")
+        if timings is not None:
+            mark("finish")
 
         if self.post_hook is not None:
             out = buffers.ascontiguousarray(self.post_hook(out))
@@ -480,6 +512,8 @@ class IspPipeline:
                 )
                 if fused is not None:
                     out = fused
+                    if timings is not None:
+                        mark("post.chroma_nr+defringe")
                     idx += 2
                     continue
             if step == "chroma_nr":
@@ -488,6 +522,8 @@ class IspPipeline:
                 out = _step_flip(out, self, workspace)
             else:
                 out = POST_STEPS[step](out, self)
+            if timings is not None:
+                mark("post."+step)
             idx += 1
 
         return out

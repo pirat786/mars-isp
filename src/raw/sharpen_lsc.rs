@@ -829,7 +829,7 @@ pub unsafe extern "C" fn mars_isp_stack_accum_u16_v1(
     let mn_s = unsafe { slice::from_raw_parts_mut(mn, len) };
     let mx_s = unsafe { slice::from_raw_parts_mut(mx, len) };
 
-    let threads = crate::parallel_threads(len.div_ceil(crate::pool::ARRAY_CHUNK), len, 131_072);
+    let threads = crate::parallel_threads(len.div_ceil(crate::pool::array_chunk()), len, 131_072);
     let update_chunk = |p_c: &[u16], s_c: &mut [f32], n_c: &mut [u16], x_c: &mut [u16]| {
         for (((&pv, sv), nv), xv) in p_c.iter().zip(s_c.iter_mut()).zip(n_c.iter_mut()).zip(x_c.iter_mut()) {
             *sv += f32::from(pv);

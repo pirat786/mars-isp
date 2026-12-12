@@ -1,0 +1,460 @@
+{
+  "version": 1,
+  "profile": "balanced",
+  "settings": {
+    "runtime": {
+      "threads": 12,
+      "simd": "auto",
+      "block_size": 4096,
+      "reuse_buffers": false,
+      "timings": true
+    },
+    "isp": {
+      "pattern": "RGGB",
+      "white_level": 1023.0,
+      "raw_steps": [
+        "dpc",
+        "bayer_nr"
+      ],
+      "post_steps": [
+        "chroma_nr",
+        "defringe"
+      ],
+      "raw_only": false,
+      "demosaic": "malvar5x5",
+      "hotpix_sigma": 6.0,
+      "dpc_abs_thr": 12.0,
+      "dpc_rel_thr": 0.3,
+      "bayer_nr_strength": 1.0,
+      "black_level_pct": 0.0,
+      "awb": {
+        "enabled": true,
+        "gains": null,
+        "ring": [
+          0.32,
+          0.78
+        ],
+        "chroma_max": 0.22,
+        "target_med": 0.16,
+        "floor": 0.02,
+        "ceil": 0.9,
+        "gain_min": 0.01,
+        "gain_max": 4.0,
+        "luma_floor": 0.004,
+        "target_samples": 80000
+      },
+      "ccm": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "use_ccm": true,
+      "highlight_threshold": 0.7,
+      "do_neutralize_clipped": false,
+      "green_clip_frac": 0.98,
+      "exposure_ev": 1.5,
+      "lift": null,
+      "lift_max": 3.5,
+      "lift_deadband": 1.05,
+      "gamma": 1.0,
+      "shoulder": 0.0,
+      "shade": null,
+      "out16": false,
+      "chroma_nr_strength": 4,
+      "chroma_gray_floor": true,
+      "chroma_gray_y_lo": 12.0,
+      "chroma_gray_y_span": 36.0,
+      "defringe_strength": 0.85,
+      "defringe": {
+        "contrast_lo": 0.12,
+        "contrast_hi": 0.3,
+        "bright_lo": 0.35,
+        "bright_span": 0.2,
+        "sobel_gain": 4.0,
+        "luma_shift": 0.704,
+        "max_frac": 0.12
+      },
+      "sharpen": {
+        "enabled": true,
+        "amount": 0.8,
+        "spike_thresh": 6.0
+      },
+      "ring_mask": null,
+      "hflip": false,
+      "vflip": false
+    },
+    "stitch": {
+      "axis": "horizontal",
+      "min_overlap": null,
+      "max_drift": 8,
+      "min_confidence": 0.55,
+      "fallback": "zncc",
+      "curve": "cosine",
+      "blend_width": null,
+      "low_band_width": null,
+      "pyramid": {
+        "levels": 5,
+        "scale": 0.5,
+        "coarse_size": 128,
+        "search_radius": 2
+      },
+      "phase": {
+        "enabled": true,
+        "window": false,
+        "threshold": 0.12,
+        "band_divisor": 6,
+        "sample_grid": 384,
+        "guard_radius": 2,
+        "residual": 0.22
+      },
+      "rotation": {
+        "enabled": true,
+        "min_angle": 0.08,
+        "max_angle": 10.0,
+        "min_gap": 0.055,
+        "max_mad": 0.4,
+        "tile": 96
+      },
+      "drift": {
+        "enabled": true,
+        "link_threshold": 0.75
+      },
+      "closure": {
+        "min_overlap": null,
+        "max_overlap": null,
+        "max_drift": 4,
+        "min_confidence": 0.65
+      }
+    },
+    "quality": {
+      "mode": "report",
+      "min_focus": 35.0,
+      "min_focus_ratio": 0.25,
+      "min_mean": 15.0,
+      "max_mean": 240.0,
+      "dark_level": 5,
+      "bright_level": 250,
+      "max_clipped_pct": 5.0,
+      "max_dark_pct": 60.0,
+      "duplicate_mae": 1.5,
+      "lookback": 1
+    }
+  },
+  "operations": {
+    "resize": {
+      "width": 512,
+      "height": 512,
+      "mode": "area"
+    }
+  },
+  "cameras": {
+    "C1": {
+      "version": 1,
+      "profile": "balanced",
+      "settings": {
+        "runtime": {
+          "threads": 12,
+          "simd": "auto",
+          "block_size": 4096,
+          "reuse_buffers": false,
+          "timings": true
+        },
+        "isp": {
+          "pattern": "RGGB",
+          "white_level": 1023.0,
+          "raw_steps": [
+            "dpc",
+            "bayer_nr"
+          ],
+          "post_steps": [
+            "chroma_nr",
+            "defringe"
+          ],
+          "raw_only": false,
+          "demosaic": "malvar5x5",
+          "hotpix_sigma": 6.0,
+          "dpc_abs_thr": 12.0,
+          "dpc_rel_thr": 0.3,
+          "bayer_nr_strength": 1.0,
+          "black_level_pct": 0.0,
+          "awb": {
+            "enabled": true,
+            "gains": null,
+            "ring": [
+              0.32,
+              0.78
+            ],
+            "chroma_max": 0.22,
+            "target_med": 0.16,
+            "floor": 0.02,
+            "ceil": 0.9,
+            "gain_min": 0.01,
+            "gain_max": 4.0,
+            "luma_floor": 0.004,
+            "target_samples": 80000
+          },
+          "ccm": [
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "use_ccm": true,
+          "highlight_threshold": 0.7,
+          "do_neutralize_clipped": false,
+          "green_clip_frac": 0.98,
+          "exposure_ev": 1.5,
+          "lift": null,
+          "lift_max": 3.5,
+          "lift_deadband": 1.05,
+          "gamma": 1.0,
+          "shoulder": 0.0,
+          "shade": null,
+          "out16": false,
+          "chroma_nr_strength": 4,
+          "chroma_gray_floor": true,
+          "chroma_gray_y_lo": 12.0,
+          "chroma_gray_y_span": 36.0,
+          "defringe_strength": 0.85,
+          "defringe": {
+            "contrast_lo": 0.12,
+            "contrast_hi": 0.3,
+            "bright_lo": 0.35,
+            "bright_span": 0.2,
+            "sobel_gain": 4.0,
+            "luma_shift": 0.704,
+            "max_frac": 0.12
+          },
+          "sharpen": {
+            "enabled": true,
+            "amount": 0.8,
+            "spike_thresh": 6.0
+          },
+          "ring_mask": null,
+          "hflip": false,
+          "vflip": false
+        },
+        "stitch": {
+          "axis": "horizontal",
+          "min_overlap": null,
+          "max_drift": 8,
+          "min_confidence": 0.55,
+          "fallback": "zncc",
+          "curve": "cosine",
+          "blend_width": null,
+          "low_band_width": null,
+          "pyramid": {
+            "levels": 5,
+            "scale": 0.5,
+            "coarse_size": 128,
+            "search_radius": 2
+          },
+          "phase": {
+            "enabled": true,
+            "window": false,
+            "threshold": 0.12,
+            "band_divisor": 6,
+            "sample_grid": 384,
+            "guard_radius": 2,
+            "residual": 0.22
+          },
+          "rotation": {
+            "enabled": true,
+            "min_angle": 0.08,
+            "max_angle": 10.0,
+            "min_gap": 0.055,
+            "max_mad": 0.4,
+            "tile": 96
+          },
+          "drift": {
+            "enabled": true,
+            "link_threshold": 0.75
+          },
+          "closure": {
+            "min_overlap": null,
+            "max_overlap": null,
+            "max_drift": 4,
+            "min_confidence": 0.65
+          }
+        },
+        "quality": {
+          "mode": "report",
+          "min_focus": 35.0,
+          "min_focus_ratio": 0.25,
+          "min_mean": 15.0,
+          "max_mean": 240.0,
+          "dark_level": 5,
+          "bright_level": 250,
+          "max_clipped_pct": 5.0,
+          "max_dark_pct": 60.0,
+          "duplicate_mae": 1.5,
+          "lookback": 1
+        }
+      },
+      "operations": {
+        "resize": {
+          "width": 512,
+          "height": 512,
+          "mode": "area"
+        }
+      }
+    },
+    "C2": {
+      "version": 1,
+      "profile": "fast",
+      "settings": {
+        "runtime": {
+          "threads": 0,
+          "simd": "auto",
+          "block_size": 4096,
+          "reuse_buffers": false,
+          "timings": false
+        },
+        "isp": {
+          "pattern": "RGGB",
+          "white_level": 1023.0,
+          "raw_steps": [
+            "dpc"
+          ],
+          "post_steps": [],
+          "raw_only": false,
+          "demosaic": "ea",
+          "hotpix_sigma": 6.0,
+          "dpc_abs_thr": 12.0,
+          "dpc_rel_thr": 0.3,
+          "bayer_nr_strength": 1.0,
+          "black_level_pct": 0.0,
+          "awb": {
+            "enabled": true,
+            "gains": null,
+            "ring": [
+              0.32,
+              0.78
+            ],
+            "chroma_max": 0.22,
+            "target_med": 0.16,
+            "floor": 0.02,
+            "ceil": 0.9,
+            "gain_min": 0.01,
+            "gain_max": 4.0,
+            "luma_floor": 0.004,
+            "target_samples": 20000
+          },
+          "ccm": [
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "use_ccm": true,
+          "highlight_threshold": 0.7,
+          "do_neutralize_clipped": false,
+          "green_clip_frac": 0.98,
+          "exposure_ev": 0.0,
+          "lift": null,
+          "lift_max": 3.5,
+          "lift_deadband": 1.05,
+          "gamma": 1.0,
+          "shoulder": 0.0,
+          "shade": null,
+          "out16": false,
+          "chroma_nr_strength": 4,
+          "chroma_gray_floor": true,
+          "chroma_gray_y_lo": 12.0,
+          "chroma_gray_y_span": 36.0,
+          "defringe_strength": 0.85,
+          "defringe": {
+            "contrast_lo": 0.12,
+            "contrast_hi": 0.3,
+            "bright_lo": 0.35,
+            "bright_span": 0.2,
+            "sobel_gain": 4.0,
+            "luma_shift": 0.704,
+            "max_frac": 0.12
+          },
+          "sharpen": {
+            "enabled": false,
+            "amount": 0.25,
+            "spike_thresh": 6.0
+          },
+          "ring_mask": null,
+          "hflip": false,
+          "vflip": false
+        },
+        "stitch": {
+          "axis": "horizontal",
+          "min_overlap": null,
+          "max_drift": 8,
+          "min_confidence": 0.55,
+          "fallback": "zncc",
+          "curve": "cosine",
+          "blend_width": null,
+          "low_band_width": null,
+          "pyramid": {
+            "levels": 0,
+            "scale": 0.5,
+            "coarse_size": 64,
+            "search_radius": 2
+          },
+          "phase": {
+            "enabled": true,
+            "window": false,
+            "threshold": 0.15,
+            "band_divisor": 6,
+            "sample_grid": 384,
+            "guard_radius": 2,
+            "residual": 0.22
+          },
+          "rotation": {
+            "enabled": false,
+            "min_angle": 0.08,
+            "max_angle": 5.0,
+            "min_gap": 0.055,
+            "max_mad": 0.4,
+            "tile": 96
+          },
+          "drift": {
+            "enabled": false,
+            "link_threshold": 0.75
+          },
+          "closure": {
+            "min_overlap": null,
+            "max_overlap": null,
+            "max_drift": 4,
+            "min_confidence": 0.65
+          }
+        },
+        "quality": {
+          "mode": "off",
+          "min_focus": 20.0,
+          "min_focus_ratio": 0.15,
+          "min_mean": 15.0,
+          "max_mean": 240.0,
+          "dark_level": 5,
+          "bright_level": 250,
+          "max_clipped_pct": 10.0,
+          "max_dark_pct": 60.0,
+          "duplicate_mae": 0.0,
+          "lookback": 1
+        }
+      },
+      "operations": {}
+    }
+  }
+}

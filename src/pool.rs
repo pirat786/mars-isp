@@ -1,6 +1,9 @@
 // Flat buffers use synthetic rows to partition work on aligned boundaries.
 #[cfg(not(target_os = "android"))]
-pub(crate) const ARRAY_CHUNK: usize = 4096;
+#[inline]
+pub(crate) fn array_chunk() -> usize {
+    crate::settings::current().block_size as usize
+}
 
 /// Each kernel supplies the workload at which two participants pay off.
 /// Scale with work, without allocating more workers than independent rows.
@@ -243,7 +246,8 @@ mod worker_pool {
 
 #[cfg(not(target_os = "android"))]
 pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usize, f: F) {
-    worker_pool::parallel_for(n_tasks, max_threads, &f);
+    let options = crate::settings::current();
+    worker_pool::parallel_for(n_tasks, max_threads, &|i| crate::settings::scoped(options, || f(i)));
 }
 
 #[cfg(target_os = "android")]

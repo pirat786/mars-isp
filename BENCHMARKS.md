@@ -327,3 +327,18 @@ python tests/bench_ring.py raw_photo1_c1.png stitched_orig_c1.png --threads 8 --
 ```powershell
 python tests/bench_frame_quality.py raw_photo1_c1.png stitched_orig_c1.png --threads 8 --runs 9 --json frame-quality.json
 ```
+
+## Профили камер и стоимость вызова
+
+Windows x86-64, release, 8 потоков, NumPy 2.5.4. Медиана 15 запусков после прогрева с чередованием порядка. Центр каждого PNG размером 512 × 512 преобразован в синтетическую мозаику RGGB uint16 с умножением на 4. Чтение и подготовка исключены. Замеры включают вызов Python и применение настроек, таймеры этапов отключены.
+
+| Источник | IspPipeline, мс | balanced, мс | fast, мс | quality, мс | absdiff NumPy, мс | absdiff через cfg.call, мс |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| raw_photo1_c1.png | 6.8193 | 6.7756 | 1.4293 | 7.1729 | 1.7261 | 0.4027 |
+| stitched_orig_c1.png | 6.7284 | 6.9128 | 1.6000 | 7.1109 | 1.9724 | 0.3646 |
+
+Выход `balanced` совпал с `IspPipeline` побитово на обоих фрагментах. Время отличалось на −0.6% и +2.7%. Профиль `fast` меняет демозаику и пропускает постобработку. Эти измерения не оценивают качество изображения. Для отдельной операции абсолютной разности двух RGB uint8 сравнивались Rust и `np.abs(a.astype(np.int16)-b).astype(np.uint8)`. Результаты совпали побитово. Отношение медиан составило 4.29× и 5.41×.
+
+```powershell
+python tests/bench_config.py raw_photo1_c1.png stitched_orig_c1.png --json config-bench.json
+```

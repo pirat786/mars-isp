@@ -23,6 +23,51 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Camera profiles and processing settings
+
+Use a matching native build with `mars_isp_swap_options_v1`. Changes take effect on the next configured call. The example assumes a Bayer frame `raw` and overlapping frames `frames`. See [parameter tables and function index](CONFIG_AUDIT.md).
+
+```python
+import mars_isp as mars
+
+cfg = mars.Config("balanced")
+cfg.set_bit_depth(10)
+cfg.isp.exposure_ev = 1.5
+cfg.isp.awb.enabled = True
+cfg.isp.sharpen.enabled = True
+cfg.isp.sharpen.amount = 0.8
+cfg.enable_step("bayer_nr")
+cfg.stitch.pyramid.levels = 5
+cfg.stitch.pyramid.scale = 0.5
+cfg.stitch.phase.threshold = 0.12
+cfg.stitch.rotation.enabled = True
+cfg.stitch.rotation.max_angle = 10
+cfg.stitch.drift.enabled = True
+cfg.quality.mode = "report"
+cfg.quality.min_focus = 35
+cfg.quality.min_focus_ratio = 0.25
+cfg.quality.max_clipped_pct = 5
+cfg.quality.duplicate_mae = 1.5
+cfg.runtime.threads = 12
+cfg.runtime.simd = "auto"
+cfg.runtime.timings = True
+cfg.configure("resize", width=512, height=512, mode="area")
+cfg.remember_camera("C1")
+cfg.remember_camera("C2", mars.Config("fast"))
+cfg.save("camera_config.json")
+
+camera = mars.Config.load("camera_config.json").for_camera("C1")
+rgb = camera.run(raw)
+print(camera.timings)
+preview = camera.call("resize", rgb)
+panorama, report = camera.stitch_frames(frames)
+print(camera.timings)
+```
+
+`balanced` preserves the previous defaults. `custom` starts with the same values. `fast` uses EA, fewer AWB samples, no post stages and no drift correction. `quality` uses RCD, more AWB samples, two-band blending, rotation checks and quality reporting. These are presets, with no automatic guarantee of better results. Use `cfg.reset("balanced")` to clear overrides while retaining camera snapshots. See `cfg.ranges()` and `cfg.operations()` for accepted settings and signatures.
+
+Use one config per concurrent camera. `with cfg.active():` applies only native overrides on the current thread and workers for synchronous calls. Avoid awaiting inside that scope. `cfg.pipeline()` captures ISP settings at that moment. Call `cfg.run()` for live settings and timings. `reuse_buffers=True` allows subsequent calls to overwrite previous output. Copy frames before retaining them. `threads=0` inherits the global limit. `scalar` disables the library's AVX2 dispatch on x86-64. NEON, compiler vectorization and FFT dispatch are independent.
+
 ### Frame quality before stitching
 
 `mars.stitch.frame_quality(frames)` audits a nonempty sequence of matching uint8 gray, RGB or RGBA frames (at least 3×3). Each row lists the original index, acceptance decision, all reasons and measurements. In `stitch_pyramid_with_report`, `quality="off"` preserves the old behavior, `"report"` retains all frames and `"filter"` skips flagged frames before registration. Pass screening thresholds in `quality_options`. The latter two modes return one row per source, with nested `quality` and `skipped` status. If registration fails, `FrameQualityError.report` retains the audit. Review the thresholds for your camera and scene before enabling filtering.
@@ -217,6 +262,62 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Профили камер и настройки обработки
+
+Понадобится сборка с функцией `mars_isp_swap_options_v1`. После установки значения можно менять между кадрами без пересборки. В примере `raw` — кадр Bayer, `frames` — последовательность перекрывающихся кадров. [Таблица настроек и функций](CONFIG_AUDIT.md).
+
+```python
+import mars_isp as mars
+
+cfg = mars.Config("balanced")
+cfg.set_bit_depth(10)
+cfg.isp.exposure_ev = 1.5
+cfg.isp.awb.enabled = True
+cfg.isp.sharpen.enabled = True
+cfg.isp.sharpen.amount = 0.8
+cfg.enable_step("bayer_nr")
+cfg.stitch.pyramid.levels = 5
+cfg.stitch.pyramid.scale = 0.5
+cfg.stitch.phase.threshold = 0.12
+cfg.stitch.rotation.enabled = True
+cfg.stitch.rotation.max_angle = 10
+cfg.stitch.drift.enabled = True
+cfg.quality.mode = "report"
+cfg.quality.min_focus = 35
+cfg.quality.min_focus_ratio = 0.25
+cfg.quality.max_clipped_pct = 5
+cfg.quality.duplicate_mae = 1.5
+cfg.runtime.threads = 12
+cfg.runtime.simd = "auto"
+cfg.runtime.timings = True
+cfg.configure("resize", width=512, height=512, mode="area")
+cfg.remember_camera("C1")
+cfg.remember_camera("C2", mars.Config("fast"))
+cfg.save("camera_config.json")
+
+camera = mars.Config.load("camera_config.json").for_camera("C1")
+rgb = camera.run(raw)
+print(camera.timings)
+preview = camera.call("resize", rgb)
+panorama, report = camera.stitch_frames(frames)
+print(camera.timings)
+```
+
+| Профиль | Изменения |
+| --- | --- |
+| `balanced` | Прежние значения по умолчанию |
+| `custom` | Стартовые значения как у `balanced`, для собственных настроек |
+| `fast` | EA, 20 000 целевых отсчётов AWB, без постобработки и коррекции дрейфа, грубый уровень до 64 пикселей |
+| `quality` | RCD, 160 000 целевых отсчётов AWB, радиус поиска 4, двухполосное смешивание, проверка поворота и отчёт качества |
+
+- `cfg.ranges()` показывает допустимые значения, `cfg.operations()` — сигнатуры. `cfg.reset("balanced")` сбрасывает текущие настройки и сохраняет снимки камер. После изменения копии из `for_camera` повторите `remember_camera` перед сохранением общего файла.
+- `raw_steps` и `post_steps` задают порядок. Явно указанный шаг выполняется и без автоматического добавления. Для выключения используйте `cfg.enable_step("sharpen_y", False)`. Выключение `flip`, `mask_ring` и `black_level` этим методом сбрасывает и соответствующие параметры. Карты и обработчики передаются в `cfg.run(raw, defect_map=..., linear_hook=...)`.
+- `cfg.set_bit_depth(12)` устанавливает уровень белого 4095. Упакованные данные нужно предварительно распаковать. Отключение AWB задаёт единичные коэффициенты каналов. Для фиксированного усиления задайте также `cfg.isp.lift = 1.0`.
+- `levels=0` выбирает глубину автоматически. Положительное число ограничивает её сверху с учётом исходного уровня, размеров и перекрытия. `quality.mode` принимает `off`, `report` или `filter`. Для отдельных этапов есть `cfg.frame_quality`, `cfg.phase_correlate`, `cfg.align` и `cfg.close_panorama`.
+- `cfg.pipeline()` создаёт снимок ISP. Для живых изменений используйте `cfg.run`. `cfg.timings` содержит миллисекунды последнего вызова. Объединённые операции измеряются вместе. `cfg.configure` задаёт аргументы одноимённого `cfg.call`. Явные аргументы имеют приоритет.
+- Для каждой параллельной камеры создайте отдельный экземпляр. Блок `with cfg.active():` применяет нативные настройки к текущему потоку и его рабочим потокам. Внутри используйте синхронные вызовы без `await`. При `cfg.runtime.reuse_buffers = True` копируйте сохраняемые кадры до следующего запуска.
+- `threads=0` наследует глобальный лимит. Режим `scalar` выключает выбор AVX2 библиотекой на x86-64. На NEON, автовекторизацию и внутреннюю реализацию FFT он не влияет.
 
 ### Контроль кадров перед сшивкой
 
