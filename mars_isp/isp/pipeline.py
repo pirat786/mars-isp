@@ -374,15 +374,12 @@ class IspPipeline:
             raise RuntimeError(f"mars_isp.demosaic unavailable for method={self.demosaic!r}")
 
         if self.raw_only:
-            out_max = 65535.0 if self.out16 else 255.0
             out_dtype = buffers.uint16 if self.out16 else buffers.uint8
-            if native_buffer:
-                table = _raw_table(rgb.dtype, out_dtype, wl)
-                dest = workspace.get_out(rgb.shape, out_dtype) if workspace is not None else None
-                out = ops.apply_lut(rgb, table, out=dest, strict=True)
-            else:
-                scale = out_max / max(wl, 1.0)
-                out = buffers.clip(buffers.rint(rgb.astype(buffers.float32) * scale), 0, int(out_max)).astype(out_dtype)
+            table = _raw_table(_DType(str(rgb.dtype)), _DType("uint16" if self.out16 else "uint8"), wl)
+            if not native_buffer:
+                table = buffers.asarray(table)
+            dest = workspace.get_out(rgb.shape, out_dtype) if workspace is not None else None
+            out = ops.apply_lut(rgb, table, out=dest, strict=True)
             if self.ring_mask is not None and "mask_ring" in self.post_steps:
                 out = _step_mask_ring(out, self)
             if "flip" in self.post_steps:

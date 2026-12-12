@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-_FORMATS = {"uint8": "B", "uint16": "H", "float32": "f", "uint32": "I", "int32": "i"}
+_FORMATS = {"uint8": "B", "uint16": "H", "float32": "f", "uint32": "I", "int32": "i", "uint64": "Q"}
 
 
 class _DType(str):
@@ -50,7 +50,7 @@ class _Buffer:
         if data is None:
             data = bytearray(n)
         view = memoryview(data)
-        if view.format.lstrip("@=<>!") not in ("B", "b", "c", "H", "f", "I", "i"):
+        if view.format.lstrip("@=<>!") not in ("B", "b", "c", "H", "f", "I", "i", "Q"):
             raise ValueError("Expected a numeric pixel buffer")
         if view.itemsize > 1:
             order = view.format[0]
@@ -170,21 +170,79 @@ class Image(_Buffer):
         from .ops.geo import resize
         return resize(self, width, height, mode=mode, out=out, strict=True)
 
-    def mean(self) -> float:
-        """Mean over all integer samples, including all channels."""
-        from .ops.array import histogram
-        if self.size > 0xffffffff:
-            raise OverflowError("Histogram counts may overflow")
-        counts = histogram(self, strict=True)
-        return sum(i * count for i, count in enumerate(counts.buffer)) / self.size
+    def statistics(self, **options) -> dict | tuple[dict, ...]:
+        """Return native image statistics. See mars_isp.statistics for options."""
+        from .ops.array import statistics
+        return statistics(self, **options)
 
-    def normalize(self) -> Image:
-        """Stretch global min/max to the full integer range. Constant images become zero."""
-        from .ops.array import minmax, scale_clamp
-        maximum = _maximum(self.dtype)
-        lo, hi = minmax(self, strict=True)
-        gain = maximum / (hi - lo) if hi > lo else 0.0
-        return scale_clamp(self, gain, -lo * gain, 0, maximum, strict=True)
+    def sum(self, **options):
+        from .ops.array import sum
+        return sum(self, **options)
+
+    def mean(self, **options):
+        from .ops.array import mean
+        return mean(self, **options)
+
+    def var(self, **options):
+        from .ops.array import var
+        return var(self, **options)
+
+    def std(self, **options):
+        from .ops.array import std
+        return std(self, **options)
+
+    def count_nonzero(self, **options):
+        from .ops.array import count_nonzero
+        return count_nonzero(self, **options)
+
+    def argmin(self, **options):
+        from .ops.array import argmin
+        return argmin(self, **options)
+
+    def argmax(self, **options):
+        from .ops.array import argmax
+        return argmax(self, **options)
+
+    def median(self, **options):
+        from .ops.array import median
+        return median(self, **options)
+
+    def percentile(self, q, **options):
+        from .ops.array import percentile
+        return percentile(self, q, **options)
+
+    def quantile(self, q, **options):
+        from .ops.array import quantile
+        return quantile(self, q, **options)
+
+    def normalize(self, lo=0, hi=None, *, out=None) -> Image:
+        """Stretch global min/max to the requested range. Constants become lo."""
+        from .ops.arrays import normalize
+        return normalize(self, lo, hi, out=out)
+
+    def clip(self, lo, hi, *, out=None):
+        from .ops.arrays import clip
+        return clip(self, lo, hi, out=out)
+
+    def diff(self, axis=-1, *, out=None):
+        from .ops.arrays import diff
+        return diff(self, axis, out=out)
+
+    def cumsum(self, axis=None, *, out=None):
+        from .ops.arrays import cumsum
+        return cumsum(self, axis, out=out)
+
+    def roll(self, shift, axis=None, *, out=None):
+        from .ops.arrays import roll
+        return roll(self, shift, axis, out=out)
+
+    def interp(self, xp, fp, *, out=None):
+        from .ops.arrays import interp
+        return interp(self, xp, fp, out=out)
+
+    def bincount(self, minlength=0):
+        from .ops.arrays import bincount
+        return bincount(self, minlength)
 
     def gamma(self, exponent: float) -> Image:
         """Apply x ** exponent to samples scaled to [0, 1]."""

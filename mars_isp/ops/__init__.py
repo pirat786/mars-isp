@@ -51,11 +51,16 @@ from mars_isp.ops.color import (
     srgb_lut,
     try_apply,
 )
+from mars_isp.ops.arrays import (
+    where, clip, normalize, diff, cumsum, bincount, interp, roll, stack, concatenate, copy_contiguous,
+)
 from mars_isp.ops.array import (
     absdiff,
     add_weighted,
     apply_lut,
     histogram,
+    statistics,
+    sum, mean, var, std, count_nonzero, argmin, argmax, median, percentile, quantile,
     median_mad,
     merge_channels,
     minmax,
@@ -97,6 +102,8 @@ from mars_isp.ops.geo import (
 )
 
 __all__ = [
+    "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
+    "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",
     "available", "abi_version", "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10",
     "bayer_cells", "correct_defect_pixels", "hotpix_cfa", "denoise_bayer", "lsc_mesh", "frame_stats",
     "finish_still_rgb", "sharpen_y", "defringe", "denoise_chroma", "denoise_chroma_defringe", "radial_shade", "mask_ring",
@@ -105,6 +112,6 @@ __all__ = [
     "bayer8_stream_color",
     "remap", "polar_unwrap", "resize", "rot90", "rotate", "flip", "transpose", "crop", "pad", "align_sad", "blend_feather", "gaussian_blur",
     "sobel", "erode", "dilate", "richardson_lucy", "noise_sigma", "temporal_denoise_bgra",
-    "absdiff", "add_weighted", "scale_clamp", "apply_lut", "median_mad", "split_channels", "merge_channels", "minmax", "histogram",
+    "absdiff", "add_weighted", "scale_clamp", "apply_lut", "median_mad", "split_channels", "merge_channels", "minmax", "histogram", "statistics",
     "clahe", "median_blur", "threshold", "in_range", "copy_masked", "laplacian", "focus_score", "filter2d", "integral", "match_template",
 ]

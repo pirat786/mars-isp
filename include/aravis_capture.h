@@ -422,6 +422,60 @@ int mars_isp_minmax_v1(
 int mars_isp_histogram_v1(
     const uint8_t *src, size_t len, size_t sample_bytes, uint32_t *out_bins, size_t n_bins);
 
+typedef struct {
+    size_t width, height, channels, sample_bytes;
+    size_t x, y, roi_width, roi_height, per_channel, ddof;
+} MarsIspStatisticsConfig;
+typedef struct {
+    uint64_t count, nonzero, sum, min, max;
+    double mean, variance, stddev;
+} MarsIspStatisticsResult;
+/* Packed native U8/U16, 1..4 channels. Optional full-size U8 mask (nonzero selects).
+ * groups = per_channel ? channels : 1. Caller supplies groups results, groups*nq
+ * doubles in channel-major order, and optionally groups*(256 or 65536) bins.
+ * q in [0,100], linear interpolation. -1 invalid, -2 count <= ddof. */
+int mars_isp_statistics_v1(
+    const uint8_t *src, const uint8_t *mask, const MarsIspStatisticsConfig *config,
+    const double *q, size_t nq, MarsIspStatisticsResult *results, double *values, uint64_t *bins);
+
+enum MarsIspStatsField {
+    MARS_STATS_COUNT = 1, MARS_STATS_NONZERO = 2, MARS_STATS_SUM = 4,
+    MARS_STATS_MIN = 8, MARS_STATS_MAX = 16, MARS_STATS_MEAN = 32,
+    MARS_STATS_VAR = 64, MARS_STATS_STD = 128, MARS_STATS_DEFAULT = 255,
+    MARS_STATS_ARGMIN = 256, MARS_STATS_ARGMAX = 512
+};
+typedef struct {
+    uint64_t count, nonzero, integer_sum, argmin, argmax;
+    double sum, min, max, mean, variance, stddev;
+} MarsIspStatisticsResultV2;
+/* Same buffers as v1. sample_bytes=4 selects F32 (bins must be NULL).
+ * Read only requested fields. Use integer_sum for exact U8/U16 sums.
+ * Indices are first flat offsets in the original image, pixel offsets per channel.
+ * omit_nonfinite: 0 returns -3 on selected NaN/Inf, 1 skips these samples.
+ * ddof applies only to variance/stddev. Empty selections return -2. */
+int mars_isp_statistics_v2(
+    const uint8_t *src, const uint8_t *mask, const MarsIspStatisticsConfig *config,
+    uint32_t fields, uint32_t omit_nonfinite, const double *q, size_t nq,
+    MarsIspStatisticsResultV2 *results, double *values, uint64_t *bins);
+
+/* Packed U8/U16/F32 arrays (sample_bytes 1/2/4). Inputs and output disjoint.
+ * src shape [outer, n, inner]. 0: diff (n-1), 1: prefix sum (U64 for
+ * integers, F32 for F32), 2: roll toward larger indices by shift < n. */
+int mars_isp_axis_v1(const uint8_t *src, uint8_t *dst, size_t outer, size_t n,
+    size_t inner, size_t sample_bytes, uint32_t op, size_t shift);
+/* U8/U16 only. Constants map to lo. Round ties upward. */
+int mars_isp_normalize_uint_v1(const uint8_t *src, uint8_t *dst, size_t len,
+    size_t sample_bytes, uint32_t lo, uint32_t hi);
+/* One mask byte per repeat samples (1..4). Bits 0 and 1 mark scalar x and y. */
+int mars_isp_where_v1(const uint8_t *mask, const uint8_t *x, const uint8_t *y,
+    uint8_t *dst, size_t len, size_t repeat, size_t sample_bytes, uint32_t scalars);
+/* n strictly increasing knots and n values. Constant extension at both ends. */
+int mars_isp_interp_v1(const uint8_t *src, float *dst, size_t len, size_t sample_bytes,
+    const double *xp, const double *fp, size_t n);
+/* Each input spans rows * sizes[i] bytes. Output spans rows * sum(sizes). */
+int mars_isp_join_v1(const uint8_t *const *src, const size_t *sizes, size_t count,
+    size_t rows, uint8_t *dst);
+
 int mars_isp_clahe_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     size_t channels, size_t sample_bytes, float clip_limit, size_t grid_x, size_t grid_y);

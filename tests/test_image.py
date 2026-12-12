@@ -10,6 +10,57 @@ import mars_isp as mars
 
 
 class ImageTests(unittest.TestCase):
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_packed_array_ops(self):
+        a = mars.Image.from_buffer(bytearray([1, 2, 3, 4, 0, 1]), 3, 2)
+        mask = mars.where(a, 255, 0)
+        self.assertEqual(mask[1, 1], 0)
+        self.assertEqual(mars.where(mask, a, 13)[1, 1], 13)
+        self.assertEqual(a.diff().buffer.tolist(), [[1, 1], [252, 1]])
+        self.assertEqual(a.cumsum().buffer.tolist(), [1, 3, 6, 10, 10, 11])
+        self.assertEqual(a.cumsum(0).buffer.tolist(), [[1, 2, 3], [5, 2, 4]])
+        self.assertEqual(a.bincount(7).buffer.tolist(), [1, 2, 1, 1, 1, 0, 0])
+        self.assertEqual(a.clip(1, 2).buffer.tolist(), [[1, 2, 2], [2, 1, 1]])
+        self.assertEqual(a.roll(-2).buffer.tolist(), [[3, 4, 0], [1, 1, 2]])
+        floats = a.interp([0, 4], [-1, 1])
+        self.assertEqual(floats.normalize()[0, 0], 0.25)
+        rgb = mars.stack([a, a, mask], axis=-1)
+        self.assertEqual(rgb.shape, (2, 3, 3))
+        self.assertEqual(rgb[1, 0, 2], 255)
+        self.assertEqual(mars.concatenate([a, mask], 1).shape, (2, 6))
+        clone = mars.copy_contiguous(a)
+        clone[0, 0] = 77
+        self.assertEqual(a[0, 0], 1)
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_float_statistics(self):
+        from array import array
+        image = mars.Image.from_buffer(array("f", [-2, 3, 0, 3]), 2, 2, dtype="float32")
+        self.assertEqual(image.statistics(fields=("mean", "sum")), {"mean": 1, "sum": 4})
+        self.assertEqual((image.sum(), image.mean(), image.count_nonzero()), (4, 1, 3))
+        self.assertEqual((image.argmin(), image.argmax()), (0, 1))
+        self.assertEqual((image.median(), image.quantile(.5)), (1.5, 1.5))
+        self.assertEqual(image.percentile([0, 100]), (-2, 3))
+        self.assertEqual(image.var(), 4.5)
+        self.assertAlmostEqual(image.std(ddof=1), 6 ** .5)
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_statistics(self):
+        image = mars.Image.from_buffer(bytearray([0, 3, 5, 7, 9, 15, 20, 33]), 2, 2, 2)
+        mask = mars.Image.from_buffer(bytearray([1, 0, 255, 0]), 2, 2)
+        a, b = image.statistics(mask=mask, per_channel=True, percentiles=(100, 50, 0, 50),
+                                ddof=1, histogram=True)
+        self.assertEqual(a["percentiles"], (9, 4.5, 0, 4.5))
+        self.assertEqual((a["count"], a["count_nonzero"], a["var"]), (2, 1, 40.5))
+        self.assertEqual((b["sum"], b["min"], b["max"], b["mean"]), (18, 3, 15, 9))
+        self.assertEqual(b["histogram"][15], 1)
+        self.assertEqual(sum(a["histogram"]), 2)
+        self.assertEqual(mars.statistics(image, roi=(1, 1, 1, 1))["sum"], 53)
+        with self.assertRaises(ValueError):
+            image.statistics(mask=mask, roi=(1, 0, 1, 2))
+        with self.assertRaises(ValueError):
+            image.statistics(mask=mask, per_channel=True, ddof=2)
+
     def test_imports(self):
         for mod in pkgutil.walk_packages(mars.__path__, mars.__name__ + "."):
             __import__(mod.name)

@@ -7,7 +7,7 @@ const DEFRINGE_CONTRAST_HI: f32 = 0.30;
 const DEFRINGE_BRIGHT_LO: f32 = 0.35;
 const DEFRINGE_BRIGHT_SPAN: f32 = 0.20;
 const DEFRINGE_SOBEL_GAIN: f32 = 4.0;
-const DEFRINGE_BAND_ROWS: usize = 48;
+const DEFRINGE_BAND_ROWS: usize = 32;
 const DEFRINGE_LUMA_SHIFT: f32 = 0.704;
 const DEFRINGE_MAX_FRAC: f32 = 0.12;
 
@@ -88,6 +88,19 @@ impl DefringeConfig {
     }
 }
 
+
+// One band per worker. Only retain common widths, never a full frame.
+struct FusedBand {
+    width: usize,
+    sw: usize,
+    df: DefringeScratch,
+    chroma: super::chroma_denoise::ChromaRowScratch,
+    rgb: Vec<u8>,
+}
+
+thread_local! {
+    static FUSED_BAND: std::cell::Cell<Option<FusedBand>> = const { std::cell::Cell::new(None) };
+}
 
 struct DefringeScratch {
     lum: Vec<f32>,
@@ -503,7 +516,7 @@ fn process_defringe_band(
     true
 }
 
-const DEFRINGE_TILE_W: usize = 512;
+const DEFRINGE_TILE_W: usize = 256;
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 #[target_feature(enable = "avx2")]
@@ -797,9 +810,16 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
         let y0 = b_idx * band_rows;
         let y1 = (y0 + band_rows).min(height);
         let band_h = y1 - y0;
-        let mut df_sc = DefringeScratch::new(sub_h + 2 * pad, sub_h, max_bw);
-        let mut ch_sc = super::chroma_denoise::ChromaRowScratch::new(planes.sw, width);
-        let mut local_src = vec![0u8; (sub_h + 2 * pad) * stride];
+        let mut band = FUSED_BAND.with(|slot| slot.take())
+            .filter(|b| b.width == width && b.sw == planes.sw)
+            .unwrap_or_else(|| FusedBand {
+                width,
+                sw: planes.sw,
+                df: DefringeScratch::new(sub_h + 2 * pad, sub_h, max_bw),
+                chroma: super::chroma_denoise::ChromaRowScratch::new(planes.sw, width),
+                rgb: vec![0u8; (sub_h + 2 * pad) * stride],
+            });
+        let local_src = &mut band.rgb;
         let mut prev_sub_a = 0usize;
         let mut prev_sub_b = 0usize;
 
@@ -830,7 +850,7 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
                     width,
                     255.0,
                     use_avx2,
-                    &mut ch_sc,
+                    &mut band.chroma,
                 );
             }
             prev_sub_a = sub_a;
@@ -849,8 +869,11 @@ pub unsafe extern "C" fn mars_isp_chroma_defringe_v1(
                 width,
                 strength_df,
                 df_config,
-                &mut df_sc,
+                &mut band.df,
             );
+        }
+        if width <= 4096 {
+            FUSED_BAND.with(|slot| slot.set(Some(band)));
         }
     };
 
@@ -905,11 +928,8 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
     };
 
     let threads = crate::parallel_threads(height, pixels, 131_072);
-    let band_rows = if threads > 1 {
-        height.div_ceil(threads).max(64)
-    } else {
-        DEFRINGE_BAND_ROWS
-    };
+    // One band per participant. Even a single worker reads bounded sub-strips.
+    let band_rows = height.div_ceil(threads).max(64);
 
     #[allow(clippy::too_many_arguments)]
     fn run_defringe<T: Copy + Send + Sync>(
@@ -927,83 +947,72 @@ pub unsafe extern "C" fn mars_isp_defringe_v2(
         let band_bytes = band_rows * stride;
         let num_bands = height.div_ceil(band_rows);
         let max_bw = (DEFRINGE_TILE_W + 2 * pad).min(width);
-        if num_bands > 1 && pixels >= 131_072 {
-            // Pre-copy only the small boundary halos (2 * pad rows per band) and process in L2-sized sub-strips
-            let mut halos: Vec<(usize, Vec<T>, Vec<T>)> = Vec::with_capacity(num_bands);
-            for b_idx in 0..num_bands {
-                let y0 = b_idx * band_rows;
-                let y1 = (y0 + band_rows).min(height);
-                let a = y0.saturating_sub(pad);
-                let b = (y1 + pad).min(height);
-                let top = buf[a * stride..y0 * stride].to_vec();
-                let bot = buf[y1 * stride..b * stride].to_vec();
-                halos.push((a, top, bot));
-            }
-            let chunk_slots: Vec<std::sync::Mutex<Option<&mut [T]>>> = buf
-                .chunks_mut(band_bytes)
-                .map(|c| std::sync::Mutex::new(Some(c)))
-                .collect();
-            let sub_h = DEFRINGE_BAND_ROWS;
-            let threads = crate::parallel_threads(height, pixels, 131_072);
-            crate::parallel_for(num_bands, threads, |b_idx| {
-                let Ok(mut guard) = chunk_slots[b_idx].lock() else { return; };
-                let Some(chunk) = guard.take() else { return; };
-                let (a_base, ref top_halo, ref bot_halo) = halos[b_idx];
-                let y0 = b_idx * band_rows;
-                let y1 = (y0 + band_rows).min(height);
-                let band_h = y1 - y0;
-                let mut sc = DefringeScratch::new(sub_h + 2 * pad, sub_h, max_bw);
-                let mut local_src = Vec::with_capacity((sub_h + 2 * pad) * stride);
-                let mut prev_tail = top_halo.clone();
-                for sy in (0..band_h).step_by(sub_h) {
-                    let sy1 = (sy + sub_h).min(band_h);
-                    let abs_sy0 = y0 + sy;
-                    let abs_sy1 = y0 + sy1;
-                    let sub_a = abs_sy0.saturating_sub(pad);
-                    let sub_b = (abs_sy1 + pad).min(height);
-                    let top_rows = abs_sy0 - sub_a;
-                    let bot_rows = sub_b - abs_sy1;
-
-                    local_src.clear();
-                    if top_rows > 0 {
-                        let tail_avail = prev_tail.len() / stride;
-                        let use_tail = top_rows.min(tail_avail);
-                        let tail_start = (tail_avail - use_tail) * stride;
-                        local_src.extend_from_slice(&prev_tail[tail_start..]);
-                    }
-                    local_src.extend_from_slice(&chunk[sy * stride..sy1 * stride]);
-                    if bot_rows > 0 {
-                        if sy1 < band_h {
-                            let avail_in_chunk = (band_h - sy1).min(bot_rows);
-                            local_src.extend_from_slice(&chunk[sy1 * stride..(sy1 + avail_in_chunk) * stride]);
-                            if avail_in_chunk < bot_rows {
-                                let rem = bot_rows - avail_in_chunk;
-                                local_src.extend_from_slice(&bot_halo[..rem * stride]);
-                            }
-                        } else {
-                            local_src.extend_from_slice(&bot_halo[..bot_rows * stride]);
-                        }
-                    }
-
-                    let sub_chunk = &mut chunk[sy * stride..sy1 * stride];
-                    // Save unmodified tail of current sub_chunk before in-place modification
-                    let keep_rows = pad.min(sy1 - sy);
-                    prev_tail.clear();
-                    prev_tail.extend_from_slice(&sub_chunk[(sy1 - sy - keep_rows) * stride..]);
-
-                    band_fn(sub_chunk, &local_src, abs_sy0, abs_sy1, sub_a, width, strength, cfg, &mut sc);
-                }
-                let _ = a_base;
-            });
-        } else {
-            let src_copy = buf.to_vec();
-            let mut sc = DefringeScratch::new(band_rows + 2 * pad, band_rows, max_bw);
-            for (b_idx, chunk) in buf.chunks_mut(band_bytes).enumerate() {
-                let y0 = b_idx * band_rows;
-                let y1 = (y0 + band_rows).min(height);
-                band_fn(chunk, &src_copy, y0, y1, 0, width, strength, cfg, &mut sc);
-            }
+        // Pre-copy only the small boundary halos (2 * pad rows per band) and process in L2-sized sub-strips
+        let mut halos: Vec<(Vec<T>, Vec<T>)> = Vec::with_capacity(num_bands);
+        for b_idx in 0..num_bands {
+            let y0 = b_idx * band_rows;
+            let y1 = (y0 + band_rows).min(height);
+            let a = y0.saturating_sub(pad);
+            let b = (y1 + pad).min(height);
+            let top = buf[a * stride..y0 * stride].to_vec();
+            let bot = buf[y1 * stride..b * stride].to_vec();
+            halos.push((top, bot));
         }
+        let chunk_slots: Vec<std::sync::Mutex<Option<&mut [T]>>> = buf
+            .chunks_mut(band_bytes)
+            .map(|c| std::sync::Mutex::new(Some(c)))
+            .collect();
+        let sub_h = DEFRINGE_BAND_ROWS;
+        let threads = crate::parallel_threads(height, pixels, 131_072);
+        crate::parallel_for(num_bands, threads, |b_idx| {
+            let Ok(mut guard) = chunk_slots[b_idx].lock() else { return; };
+            let Some(chunk) = guard.take() else { return; };
+            let (top_halo, bot_halo) = &halos[b_idx];
+            let y0 = b_idx * band_rows;
+            let y1 = (y0 + band_rows).min(height);
+            let band_h = y1 - y0;
+            let mut sc = DefringeScratch::new(sub_h + 2 * pad, sub_h, max_bw);
+            let mut local_src = Vec::with_capacity((sub_h + 2 * pad) * stride);
+            let mut prev_tail = top_halo.clone();
+            for sy in (0..band_h).step_by(sub_h) {
+                let sy1 = (sy + sub_h).min(band_h);
+                let abs_sy0 = y0 + sy;
+                let abs_sy1 = y0 + sy1;
+                let sub_a = abs_sy0.saturating_sub(pad);
+                let sub_b = (abs_sy1 + pad).min(height);
+                let top_rows = abs_sy0 - sub_a;
+                let bot_rows = sub_b - abs_sy1;
+
+                local_src.clear();
+                if top_rows > 0 {
+                    let tail_avail = prev_tail.len() / stride;
+                    let use_tail = top_rows.min(tail_avail);
+                    let tail_start = (tail_avail - use_tail) * stride;
+                    local_src.extend_from_slice(&prev_tail[tail_start..]);
+                }
+                local_src.extend_from_slice(&chunk[sy * stride..sy1 * stride]);
+                if bot_rows > 0 {
+                    if sy1 < band_h {
+                        let avail_in_chunk = (band_h - sy1).min(bot_rows);
+                        local_src.extend_from_slice(&chunk[sy1 * stride..(sy1 + avail_in_chunk) * stride]);
+                        if avail_in_chunk < bot_rows {
+                            let rem = bot_rows - avail_in_chunk;
+                            local_src.extend_from_slice(&bot_halo[..rem * stride]);
+                        }
+                    } else {
+                        local_src.extend_from_slice(&bot_halo[..bot_rows * stride]);
+                    }
+                }
+
+                let sub_chunk = &mut chunk[sy * stride..sy1 * stride];
+                // Save unmodified tail of current sub_chunk before in-place modification
+                let keep_rows = pad.min(sy1 - sy);
+                prev_tail.clear();
+                prev_tail.extend_from_slice(&sub_chunk[(sy1 - sy - keep_rows) * stride..]);
+
+                band_fn(sub_chunk, &local_src, abs_sy0, abs_sy1, sub_a, width, strength, cfg, &mut sc);
+            }
+        });
     }
 
     match sample_bytes {

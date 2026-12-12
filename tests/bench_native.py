@@ -6,6 +6,8 @@ import random
 from statistics import median
 from time import perf_counter_ns
 
+from bench_report import Report, add_reports, SEED
+
 P, N, F = ct.c_void_p, ct.c_size_t, ct.c_float
 I, U = ct.c_int32, ct.c_uint32
 
@@ -70,7 +72,7 @@ def photo_raw10(lib, w, h, rgb):
 
 def cases(w, h, photo=None):
     n = w * h
-    rng = random.Random(42)
+    rng = random.Random(SEED)
     if photo is None:
         src = ct.create_string_buffer(rng.randbytes(8 * n))
         raw = (ct.c_uint16 * n).from_buffer_copy(src)
@@ -169,7 +171,7 @@ def measure(libs, case, runs):
                 has_counter and calls[0][1][-1][0] != calls[1][1][-1][0]
             ):
                 raise ValueError(f"{label} outputs differ")
-    return [median(samples) for samples in times]
+    return times
 
 
 def main():
@@ -182,13 +184,21 @@ def main():
     parser.add_argument("--runs", type=int, default=9)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--filter", default="")
+    add_reports(parser)
     args = parser.parse_args()
+    results = Report("native", args)
     if min(args.width, args.height) < 8 or args.runs < 1 or args.threads < 0:
         parser.error("minimum size 8x8, runs >= 1, threads >= 0")
     libs = [ct.CDLL(str(p.resolve())) for p in (args.baseline, args.library) if p]
+    limits = {}
     for lib in libs:
         threads = bind(lib, "set_num_threads", [N], N)(args.threads)
-        print(lib._name, "threads", threads, "SIMD", bind(lib, "simd_caps", [])())
+        key = "current" if lib is libs[-1] else "baseline"
+        limits[key] = threads
+        caps = bind(lib, "simd_caps", [])()
+        if results.enabled:
+            results.builds[key]["simd_caps"] = caps
+        print(lib._name, "threads", threads, "SIMD", caps)
     photo = None
     if args.image:
         args.width, args.height, rgb = read_photo(libs[-1], args.image)
@@ -203,10 +213,14 @@ def main():
     else:
         print("| Операция | Медиана, мс | Мпикс/с |")
         print("|:---|---:|---:|")
+    results.frame(args.image, args.width, args.height)
     for case in cases(args.width, args.height, photo):
         if args.filter not in case[0]:
             continue
-        times = measure(libs, case, args.runs)
+        samples = measure(libs, case, args.runs)
+        for key, values in zip(limits, samples):
+            results.record(case[0], values, key, limits[key])
+        times = list(map(median, samples))
         if args.baseline:
             before, after = times
             print(f"| {case[0]} | {before:.3f} | {after:.3f} | "
@@ -214,6 +228,7 @@ def main():
         else:
             speed = args.width * args.height / times[0] / 1000
             print(f"| {case[0]} | {times[0]:.3f} | {speed:.1f} |", flush=True)
+    results.save()
 
 
 if __name__ == "__main__":

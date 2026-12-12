@@ -526,14 +526,15 @@ pub(crate) fn compute_chroma_planes<T: ChromaSample>(
 
     let step_y = height as f32 / sh as f32;
     let step_x = width as f32 / sw as f32;
-    let mut x_bounds = Vec::with_capacity(sw);
-    for ox in 0..sw {
+    let fast_4x4 = width == sw * 4 && height == sh * 4;
+    let bounds_len = if scale == 1 || fast_4x4 { 0 } else { sw };
+    let mut x_bounds = Vec::with_capacity(bounds_len);
+    for ox in 0..bounds_len {
         let x0 = ((ox as f32) * step_x) as usize;
         let x1 = (((ox + 1) as f32) * step_x).ceil() as usize;
         x_bounds.push((x0, x1.clamp(x0 + 1, width)));
     }
 
-    let fast_4x4 = width == sw * 4 && height == sh * 4;
     let downsample_chunk = |oy_start: usize, sy_c: &mut [f32], scr_c: &mut [f32], scb_c: &mut [f32]| {
         if scale == 1 {
             let start = oy_start * sw * 3;
@@ -638,9 +639,16 @@ pub(crate) fn compute_chroma_planes<T: ChromaSample>(
         downsample_chunk(0, &mut sy_buf, &mut scr_buf, &mut scb_buf);
     }
 
-    let mut tmp = vec![0.0; sn];
-    median_and_blur_plane(&mut scr_buf, &mut tmp, sw, sh);
-    median_and_blur_plane(&mut scb_buf, &mut tmp, sw, sh);
+    // Without gray suppression the luma plane is dead after downsampling.
+    let mut scratch;
+    let tmp = if cfg.gray_floor == 0 {
+        &mut sy_buf
+    } else {
+        scratch = vec![0.0; sn];
+        &mut scratch
+    };
+    median_and_blur_plane(&mut scr_buf, tmp, sw, sh);
+    median_and_blur_plane(&mut scb_buf, tmp, sw, sh);
 
     if cfg.gray_floor != 0 {
         let y_lo = cfg.gray_y_lo * k_scale;
@@ -658,15 +666,16 @@ pub(crate) fn compute_chroma_planes<T: ChromaSample>(
 
     let scale_y = sh as f32 / height as f32;
     let scale_x = sw as f32 / width as f32;
-    let mut x_sample = Vec::with_capacity(width);
-    for x in 0..width {
+    let fast_upsample_4x = width == sw * 4 && sw >= 2;
+    let map_len = if sw == width || fast_upsample_4x { 0 } else { width };
+    let mut x_sample = Vec::with_capacity(map_len);
+    for x in 0..map_len {
         let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
         let x0 = fx as usize;
         let x1 = (x0 + 1).min(sw - 1);
         x_sample.push((x0, x1, fx - x0 as f32));
     }
 
-    let fast_upsample_4x = width == sw * 4 && sw >= 2;
     ChromaPlanes {
         cr: scr_buf,
         cb: scb_buf,

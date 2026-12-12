@@ -44,6 +44,7 @@ from mars_isp.capture import (
     set_gentl_log_fn,
 )
 from mars_isp.ops import (
+    where, clip, normalize, diff, cumsum, bincount, interp, roll, stack, concatenate, copy_contiguous,
     abi_version,
     absdiff,
     add_weighted,
@@ -85,6 +86,8 @@ from mars_isp.ops import (
     gaussian_blur,
     hotpix_cfa,
     histogram,
+    statistics,
+    sum, mean, var, std, count_nonzero, argmin, argmax, median, percentile, quantile,
     in_range,
     integral,
     invert,
@@ -141,6 +144,8 @@ from mars_isp.isp import (
 from mars_isp import capture, cv, io, isp, ops, stitch
 
 __all__ = [
+    "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
+    "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",
     "Image", "imread",
     "__version__", "NativeUnavailableError", "set_num_threads", "get_num_threads", "simd_caps", "info",
     "available", "abi_version", "discover", "NativeBayerStream", "try_apply", "bayer8_stream_color",
@@ -150,7 +155,7 @@ __all__ = [
     "gaussian_blur", "sobel", "erode", "dilate", "richardson_lucy", "noise_sigma", "temporal_denoise_bgra",
     "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma", "radial_shade", "mask_ring",
     "flip_rgb", "convert", "invert", "autocontrast", "equalize", "auto_wb_lift",
-    "absdiff", "add_weighted", "scale_clamp", "apply_lut", "median_mad", "split_channels", "merge_channels", "minmax", "histogram",
+    "absdiff", "add_weighted", "scale_clamp", "apply_lut", "median_mad", "split_channels", "merge_channels", "minmax", "histogram", "statistics",
     "clahe", "median_blur", "threshold", "in_range", "copy_masked", "laplacian", "focus_score", "filter2d", "integral", "match_template",
     "encode_png", "decode_png", "save_png", "encode_png16_gray", "compress_strip_bgr", "neutralize_clipped",
     "IspPipeline", "IspWorkspace", "apply_step", "available_steps", "RAW_STEPS", "POST_STEPS", "DEMOSAIC_METHODS",

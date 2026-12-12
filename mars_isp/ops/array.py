@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import ctypes
+import operator
 from typing import TYPE_CHECKING, Sequence
 
 from mars_isp._buffers import storage
+from mars_isp.image import Image
 from mars_isp._ffi import (
     _C_FLOAT,
     _C_INT,
@@ -19,6 +21,185 @@ if TYPE_CHECKING:
     import numpy as np
 
 _SUPPORTED_DTYPES = ("uint8", "uint16", "float32")
+
+
+class _StatisticsConfig(ctypes.Structure):
+    _fields_ = [(name, _C_SIZE) for name in (
+        "width", "height", "channels", "sample_bytes", "x", "y",
+        "roi_width", "roi_height", "per_channel", "ddof",
+    )]
+
+
+class _StatisticsResult(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in ("count", "count_nonzero", "integer_sum", "argmin", "argmax")]
+    _fields_ += [(name, ctypes.c_double) for name in ("sum", "min", "max", "mean", "var", "std")]
+
+
+_DEFAULT_FIELDS = ("count", "count_nonzero", "sum", "min", "max", "mean", "var", "std")
+_FIELD_BITS = {name: 1 << i for i, name in enumerate((*_DEFAULT_FIELDS, "argmin", "argmax"))}
+
+
+def statistics(
+    src: Image | np.ndarray, *, per_channel: bool = False,
+    mask: Image | np.ndarray | None = None, roi: tuple[int, int, int, int] | None = None,
+    percentiles: Sequence[float] = (), ddof: int = 0, histogram: bool = False,
+    fields: Sequence[str] | str | None = None, nonfinite: str = "raise",
+) -> dict | tuple[dict, ...]:
+    """Compute U8/U16/F32 statistics in Rust. ROI is (x, y, width, height).
+
+    Select pixels with a full-size nonzero uint8 or boolean mask. Return one dict
+    or a tuple of dicts in channel order. Percentiles use linear interpolation
+    and preserve request order. Optional histograms are independent uint64 views.
+    fields selects scalar outputs. argmin/argmax are first flat indices in the
+    full image (pixel indices per channel). nonfinite='omit' skips NaN and Inf.
+    Empty selections and count <= ddof for variance/std raise ValueError.
+    """
+    s = _require_array(src)
+    if s is None or s.ndim not in (2, 3) or not getattr(s.dtype, "isnative", True):
+        raise ValueError("Expected a non-empty native uint8, uint16 or float32 HxW or HxWxC image")
+    floating = s.itemsize == 4
+    if floating and histogram:
+        raise ValueError("Histograms require uint8 or uint16")
+    if nonfinite not in ("raise", "omit"):
+        raise ValueError("nonfinite must be 'raise' or 'omit'")
+    names = _DEFAULT_FIELDS if fields is None else ((fields,) if isinstance(fields, str) else tuple(fields))
+    flags = 0
+    for name in names:
+        if name not in _FIELD_BITS:
+            raise ValueError(f"Unknown statistics field: {name!r}")
+        flags |= _FIELD_BITS[name]
+    height, width = s.shape[:2]
+    channels = s.shape[2] if s.ndim == 3 else 1
+    if not 1 <= channels <= 4:
+        raise ValueError("Expected 1 to 4 channels")
+    selected = None
+    if mask is not None:
+        selected = _require_array(mask, dtypes=("uint8", "bool"))
+        if selected is None or selected.shape != (height, width):
+            raise ValueError("Expected a full-size HxW uint8 or boolean mask")
+    x, y, w, h = (0, 0, width, height) if roi is None else map(operator.index, roi)
+    if x < 0 or y < 0 or min(w, h) <= 0 or x + w > width or y + h > height:
+        raise ValueError("ROI must be a non-empty rectangle inside the image")
+    per_channel = bool(per_channel)
+    groups = channels if per_channel else 1
+    ddof = operator.index(ddof)
+    if ddof < 0 or (("var" in names or "std" in names) and ddof >= w * h * (channels // groups)):
+        raise ValueError("Expected 0 <= ddof < sample count")
+    if "var" not in names and "std" not in names:
+        ddof = 0
+    qs = tuple(map(float, percentiles))
+    if any(not 0 <= q <= 100 for q in qs):
+        raise ValueError("Percentiles must be in [0, 100]")
+    if not names and not qs and not histogram:
+        raise ValueError("Request at least one field, percentile or histogram")
+    fn = _isp_function("mars_isp_statistics_v2", (
+        _C_PTR, _C_PTR, _C_PTR, ctypes.c_uint32, ctypes.c_uint32,
+        _C_PTR, _C_SIZE, _C_PTR, _C_PTR, _C_PTR,
+    ))
+    if fn is None:
+        raise NativeUnavailableError("mars_isp_statistics_v2 requires an updated native library")
+    cfg = _StatisticsConfig(width, height, channels, s.itemsize, x, y, w, h,
+                            int(per_channel), ddof)
+    requested = (ctypes.c_double * len(qs))(*qs)
+    values = (ctypes.c_double * (groups * len(qs)))()
+    results = (_StatisticsResult * groups)()
+    levels = 1 << (8 * s.itemsize)
+    bins = (ctypes.c_uint64 * (groups * levels))() if histogram else None
+    rc = fn(s.ctypes.data, selected.ctypes.data if selected is not None else None,
+            ctypes.byref(cfg), flags, int(nonfinite == "omit"), requested, len(qs), results, values, bins)
+    if rc == -3:
+        raise ValueError("NaN or infinity in selection, use nonfinite='omit' to skip")
+    if rc == -2:
+        raise ValueError("Empty selection or sample count <= ddof")
+    if rc:
+        raise ValueError("Invalid statistics arguments or image too large")
+    output = []
+    for i, result in enumerate(results):
+        row = {name: getattr(result, name) for name in names}
+        if not floating:
+            if "sum" in row:
+                row["sum"] = result.integer_sum
+            for name in ("min", "max"):
+                if name in row:
+                    row[name] = int(row[name])
+        if qs or fields is None:
+            row["percentiles"] = tuple(values[i * len(qs):(i + 1) * len(qs)])
+        if bins is not None:
+            row["histogram"] = memoryview(bins).cast("B").cast("Q")[i * levels:(i + 1) * levels]
+        output.append(row)
+    return tuple(output) if per_channel else output[0]
+
+
+def _scalar(src, name, options):
+    rows = statistics(src, fields=name, **options)
+    if isinstance(rows, tuple):
+        return tuple(row[name] for row in rows)
+    return rows[name]
+
+
+def sum(src, **options):
+    """Exact integer sum or compensated float64 sum."""
+    return _scalar(src, "sum", options)
+
+
+def mean(src, **options):
+    """Arithmetic mean of selected samples."""
+    return _scalar(src, "mean", options)
+
+
+def var(src, **options):
+    """Variance with denominator count - ddof."""
+    return _scalar(src, "var", options)
+
+
+def std(src, **options):
+    """Standard deviation with denominator count - ddof."""
+    return _scalar(src, "std", options)
+
+
+def count_nonzero(src, **options):
+    """Number of nonzero samples."""
+    return _scalar(src, "count_nonzero", options)
+
+
+def argmin(src, **options):
+    """First minimum index in the original image, in row-major order."""
+    return _scalar(src, "argmin", options)
+
+
+def argmax(src, **options):
+    """First maximum index in the original image, in row-major order."""
+    return _scalar(src, "argmax", options)
+
+
+def _quantiles(src, q, scale, options):
+    try:
+        iterator = iter(q)
+    except TypeError:
+        iterator = None
+    requested = (float(q) * scale,) if iterator is None else tuple(float(v) * scale for v in iterator)
+    rows = statistics(src, fields=(), percentiles=requested, **options)
+
+    def unpack(row):
+        values = row["percentiles"]
+        return values[0] if iterator is None else values
+
+    return tuple(map(unpack, rows)) if isinstance(rows, tuple) else unpack(rows)
+
+
+def percentile(src, q, **options):
+    """Linear percentile for a scalar or sequence in [0, 100]."""
+    return _quantiles(src, q, 1.0, options)
+
+
+def quantile(src, q, **options):
+    """Linear quantile for a scalar or sequence in [0, 1]."""
+    return _quantiles(src, q, 100.0, options)
+
+
+def median(src, **options):
+    """Middle value, averaging the two central samples for an even count."""
+    return percentile(src, 50, **options)
 
 
 def _require_array(arr: np.ndarray, *, dtypes: tuple[str, ...] = _SUPPORTED_DTYPES):

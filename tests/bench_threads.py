@@ -5,12 +5,15 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
 
+from bench_report import Report, add_reports
+
 from bench_native import N, bind, photo_raw10, read_photo
 from bench_photo import isp
 
 
-def sweep(library, baseline, image, runs):
+def sweep(results, library, baseline, image, runs):
     w, h, rgb = read_photo(library, image)
+    results.frame(image, w, h)
     raw = photo_raw10(library, w, h, rgb)
     del rgb
     auto = bind(library, "set_num_threads", [N], N)(0)
@@ -46,6 +49,8 @@ def sweep(library, baseline, image, runs):
     print("|:---|---:|---:|---:|---:|")
     single = median(samples["1"])
     for label, times in samples.items():
+        build = "baseline" if label == "previous auto" else "current"
+        results.record("pipeline", times, build, limits[label], label)
         ms = median(times)
         print(f"| {label} | {limits[label]} | {ms:.3f} | {1000/ms:.2f} | {single/ms:.2f}x |", flush=True)
 
@@ -56,13 +61,16 @@ def main():
     parser.add_argument("images", type=Path, nargs="+")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--runs", type=int, default=11)
+    add_reports(parser)
     args = parser.parse_args()
+    results = Report("threads", args)
     if args.runs < 1:
         parser.error("runs must be positive")
     library = ct.CDLL(str(args.library.resolve()))
     previous = ct.CDLL(str(args.baseline.resolve())) if args.baseline else None
     for image in args.images:
-        sweep(library, previous, image, args.runs)
+        sweep(results, library, previous, image, args.runs)
+    results.save()
 
 
 if __name__ == "__main__":

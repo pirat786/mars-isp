@@ -405,4 +405,6 @@ pub use isp::{
     mars_isp_median_mad_f32_v1, mars_isp_merge_channels_v1, mars_isp_minmax_v1,
     mars_isp_neutralize_clipped_v1, mars_isp_neutralize_clipped_v2, mars_isp_scale_clamp_v1,
     mars_isp_split_channels_v1, mars_isp_srgb_lut_v1,
+    mars_isp_statistics_v1, mars_isp_statistics_v2, StatisticsConfig, StatisticsResult, StatisticsResultV2,
+    mars_isp_axis_v1, mars_isp_interp_v1, mars_isp_join_v1, mars_isp_normalize_uint_v1, mars_isp_where_v1,
 };

@@ -23,6 +23,43 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Packed array operations
+
+The functions below take H×W or H×W×C images (1–4 channels, native U8/U16/F32). Strided NumPy inputs are packed if necessary. Except for `bincount`, they accept a separate writable, aligned, contiguous `out=` with the exact result shape and dtype. Source buffers must remain valid during the call.
+
+```python
+mask = mars.in_range(image, 16, 235, strict=True)
+preview = mars.where(mask, image, 0).normalize()
+shifted = preview.roll(8, axis=1)
+pair = mars.concatenate([preview, shifted], axis=1)
+```
+
+| Function | Behavior |
+|---|---|
+| `where(mask, x, y)` | A nonzero U8 or boolean mask selects x. H×W selects whole pixels. Same-shape masks select individual samples. Use matching images or scalars. |
+| `clip(src, lo, hi)`, `normalize(src, lo=0, hi=None)` | Preserve dtype. Normalize stretches global extrema to the requested limits, defaulting to the integer maximum or 1.0. Constants map to lo. |
+| `diff(src, axis=-1)` | First differences along an axis of length ≥2. Unsigned subtraction wraps. |
+| `cumsum(src, axis=None)`, `roll(src, shift, axis=None)` | One axis or flattened C order. Roll keeps the shape. Integer prefix sums use U64, floating sums use F32. |
+| `bincount(src, minlength=0)` | Flattened U8/U16 counts as U64, at least minlength bins. |
+| `interp(src, xp, fp)` | F32 linear interpolation with finite increasing knots, constant endpoint extension and NaN propagation. |
+| `stack(inputs, axis=0)`, `concatenate(inputs, axis=0)` | Insert a new axis or join on an existing axis. Stack grayscale planes on axis=-1 to make RGB. |
+| `copy_contiguous(src)` | Always return independent packed storage. |
+
+With Image inputs, vectors, U64 accumulators and shapes outside the image layout return a typed buffer with `.shape`, `.dtype` and `.buffer`. NumPy inputs return arrays.
+
+### Image statistics
+
+Use the matching native build with `mars_isp_statistics_v2`. Both `image.statistics(...)` and `mars.statistics(src, ...)` accept native uint8/uint16/float32 images. The latter also accepts NumPy arrays. Use H×W or H×W×C with 1–4 channels.
+
+```python
+stats = image.statistics(percentiles=(1, 50, 99))
+print(stats["mean"], stats["std"], stats["percentiles"])
+```
+
+The default combines all samples. With `per_channel=True` the result is a tuple of dictionaries in channel order. Each includes `count`, `count_nonzero`, `sum`, `min`, `max`, `mean`, `var`, `std` and linearly interpolated `percentiles` in request order. Add `histogram=True` for a uint64 memoryview per group. Use `roi=(x, y, width, height)` and a full-image H×W uint8 or boolean `mask` to select nonzero pixels inside the rectangle. Variance divides by count minus `ddof` (default 0). Empty selections and invalid divisors raise ValueError.
+
+Select scalar results with `fields=("mean", "std")`. Use `fields=()` for just percentiles or a histogram. Histograms require integer input. Float32 reductions reject selected NaN and infinity unless `nonfinite="omit"` is set. Omissions apply per sample. Float percentiles sort a temporary copy of selected values. For `argmin` and `argmax`, ties choose the first flat index in the original image, or the first pixel index per channel. The functions `sum`, `mean`, `var`, `std`, `count_nonzero`, `argmin`, `argmax`, `median`, `percentile` (0–100) and `quantile` (0–1) are also available on Image and at module level.
+
 ### Key Features
 
 - **Fast Bayer Demosaicing (`uint8` / `uint16`, RGGB / BGGR / GRBG / GBRG)**:
@@ -146,6 +183,63 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Операции с массивами
+
+Все функции работают с `Image` и массивами NumPy H×W или H×W×C (1–4 канала, uint8, uint16, float32). Для неплотных входов NumPy создаётся непрерывная копия. Сохраняйте доступ к исходным буферам до завершения вызова. Кроме `bincount`, функции принимают `out=` того же типа хранения, что и вход. Нужен отдельный выровненный непрерывный буфер результата с доступом на запись, точным типом и формой. При несовместимости возникает ValueError.
+
+```python
+import mars_isp as mars
+
+rgb = mars.imread("photo.png")
+r, g, b = mars.split_channels(rgb, strict=True)
+mask = mars.in_range(g, 32, 220, strict=True)
+selected = mars.where(mask, rgb, 0)
+preview = selected.clip(16, 235).normalize()
+pair = mars.concatenate([preview, preview.roll(8, axis=1)], axis=1)
+pair.save("pair.png")
+swapped = mars.stack([b, g, r], axis=-1)
+```
+
+- `where(mask, x, y)` выбирает x при ненулевой маске uint8 или bool. Маска H×W выбирает пиксели целиком, маска формы входа — отдельные отсчёты. Можно передать два изображения одинаковой формы и типа либо заменить одно значение числом. Для двух целых констант выбирается uint8 или uint16 по диапазону, в остальных случаях float32.
+- `clip(src, lo, hi)` ограничивает значения. `normalize(src, lo=0, hi=None)` растягивает общий диапазон до границ типа или до 0…1 для float32. Постоянный вход даёт lo. Для целочисленных входов нужны целые границы, половины при нормализации округляются вверх. Для float32 нормализация требует конечных значений.
+- `diff(src, axis=-1)` вычисляет первую разность, сохраняя тип. Для uint8 и uint16 вычитание циклическое. Ось должна содержать хотя бы два элемента.
+- `cumsum(src, axis=None)` накапливает сумму в uint64 или float32. `roll(src, shift, axis=None)` сдвигает циклически с сохранением формы. Без оси обход идёт в порядке строк. Допустима одна ось, в том числе отрицательная.
+- `bincount(src, minlength=0)` считает вхождения целых значений во всех каналах вместе. Длина вектора uint64 равна большему из minlength и максимума плюс один.
+- `interp(src, xp, fp)` возвращает float32. Узлы xp строго возрастают. За границами используются крайние значения fp, входные NaN сохраняются.
+- `stack(inputs, axis=0)` добавляет ось, `concatenate(inputs, axis=0)` объединяет по существующей. `copy_contiguous(src)` всегда возвращает независимую копию.
+
+Для входов Image векторы, суммы uint64 и формы, не представимые как изображение, возвращаются в виде типизированного буфера с `.shape`, `.dtype` и `.buffer`. Массивы NumPy возвращаются как ndarray.
+
+### Статистика изображений
+
+Для этой функции нужна сборка с `mars_isp_statistics_v2`. Поддерживаются `Image` и массивы NumPy типов `uint8`, `uint16` и `float32` с системным порядком байтов, формы H×W или H×W×C, от 1 до 4 каналов. Непрерывный выровненный вход используется напрямую. При необходимости обёртка копирует массив NumPy.
+
+```python
+import mars_isp as mars
+
+image = mars.imread("photo.png")
+stats = image.statistics(percentiles=(1, 50, 99))
+print(stats["mean"], stats["std"], stats["percentiles"])
+
+region = (0, 0, min(320, image.width), min(240, image.height))
+for channel in mars.statistics(image, roi=region, per_channel=True, histogram=True):
+    print(channel["min"], channel["max"], channel["histogram"][0])
+```
+
+По умолчанию результат — словарь для всех отсчётов вместе. С `per_channel=True` возвращается кортеж словарей в порядке каналов. Поля `count` и `count_nonzero` целочисленные. Тип `sum`, `min`, `max` зависит от входа. Для `mean`, `var` и `std` используется двойная точность. Дисперсия делится на `count - ddof`, по умолчанию `ddof=0`. Кортеж `percentiles` сохраняет порядок запроса и повторы. Значения от 0 до 100 интерполируются линейно между соседними рангами. Для целочисленных входов при `histogram=True` поле `histogram` содержит независимое от исходника представление памяти с 256 или 65536 счётчиками uint64.
+
+```python
+print(image.statistics(fields=("mean", "std", "argmax"), nonfinite="omit"))
+print(image.quantile((0.05, 0.95), per_channel=True))
+print(mars.percentile(image, 50))
+```
+
+Для выбора отдельных показателей задайте `fields`. С `fields=()` можно получить только процентили или гистограмму. Методы `sum`, `mean`, `var`, `std`, `count_nonzero`, `argmin`, `argmax`, `median`, `percentile` (0–100) и `quantile` (0–1) доступны также как функции модуля. При равенстве экстремумов выбирается первое вхождение в порядке строк исходного изображения. Общий индекс равен `(y * width + x) * channels + c`, поканальный — `y * width + x`, даже при заданном ROI.
+
+Для `float32` значения NaN и ±Inf в выборке вызывают ValueError. С `nonfinite="omit"` пропускаются отдельные нечисловые и бесконечные отсчёты. Пустая выборка хотя бы в одном запрошенном канале вызывает ValueError. Сумма вычисляется с компенсацией в float64, дисперсия — вторым проходом. Только для процентилей float32 сохраняется и сортируется копия выбранных значений.
+
+Координаты `roi=(x, y, ширина, высота)` отсчитываются от левого верхнего угла. Маска `mask` типа uint8 или bool имеет размер всего кадра H×W. Учитываются ненулевые пиксели маски внутри ROI. Выход за границы и пустая выборка вызывают ValueError. Для дисперсии и стандартного отклонения требуется `0 <= ddof < count`.
 
 ### Image без NumPy и Pillow
 

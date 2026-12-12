@@ -10,6 +10,14 @@ pub use stream::{call_camera_isp_apply_v1, mars_isp_apply_flipped_v1};
 #[cfg(not(target_os = "android"))]
 mod array;
 #[cfg(not(target_os = "android"))]
+mod array_ops;
+#[cfg(not(target_os = "android"))]
+pub use array_ops::{mars_isp_axis_v1, mars_isp_interp_v1, mars_isp_join_v1, mars_isp_normalize_uint_v1, mars_isp_where_v1};
+#[cfg(not(target_os = "android"))]
+mod statistics;
+#[cfg(not(target_os = "android"))]
+pub use statistics::{mars_isp_statistics_v1, mars_isp_statistics_v2, StatisticsConfig, StatisticsResult, StatisticsResultV2};
+#[cfg(not(target_os = "android"))]
 pub(crate) use array::histogram;
 #[cfg(not(target_os = "android"))]
 mod color;

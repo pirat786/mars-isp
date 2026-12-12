@@ -102,6 +102,37 @@ mod tests {
     }
 
     #[test]
+    fn fused_reuse_matches_separate_filters_across_frames() {
+        for (w, h, scale, floor, seed) in [
+            (513, 97, 4, 1, 13), (513, 97, 4, 0, 7), (513, 33, 1, 0, 9),
+            (256, 64, 4, 0, 31), (259, 65, 3, 1, 23), (513, 97, 4, 1, 13),
+            (1025, 273, 4, 1, 123), (4097, 9, 4, 0, 19),
+        ] {
+            let cfg = chroma_denoise::ChromaDenoiseConfig {
+                gray_floor: floor,
+                ..Default::default()
+            };
+            let src: Vec<u8> = (0..w * h * 3)
+                .map(|i| ((i * seed) ^ (i >> 5)) as u8)
+                .collect();
+            let mut reference = vec![0; src.len()];
+            let mut actual = vec![0; src.len()];
+            unsafe {
+                assert_eq!(mars_isp_denoise_chroma_v3(
+                    src.as_ptr(), reference.as_mut_ptr(), w, h, scale, &cfg, 1,
+                ), 0);
+                assert_eq!(mars_isp_defringe_v2(
+                    reference.as_mut_ptr(), w, h, 0.85, core::ptr::null(), 1,
+                ), 0);
+                assert_eq!(defringe::mars_isp_chroma_defringe_v1(
+                    src.as_ptr(), actual.as_mut_ptr(), w, h, scale, &cfg, 0.85, core::ptr::null(), 1,
+                ), 0);
+            }
+            assert!(reference == actual, "{w}x{h} scale={scale} gray_floor={floor}");
+        }
+    }
+
+    #[test]
     fn chroma_defringe_matches_sequential() {
         let (w, h) = (320, 180);
         let mut src = vec![0u8; w * h * 3];

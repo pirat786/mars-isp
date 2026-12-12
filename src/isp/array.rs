@@ -183,6 +183,24 @@ fn scale_clamp_typed<S: ScaleIn, D: ScaleOut>(
     });
 }
 
+pub(super) fn map_integer<S, D, const N: usize>(
+    src: &[S], dst: &mut [D], convert: impl Fn(usize) -> D + Sync,
+) where S: Copy + Into<usize> + Sync, D: Copy + Send + Sync {
+    let rows = src.len().div_ceil(CHUNK);
+    if src.len() < N * 4 {
+        parallel_zip_rows(src, dst, CHUNK, CHUNK, rows, src.len(), 131_072, |_, a, b| {
+            for (&x, y) in a.iter().zip(b) { *y = convert(x.into()); }
+        });
+        return;
+    }
+    // Keep the 65536-entry U16 table on the heap.
+    let table: Vec<_> = (0..N).map(convert).collect();
+    let lut: &[D; N] = table.as_slice().try_into().unwrap();
+    parallel_zip_rows(src, dst, CHUNK, CHUNK, rows, src.len(), 131_072, |_, a, b| {
+        for (&x, y) in a.iter().zip(b) { *y = lut[x.into()]; }
+    });
+}
+
 /// Fused `(src * gain + bias).clamp(lo, hi)` with optional dtype conversion (`1`=`u8`, `2`=`u16`, `4`=`f32`).
 ///
 /// # Safety
@@ -199,14 +217,14 @@ pub unsafe extern "C" fn mars_isp_scale_clamp_v1(
     src_bytes: usize,
     dst_bytes: usize,
 ) -> i32 {
-    if len == 0 || lo > hi {
+    if len == 0 || lo.is_nan() || hi.is_nan() || lo > hi {
         return -1;
     }
     unsafe {
         match (src_bytes, dst_bytes) {
             (1, 1) => {
                 let (Some(s), Some(d)) = (ffi_slice(src, len), ffi_slice_mut(dst, len)) else { return -1; };
-                scale_clamp_typed(s, d, gain, bias, lo, hi);
+                map_integer::<_, _, 256>(s, d, |x| u8::from_f32_clamped(x as f32 * gain + bias, lo, hi));
             }
             (1, 2) => {
                 let (Some(s), Some(d)) = (ffi_slice(src, len), ffi_slice_mut(dst.cast::<u16>(), len)) else { return -1; };
@@ -222,7 +240,7 @@ pub unsafe extern "C" fn mars_isp_scale_clamp_v1(
             }
             (2, 2) => {
                 let (Some(s), Some(d)) = (ffi_slice(src.cast::<u16>(), len), ffi_slice_mut(dst.cast::<u16>(), len)) else { return -1; };
-                scale_clamp_typed(s, d, gain, bias, lo, hi);
+                map_integer::<_, _, 65536>(s, d, |x| u16::from_f32_clamped(x as f32 * gain + bias, lo, hi));
             }
             (2, 4) => {
                 let (Some(s), Some(d)) = (ffi_slice(src.cast::<u16>(), len), ffi_slice_mut(dst.cast::<f32>(), len)) else { return -1; };

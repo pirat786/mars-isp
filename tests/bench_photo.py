@@ -6,6 +6,8 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
 
+from bench_report import Report, add_reports
+
 from bench_native import DECODE, F, I, N, P, U, bind, measure, photo_inputs, read_photo
 
 ENCODE = ct.CFUNCTYPE(None, P, N, P)
@@ -17,12 +19,14 @@ def check(code):
         raise RuntimeError(f"Native call returned {code}")
 
 
-def report(label, times):
-    old, new = times
+def report(results, limits, label, times):
+    for key, limit, values in zip(("baseline", "current"), limits, times):
+        results.record(label, values, key, limit)
+    old, new = map(median, times)
     print(f"| {label} | {old:.3f} | {new:.3f} | {old/new:.2f}x | {new/old-1:+.1%} |", flush=True)
 
 
-def compare(libs, runs, label, setup):
+def compare(results, limits, libs, runs, label, setup):
     # Each DLL has its own output. Reset mutable inputs outside the timer.
     calls = [setup(lib) for lib in libs]
     times = [[], []]
@@ -37,7 +41,7 @@ def compare(libs, runs, label, setup):
                 times[i].append(elapsed / 1e6)
         if r in (0, runs + 1) and calls[0][2]() != calls[1][2]():
             raise ValueError(f"{label} outputs differ")
-    report(label, [median(values) for values in times])
+    report(results, limits, label, times)
     return calls[0][2]()
 
 
@@ -167,13 +171,15 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--group", choices=["isp", "geometry", "codec", "all"], default="all")
+    add_reports(parser)
     args = parser.parse_args()
+    results = Report("photo", args)
     if args.runs < 1 or args.threads < 0:
         parser.error("runs >= 1 and threads >= 0 required")
     libs = [ct.CDLL(str(p.resolve())) for p in (args.baseline, args.library)]
-    for lib in libs:
-        bind(lib, "set_num_threads", [N], N)(args.threads)
+    limits = [bind(lib, "set_num_threads", [N], N)(args.threads) for lib in libs]
     w, h, rgb = read_photo(libs[-1], args.image)
+    results.frame(args.image, w, h)
     print(f"{args.image.name}, {w}x{h}, {args.threads} threads, {args.runs} runs")
     print("| Operation | Before, ms | After, ms | Speedup | Time delta |")
     print("|:---|---:|---:|---:|---:|")
@@ -183,23 +189,24 @@ def main():
         del planes
     if args.group in ("all", "isp"):
         for stage in ("pipeline", "awb/u16", "awb/f32", "finish/f32"):
-            compare(libs, args.runs, stage, lambda lib: isp(lib, w, h, raw, stage))
+            compare(results, limits, libs, args.runs, stage, lambda lib: isp(lib, w, h, raw, stage))
         for name, data in [("black_level", bytes(raw)), ("defringe", rgb)]:
-            compare(libs, args.runs, name, lambda lib: inplace(lib, name, data, w, h))
+            compare(results, limits, libs, args.runs, name, lambda lib: inplace(lib, name, data, w, h))
     if args.group in ("all", "geometry"):
         for case in geometry(w, h, rgb, gray):
-            report(case[0], measure(libs, case, args.runs))
+            report(results, limits, case[0], measure(libs, case, args.runs))
     if args.group in ("all", "codec"):
         bgr = ct.create_string_buffer(len(rgb))
         check(bind(libs[-1], "convert", [P, P, N, N, N, N, I])(rgb, bgr, w, h, 3, 1, 0))
         for name, data, level in [("encode_jpeg", rgb, 85), ("encode_png", rgb, 1),
                                   ("encode_png", rgb, 9), ("compress_strip_bgr", bgr, 1)]:
-            encoded, _ = compare(libs, args.runs, f"{name}/{level}",
+            encoded, _ = compare(results, limits, libs, args.runs, f"{name}/{level}",
                                  lambda lib: codec(lib, name, data, w, h, level))
             if name == "encode_jpeg":
-                compare(libs, args.runs, "decode_jpeg", lambda lib: codec(lib, "decode_jpeg", encoded, w, h))
+                compare(results, limits, libs, args.runs, "decode_jpeg", lambda lib: codec(lib, "decode_jpeg", encoded, w, h))
         png = args.image.read_bytes()
-        compare(libs, args.runs, "decode_png", lambda lib: codec(lib, "decode_png", png, w, h))
+        compare(results, limits, libs, args.runs, "decode_png", lambda lib: codec(lib, "decode_png", png, w, h))
+    results.save()
 
 
 if __name__ == "__main__":

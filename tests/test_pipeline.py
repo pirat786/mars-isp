@@ -114,3 +114,23 @@ def test_filters_and_bicubic_remap():
     blur_spot = mars_isp.gaussian_blur(spot, 1.3)
     deconv = mars_isp.richardson_lucy(blur_spot, 1.3, 12)
     assert deconv[10, 10] > blur_spot[10, 10] * 1.5
+
+
+def test_raw_only_matches_numpy_rounding_and_reuses_workspace():
+    ws = mars_isp.IspWorkspace()
+    for dtype, white in ((np.uint8, 170), (np.uint16, 510), (np.uint16, 1023),
+                         (np.uint16, 4095.5), (np.uint16, 65535)):
+        raw = np.arange(65536, dtype=dtype).reshape(256, 256)
+        rgb = mars_isp.demosaic(raw, "RGGB", method="ea")
+        for out16 in (False, True):
+            target = np.uint16 if out16 else np.uint8
+            maximum = np.iinfo(target).max
+            expected = np.clip(np.rint(rgb.astype(np.float32) * (maximum / white)),
+                               0, maximum).astype(target)
+            pipe = IspPipeline(raw_only=True, raw_steps=(), post_steps=(), demosaic="ea", out16=out16)
+            for workspace in (None, ws):
+                result = pipe.run(raw, white_level=white, workspace=workspace)
+                assert isinstance(result, np.ndarray) and result.dtype == target
+                np.testing.assert_array_equal(result, expected)
+                if workspace:
+                    assert pipe.run(raw, white_level=white, workspace=ws) is result
