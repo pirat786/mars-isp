@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import ctypes
+from operator import index
 from typing import TYPE_CHECKING, Any
 
 from mars_isp._buffers import storage, default_storage
+from mars_isp.image import Image
 from mars_isp._ffi import (
+    _require_fn,
     _filter_args,
     _run_strip_filter,
     _C_FLOAT,
@@ -80,6 +83,60 @@ def demosaic(raw: np.ndarray, pattern: str, *, out: np.ndarray | None = None, me
     height, width = raw_c.shape
     if native(raw_c.ctypes.data, out.ctypes.data, width, height, code, raw_c.itemsize) != 0:
         raise ValueError("Invalid Bayer frame dimensions")
+    return out
+
+
+_RAW_PACKING = {
+    # Native format, bits per sample, required width multiple.
+    "mipi10": (10, 10, 4), "mipi12": (12, 12, 2), "mipi14": (14, 14, 4),
+    "raw12le": (112, 12, 1), "raw14le": (114, 14, 1),
+}
+
+
+def unpack_raw(data: Any, width: int, height: int, packing: str, *,
+               stride: int | None = None, out: Image | np.ndarray | None = None,
+               as_image: bool | None = None) -> Image | np.ndarray:
+    """Decode packed rows into an H×W native uint16 plane without rescaling.
+
+    mipi10/12/14 use complete groups of 4/2/4 pixels. raw12le and raw14le
+    are continuous LSB-first streams starting at a byte boundary on each row.
+    stride includes padding in bytes. Padding after the last row is optional.
+    A supplied out must be writable, aligned, contiguous and disjoint.
+    """
+    if not isinstance(packing, str) or packing.lower() not in _RAW_PACKING:
+        raise ValueError(f"Expected packing in {tuple(_RAW_PACKING)}")
+    code, bits, group = _RAW_PACKING[packing.lower()]
+    width, height = index(width), index(height)
+    if width <= 0 or height <= 0 or width % group:
+        raise ValueError(f"Expected positive dimensions and width divisible by {group}")
+    row = (width * bits + 7) // 8
+    stride = row if stride is None else index(stride)
+    if not row <= stride <= ctypes.c_size_t(-1).value:
+        raise ValueError("Invalid byte stride")
+    raw = memoryview(data).cast("B")
+    needed = (height - 1) * stride + row
+    if raw.nbytes < needed:
+        raise ValueError(f"Incomplete packed RAW buffer, need {needed} bytes")
+    fn = _require_fn("mars_isp_unpack_raw_v1", (_C_PTR, _C_SIZE, _C_PTR, _C_SIZE,
+                                              _C_SIZE, _C_SIZE, _C_SIZE, ctypes.c_uint32))
+    shape = (height, width)
+    if out is None:
+        buffers = default_storage(as_image)
+        out = buffers.empty(shape, dtype=buffers.uint16)
+    elif (not isinstance(out, Image) and not isinstance(out, storage(out).ndarray)):
+        raise TypeError("Expected an Image or NumPy output")
+    elif (out.shape != shape or str(out.dtype) != "uint16"
+          or not out.flags.writeable or not out.flags.c_contiguous or not out.flags.aligned
+          or (as_image is not None and isinstance(out, Image) != as_image)):
+        raise ValueError("Expected a writable aligned contiguous uint16 output matching shape and as_image")
+    if isinstance(data, bytes):
+        ptr = data
+    elif raw.readonly:
+        ptr = raw[:needed].tobytes()
+    else:
+        ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(raw))
+    if fn(ptr, needed, out.ctypes.data, width * height, width, height, stride, code):
+        raise ValueError("Invalid or overlapping packed RAW buffers")
     return out
 
 
@@ -247,6 +304,100 @@ def lsc_mesh(buf: np.ndarray, mesh: Any) -> np.ndarray | None:
     mh, mw, ch = m.shape
     return buf if fn(buf.ctypes.data, w, h, m.ctypes.data, mw, mh, ch, int(buf.itemsize)) == 0 else None
 
+
+
+def calibrate_raw(
+    raw: Image | np.ndarray,
+    *,
+    dark: Image | np.ndarray | None = None,
+    flat: Image | np.ndarray | None = None,
+    pattern: str = "RGGB",
+    white_level: int | None = None,
+    equalize_green: bool = False,
+    max_gain: float = 4.0,
+    out: Image | np.ndarray | None = None,
+) -> Image | np.ndarray:
+    """Subtract a master dark and normalize a master flat per Bayer phase.
+
+    The references contain uncorrected sensor values at the same pixel positions.
+    Zero or saturated flat sites get dark correction only. At least one valid
+    sample per phase is required with a flat. Output retains the input dtype.
+    """
+    src = _require_bayer2d(raw)
+    code = _bayer_pattern_id(pattern)
+    if src is None or not src.size or code is None or (dark is None and flat is None):
+        raise ValueError("Expected uint8/uint16 Bayer data, a pattern and a dark or flat reference")
+    full = 255 if src.itemsize == 1 else 65535
+    white = full if white_level is None else index(white_level)
+    if not 1 <= white <= full or type(equalize_green) is not bool or (equalize_green and flat is None):
+        raise ValueError("Invalid white level or green equalization without a flat")
+    buffers = storage(src)
+    if out is not None:
+        if (out.shape != src.shape or out.dtype != src.dtype or not out.flags.writeable
+                or not out.flags.c_contiguous or not out.flags.aligned
+                or isinstance(out, Image) != isinstance(src, Image)):
+            raise ValueError("Expected a writable contiguous output of the same type and shape")
+        for plane in (raw, dark, flat):
+            if plane is not None and buffers.shares_memory(plane, out):
+                raise ValueError("Calibration output must not overlap input planes")
+
+    def master(plane):
+        if plane is None:
+            return None
+        if plane.shape != src.shape or str(plane.dtype) not in ("uint8", "uint16", "float32"):
+            raise ValueError("Expected a matching uint8, uint16 or float32 reference")
+        store = storage(plane)
+        return store.require(plane, dtype=store.float32, requirements=["C", "A"])
+
+    d, f = master(dark), master(flat)
+    fn = _require_fn("mars_isp_calibrate_raw_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE,
+                     _C_PTR, _C_PTR, _C_SIZE, ctypes.c_uint32, ctypes.c_double, ctypes.c_int))
+    if out is None:
+        out = buffers.empty(src.shape, dtype=src.dtype)
+    h, w = src.shape
+    if fn(src.ctypes.data, out.ctypes.data, w, h, src.itemsize,
+          None if d is None else d.ctypes.data, None if f is None else f.ctypes.data,
+          code, white, max_gain, int(equalize_green)):
+        raise ValueError("Check reference levels, valid flat samples per Bayer phase and max_gain >= 1")
+    return out
+
+
+def recommend_exposure(
+    raw: Image | np.ndarray,
+    current_us: float,
+    *,
+    white_level: float | None = None,
+    roi: tuple[int, int, int, int] | None = None,
+    target: float = 0.35,
+    clip_frac: float = 0.98,
+    max_clipped: float = 0.01,
+    max_step_ev: float = 0.25,
+    min_us: float = 1.0,
+    max_us: float = 1000000.0,
+) -> dict[str, float]:
+    """Suggest the next integration time without sending camera commands.
+
+    Meter the mean of a RAW rectangle (x, y, width, height) and count highlights
+    over the entire image. Fractions use 0..1. Pass the actual exposure of the
+    current frame, in microseconds. The default uint16 white level is 1023.
+    """
+    src = _require_bayer2d(raw)
+    if src is None or not src.size:
+        raise ValueError("Expected a nonempty uint8 or uint16 RAW plane")
+    height, width = src.shape
+    rect = (0, 0, width, height) if roi is None else tuple(map(index, roi))
+    if len(rect) != 4 or any(v < 0 or v > max(width, height) for v in rect):
+        raise ValueError("Expected an in-frame ROI (x, y, width, height)")
+    if white_level is None:
+        white_level = 255 if src.itemsize == 1 else 1023
+    params = (ctypes.c_double * 8)(current_us, min_us, max_us, white_level, target,
+                                   clip_frac, max_clipped, max_step_ev)
+    result = (ctypes.c_double * 4)()
+    fn = _require_fn("mars_isp_recommend_exposure_v1",
+                     (_C_PTR, _C_SIZE, _C_SIZE, _C_SIZE, _C_PTR, _C_PTR, _C_PTR))
+    if fn(src.ctypes.data, width, height, src.itemsize, (_C_SIZE * 4)(*rect), params, result):
+        raise ValueError("Invalid exposure range, level, fractions, EV step or ROI")
+    return dict(zip(("next_us", "delta_ev", "brightness", "clipped_fraction"), result))
 
 
 def frame_stats(

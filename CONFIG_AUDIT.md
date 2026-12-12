@@ -1,6 +1,6 @@
 # Настройки mars-isp
 
-Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 162 функции под 308 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
+Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 165 функций под 314 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
 
 ## Где менять параметры
 
@@ -206,6 +206,8 @@
 | `flip_rgb`, `ops.flip_rgb` | `frame`, `hflip=False`, `vflip=False`, `out=None` |
 | `flip_roi_norm` | `roi`, `hflip=False`, `vflip=False` |
 | `focus_score`, `cv.focus_score`, `ops.focus_score` | `src`, `strict=False` |
+| `calibrate_raw`, `ops.calibrate_raw` | `raw`, `dark=None`, `flat=None`, `pattern="RGGB"`, `white_level=None`, `equalize_green=False`, `max_gain=4.0`, `out=None` |
+| `recommend_exposure`, `ops.recommend_exposure` | `raw`, `current_us`, `white_level=None`, `roi=None`, `target=0.35`, `clip_frac=0.98`, `max_clipped=0.01`, `max_step_ev=0.25`, `min_us=1`, `max_us=1000000` |
 | `frame_stats`, `ops.frame_stats` | `buf`, `white_level=None`, `clip_frac=0.98`, `step=0` |
 | `gaussian_blur`, `cv.gaussian_blur`, `ops.gaussian_blur` | `src`, `sigma`, `out=None` |
 | `get_num_threads` | — |
@@ -299,6 +301,7 @@
 | `threshold`, `cv.threshold`, `ops.threshold` | `src`, `thresh=127.0`, `maxval=255.0`, `mode='binary'`, `out=None`, `strict=False` |
 | `transpose`, `ops.transpose` | `src`, `transverse=False`, `out=None`, `strict=False` |
 | `try_apply`, `ops.try_apply` | `cv`, `src`, `dst`, `matrix`, `wb`, `tone`, `log=None`, `hflip=False`, `vflip=False` |
+| `unpack_raw`, `ops.unpack_raw` | `data`, `width`, `height`, `packing`, `stride=None`, `out=None`, `as_image=None` |
 | `unpack_mono10`, `ops.unpack_mono10` | `data`, `width`, `height`, `padding=0`, `as_image=None` |
 | `var`, `ops.var` | `src`, `**options` |
 | `where`, `ops.where` | `mask`, `x`, `y`, `out=None` |

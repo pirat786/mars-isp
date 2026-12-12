@@ -23,6 +23,12 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Packed RAW and software exposure control
+
+`mars.unpack_raw(data, width, height, packing, stride=None, as_image=True)` produces an unscaled native uint16 plane. Use `mipi10`, `mipi12`, `mipi14` for complete groups of 4, 2, 4 pixels or `raw12le`, `raw14le` for byte-aligned rows of consecutive LSB-first samples. Pass the stride in bytes including padding. The final row needs only its payload. The camera must supply the matching packing.
+
+`mars.recommend_exposure(raw, current_us, white_level=4095)` returns a suggestion only. Set the white level for your sensor. The defaults are 255 for uint8 and 1023 for uint16. Pass the actual exposure of each frame. See the [packing table and example](#raw-packing).
+
 ### Camera profiles and processing settings
 
 Use a matching native build with `mars_isp_swap_options_v1`. Changes take effect on the next configured call. The example assumes a Bayer frame `raw` and overlapping frames `frames`. See [parameter tables and function index](CONFIG_AUDIT.md).
@@ -642,6 +648,49 @@ def process(data, width, height):
     rgb.save("frame.jpg", quality=90)
 ```
 
+<a id="raw-packing"></a>
+
+#### Упакованный RAW и подбор экспозиции
+
+```python
+import mars_isp as mars
+
+# Пример для двух пикселей 0x123 и 0xABC
+raw = mars.unpack_raw(bytes([0x12, 0xAB, 0xC3]), 2, 1, "mipi12", as_image=True)
+cfg = mars.Config().set_bit_depth(12)
+cfg.configure("recommend_exposure", white_level=cfg.isp.white_level,
+              target=0.35, max_clipped=0.01, max_step_ev=0.25)
+plan = cfg.call("recommend_exposure", raw, current_us=1000)
+print(plan["next_us"], plan["delta_ev"], plan["brightness"], plan["clipped_fraction"])
+```
+
+| packing | Пикселей / байтов | Раскладка в строке |
+|---|---|---|
+| [mipi10](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-srggb10p.html) | 4 / 5 | 4 старших байта и 4 пары младших битов в байте 5 |
+| [mipi12](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-srggb12p.html) | 2 / 3 | 2 старших байта и 2 младшие тетрады в байте 3 |
+| [mipi14](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-srggb14p.html) | 4 / 7 | 4 старших байта и младшие 6 бит каждого пикселя в трёх следующих байтах |
+| raw12le, raw14le | Любая ширина | Непрерывная последовательность 12 или 14 бит на отсчёт младшим битом вперёд |
+
+Для MIPI нужны целые группы, младшие биты первого пикселя начинаются с бита 0. Для LE каждая строка начинается с нового байта, лишние старшие биты последнего байта игнорируются. Это плотная упаковка. Для уже распакованного Mono12 в 16-битном контейнере подходит `Image.from_buffer` с `dtype="uint16"` и системным порядком байтов. Проверьте раскладку по документации камеры.
+
+Вход — непрерывный байтовый буфер. `stride` задаёт шаг строки с отступом в байтах, по умолчанию строки идут вплотную. После последней строки отступ необязателен. Выход — плоскость H×W uint16 без масштабирования. Можно передать отдельный выровненный записываемый плотный `out=` нужной формы. Вложенное представление только для чтения может копироваться. Неверный размер, формат или шаг вызывают `ValueError`. Для параллельных вызовов нужны отдельные выходы.
+
+`recommend_exposure` принимает плоскость uint8 или uint16 и фактическую выдержку в микросекундах. Яркость — среднее по всем отсчётам `roi=(x, y, width, height)`, делённое на `white_level` (по умолчанию 255 или 1023). При отсутствии ROI используется весь кадр. Пересветы считаются по всему изображению при значении от `clip_frac * white_level` включительно. Доли задаются от 0 до 1. При превышении `max_clipped` снижение выдержки имеет приоритет. Шаг ограничен `max_step_ev` (0…16), выдержка — диапазоном `min_us…max_us`, который должен включать текущую. Укажите допустимые пределы вашей камеры. Функция не отправляет команды и не хранит состояние между вызовами.
+
+#### Калибровка Bayer до демозаики
+
+```python
+# raw, master_dark и master_flat имеют одинаковую форму и положение пикселей
+clean = mars.calibrate_raw(raw, dark=master_dark, flat=master_flat,
+                           white_level=4095, pattern="RGGB",
+                           max_gain=4.0, equalize_green=True)
+rgb = mars.Config().set_bit_depth(12).run(clean)
+```
+
+Передайте хотя бы один эталон. Подходят uint8, uint16 и float32 в единицах сенсора, включая результат `RawStacker.result()`. Выбирайте эталоны для соответствующих настроек сенсора. Функция вычитает один и тот же dark из RAW и исходного flat. Для уже скорректированного flat применяйте операции отдельно. Поправка равна среднему полезному сигналу соответствующей фазы, делённому на полезный сигнал пикселя, с ограничением `max_gain` сверху. При `equalize_green=True` целевое значение обеих зелёных фаз равно среднему их двух средних.
+
+Пиксели flat с неположительным полезным сигналом или значением от `white_level` исключаются из расчёта и получают только коррекцию dark. При отсутствии пригодных значений в любой фазе возникает `ValueError`. Задайте реальный уровень насыщения сенсора. Для калибровки по умолчанию используется максимум типа. Результат ограничивается диапазоном от нуля до уровня насыщения, округляется до ближайшего целого с половиной вверх и сохраняет тип RAW (uint8 или uint16). Отдельный `out` должен совпадать по типу и форме, быть плотным, выровненным и доступным для записи. Не применяйте повторно ту же поправку через black level или LSC.
+
 Для заимствования памяти нужен выровненный буфер с доступом на запись, плотными строками и системным порядком байтов. Сохраняйте доступ к буферу камеры до конца обработки. Для независимой копии используйте `copy=True`. Для упакованного Mars Mono10 используйте `mars.unpack_mono10(data, width, height, as_image=True)`.
 
 Через `image.buffer` доступен типизированный memoryview. При установленном NumPy вызов `np.asarray(image)` разделяет память с изображением. При повторном использовании `IspWorkspace` результат может перезаписаться на следующем кадре. Сохранить его можно через `image.copy()`.
@@ -784,7 +833,7 @@ def process(data, width, height):
 ### Полный справочник функций `mars_isp`
 
 #### 1. RAW и демозаика Bayer
-- `unpack_mono10(data, width, height, padding=0)` — распаковка упакованного 10-битного формата (`Mono10p` / Bayer10p) в `uint16`.
+- `unpack_mono10(data, width, height, padding=0)` — четыре старших байта и один байт с младшими парами битов. Для других схем см. [таблицу форматов](#raw-packing).
 - `estimate_cfa_black(raw, pattern, white_level, ...)` — поканальная оценка уровня чёрного по внешнему кольцу или всему кадру.
 - `black_level(raw, black_pct, white_level=1023.0)` — вычитание уровня чёрного (`uint8`/`uint16`).
 - `hotpix_cfa(raw, sigma=6.0)` — удаление одиночных горячих пикселей на сыром Bayer-кадре.

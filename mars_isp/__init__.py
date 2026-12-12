@@ -85,6 +85,8 @@ from mars_isp.ops import (
     flip_rgb,
     focus_score,
     frame_stats,
+    recommend_exposure,
+    calibrate_raw,
     gaussian_blur,
     hotpix_cfa,
     histogram,
@@ -124,6 +126,7 @@ from mars_isp.ops import (
     transpose,
     try_apply,
     unpack_mono10,
+    unpack_raw,
 )
 from mars_isp.io import write_dng
 from mars_isp.isp import (
@@ -156,8 +159,8 @@ __all__ = [
     "Image", "imread",
     "__version__", "NativeUnavailableError", "set_num_threads", "get_num_threads", "simd_caps", "info",
     "available", "abi_version", "discover", "NativeBayerStream", "try_apply", "bayer8_stream_color",
-    "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10", "bayer_cells", "correct_defect_pixels",
-    "hotpix_cfa", "denoise_bayer", "sharpen_y", "lsc_mesh", "frame_stats",
+    "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10", "unpack_raw", "bayer_cells", "correct_defect_pixels",
+    "hotpix_cfa", "denoise_bayer", "sharpen_y", "lsc_mesh", "frame_stats", "recommend_exposure", "calibrate_raw",
     "remap", "polar_unwrap", "resize", "rot90", "rotate", "flip", "transpose", "crop", "pad", "align_sad", "blend_feather",
     "gaussian_blur", "sobel", "erode", "dilate", "richardson_lucy", "noise_sigma", "temporal_denoise_bgra",
     "finish_still_rgb", "srgb_lut", "defringe", "denoise_chroma", "radial_shade", "mask_ring",

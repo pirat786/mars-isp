@@ -1,6 +1,8 @@
 //! Additional RAW/ISP filters: CFA hot-pixel MAD filter, Bayer Anscombe denoiser,
 //! luma despeckle+sharpen, and 2D per-channel LSC mesh.
 
+mod calibration;
+
 pub(super) trait Median8Sample: Ord + Copy {
     fn abs_diff(self, other: Self) -> Self;
     fn avg2(a: Self, b: Self) -> Self;

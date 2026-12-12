@@ -12,9 +12,12 @@ from mars_isp.ops.raw import (
     denoise_bayer,
     estimate_cfa_black,
     frame_stats,
+    recommend_exposure,
+    calibrate_raw,
     hotpix_cfa,
     lsc_mesh,
     unpack_mono10,
+    unpack_raw,
 )
 from mars_isp.ops.color import (
     _check_stream_isp,
@@ -110,8 +113,8 @@ __all__ = [
     "apply_linear_rgb", "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
     "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
     "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",
-    "available", "abi_version", "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10",
-    "bayer_cells", "correct_defect_pixels", "hotpix_cfa", "denoise_bayer", "lsc_mesh", "frame_stats",
+    "available", "abi_version", "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10", "unpack_raw",
+    "bayer_cells", "correct_defect_pixels", "hotpix_cfa", "denoise_bayer", "lsc_mesh", "frame_stats", "recommend_exposure", "calibrate_raw",
     "finish_still_rgb", "sharpen_y", "defringe", "denoise_chroma", "denoise_chroma_defringe", "radial_shade", "mask_ring",
     "srgb_lut", "preview_tables", "apply_preview", "encode_jpeg", "decode_jpeg", "save_jpeg", "encode_png", "decode_png", "save_png", "encode_png16_gray",
     "compress_strip_bgr", "flip_rgb", "convert", "invert", "autocontrast", "equalize", "auto_wb_lift", "neutralize_clipped", "try_apply",

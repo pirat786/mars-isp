@@ -26,6 +26,39 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(rgb[3 * i], max(0, min(255, (total + 8) >> 4)))
 
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_calibrate_without_numpy(self):
+        def plane(values):
+            return mars.Image.from_buffer(bytearray(values), 2, 2, dtype="uint8")
+        raw = plane([90, 50, 90, 5])
+        dark = plane([10] * 4)
+        flat = plane([90, 50, 90, 20])
+        result = mars.calibrate_raw(raw, dark=dark, flat=flat, equalize_green=True)
+        self.assertEqual(result.buffer.tolist(), [[80, 60], [60, 0]])
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_exposure_without_numpy(self):
+        raw = mars.unpack_raw(bytes([0x12, 0xab, 0xc3]), 2, 1, "mipi12", as_image=True)
+        cfg = mars.Config().set_bit_depth(12)
+        cfg.configure("recommend_exposure", white_level=cfg.isp.white_level, target=0.5)
+        proposal = cfg.call("recommend_exposure", raw, 1000)
+        self.assertAlmostEqual(proposal["brightness"], (0x123 + 0xabc) / (2 * 4095))
+        self.assertGreater(proposal["next_us"], 1000)
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_unpack_raw_without_numpy(self):
+        for fmt, data, expected in (
+            ("mipi10", [0, 1, 2, 255, 0xe4], [0, 5, 10, 1023]),
+            ("mipi12", [0x12, 0xab, 0xc3], [0x123, 0xabc]),
+            ("mipi14", [1, 2, 3, 255, 0xff, 0xff, 0xff], [127, 191, 255, 16383]),
+            ("raw12le", [0xbc, 0xfa], [0xabc]),
+            ("raw14le", [0xbc, 0xfa], [0x3abc]),
+        ):
+            result = mars.unpack_raw(bytes(data), len(expected), 1, fmt, as_image=True)
+            self.assertIsInstance(result, mars.Image)
+            self.assertEqual(result.buffer.tolist(), [expected])
+            self.assertIs(mars.unpack_raw(bytes(data), len(expected), 1, fmt, out=result), result)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_workspace_reset_without_numpy(self):
         cfg = mars.Config()
         cfg.runtime.reuse_buffers = True

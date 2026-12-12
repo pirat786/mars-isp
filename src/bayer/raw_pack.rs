@@ -70,6 +70,105 @@ pub unsafe extern "C" fn mars_isp_unpack_mono10_v1(
     0
 }
 
+// Packed little-endian bit streams restart at bit zero on every row.
+// The final sample may end partway through the last byte.
+fn unpack_lsb<const BITS: usize>(row: &[u8], dst: &mut [u16]) {
+    let mut pending = 0u32;
+    let mut available = 0;
+    let mut bytes = row.iter();
+    for pixel in dst {
+        while available < BITS {
+            pending |= u32::from(*bytes.next().unwrap()) << available;
+            available += 8;
+        }
+        *pixel = (pending & ((1 << BITS) - 1)) as u16;
+        pending >>= BITS;
+        available -= BITS;
+    }
+}
+
+fn unpack_row(format: u32, row: &[u8], dst: &mut [u16]) {
+    match format {
+        10 => unpack_mono10_rows(row, dst, dst.len(), row.len(), row.len()),
+        12 => {
+            for (p, d) in row.as_chunks::<3>().0.iter().zip(dst.as_chunks_mut::<2>().0) {
+                d[0] = (u16::from(p[0]) << 4) | u16::from(p[2] & 15);
+                d[1] = (u16::from(p[1]) << 4) | u16::from(p[2] >> 4);
+            }
+        }
+        14 => {
+            for (p, d) in row.as_chunks::<7>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+                let low = u32::from_le_bytes([p[4], p[5], p[6], 0]);
+                for i in 0..4 {
+                    d[i] = (u16::from(p[i]) << 6) | ((low >> (6 * i)) & 63) as u16;
+                }
+            }
+        }
+        112 => unpack_lsb::<12>(row, dst),
+        114 => unpack_lsb::<14>(row, dst),
+        _ => unreachable!(),
+    }
+}
+
+/// Decode packed Bayer rows. The last row need not include trailing padding.
+/// # Safety
+/// src and dst must cover the declared byte and u16 sample counts respectively.
+/// The caller must exclusively own the output for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_unpack_raw_v1(
+    src: *const u8, src_bytes: usize, dst: *mut u16, dst_samples: usize,
+    width: usize, height: usize, stride: usize, format: u32,
+) -> i32 {
+    let Some(pixels) = crate::checked_samples(width, height, 1) else { return -1 };
+    let bits = match format {
+        10 | 14 if width.is_multiple_of(4) => format,
+        12 if width.is_multiple_of(2) => 12,
+        112 | 114 => format - 100,
+        _ => return -1,
+    };
+    let Some(row_bits) = width.checked_mul(bits as usize) else { return -1 };
+    let row_bytes = row_bits.div_ceil(8);
+    let Some(len) = (height - 1).checked_mul(stride).and_then(|v| v.checked_add(row_bytes)) else {
+        return -1;
+    };
+    if stride < row_bytes || src_bytes < len || dst_samples < pixels {
+        return -1;
+    }
+    let Some(dst_bytes) = pixels.checked_mul(2) else { return -1 };
+    let Some(end_in) = (src as usize).checked_add(len) else { return -1 };
+    let Some(end_out) = (dst as usize).checked_add(dst_bytes) else { return -1 };
+    if (src as usize) < end_out && (dst as usize) < end_in {
+        return -1;
+    }
+    let Some(input) = (unsafe { crate::ffi_slice(src, len) }) else { return -1 };
+    let Some(output) = (unsafe { crate::ffi_slice_mut(dst, pixels) }) else { return -1 };
+    crate::parallel_rows_mut(output, width, height, pixels, 262_144, |y0, block| {
+        for (dy, dst) in block.chunks_exact_mut(width).enumerate() {
+            let start = (y0 + dy) * stride;
+            unpack_row(format, &input[start..start + row_bytes], dst);
+        }
+    });
+    0
+}
+
+#[cfg(test)]
+#[test]
+fn packed_raw_checks_bounds_before_writing() {
+    let src = [0x12u8, 0xab, 0xc3, 0xff, 0xfe, 0, 0xff, 0xf0];
+    let mut dst = [99u16; 4];
+    let p = dst.as_mut_ptr();
+    unsafe {
+        for (n, cap, stride, format) in [(7, 4, 5, 12), (8, 3, 5, 12), (8, 4, 2, 12),
+                                         (8, 4, usize::MAX, 12), (8, 4, 5, 14), (8, 4, 5, 9)] {
+            assert_eq!(mars_isp_unpack_raw_v1(src.as_ptr(), n, p, cap, 2, 2, stride, format), -1);
+        }
+        assert_eq!(mars_isp_unpack_raw_v1(p.cast(), 8, p, 4, 2, 2, 5, 12), -1);
+        assert_eq!(dst, [99; 4]);
+        assert_eq!(mars_isp_unpack_raw_v1(src.as_ptr(), 8, p, 4, 2, 2, 5, 12), 0);
+    }
+    assert_eq!(dst, [0x123, 0xabc, 0, 4095]);
+}
+
 fn bayer_cells_rows<T: Sample>(
     src: &[T],
     dst_rows: &mut [T],

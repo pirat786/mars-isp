@@ -161,6 +161,16 @@ int mars_isp_dpc_v1(
     const int32_t *defect_ys, const int32_t *defect_xs, size_t defect_count,
     size_t *out_fixed);
 
+/* Packed rows, stride in bytes. MIPI requires whole groups. LSB rows may end mid-byte.
+   Output is width * height native uint16_t values. Return 0 on success, -1 on invalid input. */
+enum MarsIspRawPacking {
+    MARS_ISP_MIPI10 = 10, MARS_ISP_MIPI12 = 12, MARS_ISP_MIPI14 = 14,
+    MARS_ISP_RAW12_LE = 112, MARS_ISP_RAW14_LE = 114
+};
+int mars_isp_unpack_raw_v1(
+    const uint8_t *src, size_t src_bytes, uint16_t *dst, size_t dst_samples,
+    size_t width, size_t height, size_t stride, uint32_t format);
+
 int mars_isp_unpack_mono10_v1(
     const uint8_t *src, uint16_t *dst, size_t width, size_t height, size_t stride);
 
@@ -330,6 +340,19 @@ int mars_isp_flip_rgb_inplace_v1(
 int mars_isp_flip_rgb_v1(
     const uint8_t *src, uint8_t *dst, size_t width, size_t height,
     int32_t hflip, int32_t vflip, size_t sample_bytes);
+/* Calibrate Bayer samples. dark and flat are nullable float32 planes in sensor units.
+   The output is disjoint, aligned and has the same dtype and dimensions as the input. */
+int mars_isp_calibrate_raw_v1(
+    const uint8_t *src, uint8_t *dst, size_t width, size_t height, size_t sample_bytes,
+    const float *dark, const float *flat, size_t pattern, uint32_t white_level,
+    double max_gain, int32_t equalize_green);
+
+/* RAW exposure suggestion only. roi = x,y,w,h. params = current_us,min_us,max_us,
+   white_level,target,clip_frac,max_clipped,max_step_ev. Fractions use 0..1.
+   result = next_us,delta_ev,roi_mean/white_level,full_frame_clipped_fraction. */
+int mars_isp_recommend_exposure_v1(
+    const uint8_t *src, size_t width, size_t height, size_t sample_bytes,
+    const size_t roi[4], const double params[8], double result[4]);
 int mars_isp_frame_stats_v1(
     const uint8_t *buf, size_t width, size_t height, size_t channels,
     size_t sample_bytes, float white_level, float out_stats[5]);
