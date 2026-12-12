@@ -75,3 +75,34 @@ def delta_e76(left, right, *, out=None):
     _run("mars_isp_delta_e76_v1", (_P, _P, _P, _N),
          a.ctypes.data, b.ctypes.data, dst.ctypes.data, dst.size)
     return dst
+
+
+def apply_linear_rgb(src, gains=(1, 1, 1), matrix=(1, 0, 0, 0, 1, 0, 0, 0, 1), *,
+                     exposure=1.0, white_level=None, highlight_threshold=0.70,
+                     use_ccm=True, out=None):
+    """Apply WB, protected CCM and an exposure multiplier to packed linear RGB.
+
+    Returns float32 in source units before LUT and rounding. White defaults to
+    255, 65535 or 1 for uint8, uint16 or float32. The matrix is row-major.
+    """
+    a = _triples(src, False)
+    if white_level is None:
+        white_level = {1: 255, 2: 65535, 4: 1}[a.itemsize]
+    gains, matrix = tuple(gains), tuple(matrix)
+    if len(matrix) == 3:
+        try:
+            rows = [tuple(row) for row in matrix]
+        except TypeError as exc:
+            raise ValueError("Expected 3x3 matrix") from exc
+        if any(len(row) != 3 for row in rows):
+            raise ValueError("Expected 3x3 matrix")
+        matrix = sum(rows, ())
+    if len(gains) != 3 or len(matrix) != 9:
+        raise ValueError("Expected three gains and nine matrix coefficients")
+    g, m = (ct.c_float * 3)(*gains), (ct.c_float * 9)(*matrix)
+    dst = _output(a, out, a.shape, "float32")
+    _run("mars_isp_linear_rgb_v1", (_P, _P, _N, _N, _N, _P, _P,
+                                   ct.c_float, ct.c_float, ct.c_float, ct.c_uint32),
+         a.ctypes.data, dst.ctypes.data, a.shape[1], a.shape[0], a.itemsize,
+         g, m, exposure, white_level, highlight_threshold, bool(use_ccm))
+    return dst

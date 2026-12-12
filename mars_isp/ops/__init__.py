@@ -52,7 +52,7 @@ from mars_isp.ops.color import (
     try_apply,
 )
 from mars_isp.ops.color_space import (
-    rgb_to_xyz, xyz_to_rgb, rgb_to_yuv, yuv_to_rgb, rgb_to_lab, lab_to_rgb, delta_e76,
+    apply_linear_rgb, rgb_to_xyz, xyz_to_rgb, rgb_to_yuv, yuv_to_rgb, rgb_to_lab, lab_to_rgb, delta_e76,
 )
 from mars_isp.ops.arrays import (
     where, clip, normalize, diff, cumsum, bincount, interp, roll, stack, concatenate, copy_contiguous,
@@ -105,7 +105,7 @@ from mars_isp.ops.geo import (
 )
 
 __all__ = [
-    "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
+    "apply_linear_rgb", "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
     "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
     "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",
     "available", "abi_version", "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10",

@@ -51,6 +51,13 @@ int mars_isp_apply_flipped_v1(
     int hflip, int vflip, const int16_t matrix[9], const uint8_t wb[3][256],
     const uint8_t tone[256]);
 
+/* Packed linear RGB, sample_bytes = 1 (u8), 2 (u16), 4 (f32).
+ * Separate float output in input units, no LUT. Returns -2 for nonfinite input. */
+int mars_isp_linear_rgb_v1(
+    const uint8_t *src, float *dst, size_t width, size_t height, size_t sample_bytes,
+    const float gains[3], const float matrix[9], float exposure, float white_level,
+    float highlight_threshold, uint32_t use_ccm);
+
 int mars_isp_still_finish_v1(
     const float *src, uint8_t *dst, size_t pixels,
     const float gains[3], const float matrix[9], int use_ccm,

@@ -2,7 +2,8 @@ use crate::parallel_zip_rows;
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn still_finish_pixel(
+fn still_finish_pixel<L: FinishOutput>(
+    lut: &[L],
     r_in: f32,
     g_in: f32,
     b_in: f32,
@@ -13,7 +14,7 @@ fn still_finish_pixel(
     white: f32,
     highlight_threshold: f32,
     max_idx: f32,
-) -> [usize; 3] {
+) -> [L; 3] {
     let r = (r_in * gains[0]).clamp(0.0, white);
     let g = (g_in * gains[1]).clamp(0.0, white);
     let b = (b_in * gains[2]).clamp(0.0, white);
@@ -41,11 +42,22 @@ fn still_finish_pixel(
         o2 = (o2 * lift).clamp(0.0, white);
     }
 
-    [
-        (o0 + 0.5).clamp(0.0, max_idx) as usize,
-        (o1 + 0.5).clamp(0.0, max_idx) as usize,
-        (o2 + 0.5).clamp(0.0, max_idx) as usize,
-    ]
+    [o0, o1, o2].map(|v| L::encode(v, lut, max_idx))
+}
+
+// The monomorphized float path stops before rounding and the tone curve.
+trait FinishOutput: Copy + Send + Sync {
+    fn linear(_dst: &mut [Self]) -> Option<&mut [f32]> { None }
+    fn encode(v: f32, lut: &[Self], max_idx: f32) -> Self {
+        lut[(v + 0.5).clamp(0.0, max_idx) as usize]
+    }
+}
+
+impl FinishOutput for u8 {}
+impl FinishOutput for u16 {}
+impl FinishOutput for f32 {
+    fn linear(dst: &mut [Self]) -> Option<&mut [f32]> { Some(dst) }
+    fn encode(v: f32, _: &[Self], _: f32) -> Self { v }
 }
 
 /// Fused linear still ISP: linear WB -> CCM (with highlight protection) -> lift -> sRGB LUT.
@@ -75,7 +87,7 @@ pub unsafe extern "C" fn mars_isp_still_finish_v1(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_still_v2_typed<L: Copy + Send + Sync>(
+fn finish_still_v2_typed<L: FinishOutput>(
     src_slice: &[f32],
     dst_slice: &mut [L],
     lut_slice: &[L],
@@ -111,12 +123,9 @@ fn finish_still_v2_typed<L: Copy + Send + Sync>(
             };
         }
         for (sp, dp) in s_chunk[x_tail * 3..].as_chunks::<3>().0.iter().zip(d_chunk[x_tail * 3..].chunks_exact_mut(3)) {
-            let [i0, i1, i2] = still_finish_pixel(
+            dp.copy_from_slice(&still_finish_pixel(lut_slice,
                 sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
-            );
-            dp[0] = lut_slice[i0];
-            dp[1] = lut_slice[i1];
-            dp[2] = lut_slice[i2];
+            ));
         }
     };
     crate::parallel_zip_rows(src_slice, dst_slice, 3, 3, pixels, pixels, 262_144, run_chunk);
@@ -255,6 +264,17 @@ macro_rules! still_finish_avx2_loop {
                     o1 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(o1, lift_v), zero), white_v);
                     o2 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(o2, lift_v), zero), white_v);
                 }
+                if let Some(dst) = FinishOutput::linear($dr) {
+                    let mut rgb = [[0f32; 8]; 3];
+                    _mm256_storeu_ps(rgb[0].as_mut_ptr(), o0);
+                    _mm256_storeu_ps(rgb[1].as_mut_ptr(), o1);
+                    _mm256_storeu_ps(rgb[2].as_mut_ptr(), o2);
+                    for (i, p) in dst[$x * 3..][..24].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        *p = [rgb[0][i], rgb[1][i], rgb[2][i]];
+                    }
+                    $x += 8;
+                    continue;
+                }
                 let mut i0_a = [0i32; 8];
                 let mut i1_a = [0i32; 8];
                 let mut i2_a = [0i32; 8];
@@ -277,7 +297,7 @@ macro_rules! still_finish_avx2_loop {
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn finish_still_v3_row_avx2<L: Copy>(
+unsafe fn finish_still_v3_row_avx2<L: FinishOutput>(
     sr: &[f32],
     dr: &mut [L],
     lut: &[L],
@@ -377,6 +397,11 @@ macro_rules! still_finish_neon_loop {
                     o1 = vminq_f32(vmaxq_f32(vmulq_f32(o1, lift_v), zero), white_v);
                     o2 = vminq_f32(vmaxq_f32(vmulq_f32(o2, lift_v), zero), white_v);
                 }
+                if let Some(dst) = FinishOutput::linear($dr) {
+                    vst3q_f32(dst.as_mut_ptr().add($x * 3), float32x4x3_t(o0, o1, o2));
+                    $x += 4;
+                    continue;
+                }
                 let mut i0_a = [0u32; 4];
                 let mut i1_a = [0u32; 4];
                 let mut i2_a = [0u32; 4];
@@ -398,7 +423,7 @@ macro_rules! still_finish_neon_loop {
 
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn finish_still_v3_row_neon<L: Copy>(
+unsafe fn finish_still_v3_row_neon<L: FinishOutput>(
     sr: &[f32],
     dr: &mut [L],
     lut: &[L],
@@ -424,7 +449,7 @@ unsafe fn finish_still_v3_row_neon<L: Copy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_still_v3_typed<L: Copy + Send + Sync>(
+fn finish_still_v3_typed<L: FinishOutput>(
     src_slice: &[f32],
     dst_slice: &mut [L],
     lut_slice: &[L],
@@ -438,7 +463,9 @@ fn finish_still_v3_typed<L: Copy + Send + Sync>(
     white_level: f32,
     hi_thr: f32,
     max_idx: f32,
-) {
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let invalid = AtomicBool::new(false);
     let row_samples = width * 3;
     let pixels = width * height;
     #[allow(unused_variables)]
@@ -452,6 +479,11 @@ fn finish_still_v3_typed<L: Copy + Send + Sync>(
             (cx, edge, start, 1.0 / slope, ref_scale, max_gain)
         });
         for (dy_i, (sr, dr)) in s_chunk.chunks_exact(row_samples).zip(d_chunk.chunks_exact_mut(row_samples)).enumerate() {
+            // Check float input while this row is hot, only for the linear API.
+            if L::linear(dr).is_some() && !sr.iter().all(|v| v.is_finite()) {
+                invalid.store(true, Ordering::Relaxed);
+                return;
+            }
             let dy = (y0 + dy_i) as f32 - cy;
             #[allow(unused_mut)]
             let mut x_tail = 0usize;
@@ -484,28 +516,23 @@ fn finish_still_v3_typed<L: Copy + Send + Sync>(
                     sg = sg.max(edge);
                     let sp = &sr[x * 3..x * 3 + 3];
                     let dp = &mut dr[x * 3..x * 3 + 3];
-                    let [i0, i1, i2] = still_finish_pixel(
+                    dp.copy_from_slice(&still_finish_pixel(lut_slice,
                         sp[0] * sg, sp[1] * sg, sp[2] * sg,
                         gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
-                    );
-                    dp[0] = lut_slice[i0];
-                    dp[1] = lut_slice[i1];
-                    dp[2] = lut_slice[i2];
+                    ));
                 }
             } else {
                 for (sp, dp) in sr[x_tail * 3..].as_chunks::<3>().0.iter().zip(dr[x_tail * 3..].chunks_exact_mut(3)) {
-                    let [i0, i1, i2] = still_finish_pixel(
+                    dp.copy_from_slice(&still_finish_pixel(lut_slice,
                         sp[0], sp[1], sp[2], gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
-                    );
-                    dp[0] = lut_slice[i0];
-                    dp[1] = lut_slice[i1];
-                    dp[2] = lut_slice[i2];
+                    ));
                 }
             }
         }
     };
 
     parallel_zip_rows(src_slice, dst_slice, row_samples, row_samples, height, pixels, 262_144, run_rows);
+    !invalid.into_inner()
 }
 
 /// Fused linear WB -> optional radial shading -> CCM (highlight protection) -> lift -> sRGB LUT.
@@ -629,7 +656,7 @@ pub unsafe extern "C" fn mars_isp_still_finish_v3(
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn finish_still_u16_row_avx2<L: Copy>(
+unsafe fn finish_still_u16_row_avx2<L: FinishOutput>(
     sr: &[u16],
     dr: &mut [L],
     lut: &[L],
@@ -686,7 +713,7 @@ unsafe fn finish_still_u16_row_avx2<L: Copy>(
 
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn finish_still_u16_row_neon<L: Copy>(
+unsafe fn finish_still_u16_row_neon<L: FinishOutput>(
     sr: &[u16],
     dr: &mut [L],
     lut: &[L],
@@ -711,7 +738,7 @@ unsafe fn finish_still_u16_row_neon<L: Copy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_still_u16_typed<L: Copy + Send + Sync>(
+fn finish_still_u16_typed<L: FinishOutput>(
     src_slice: &[u16],
     dst_slice: &mut [L],
     lut_slice: &[L],
@@ -769,24 +796,18 @@ fn finish_still_u16_typed<L: Copy + Send + Sync>(
                     }
                     sg = sg.max(edge);
                     let o = x * 3;
-                    let [i0, i1, i2] = still_finish_pixel(
+                    dr[o..o + 3].copy_from_slice(&still_finish_pixel(lut_slice,
                         f32::from(sr[o]) * sg, f32::from(sr[o + 1]) * sg, f32::from(sr[o + 2]) * sg,
                         gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
-                    );
-                    dr[o] = lut_slice[i0];
-                    dr[o + 1] = lut_slice[i1];
-                    dr[o + 2] = lut_slice[i2];
+                    ));
                 }
             } else {
                 for x in x_tail..width {
                     let o = x * 3;
-                    let [i0, i1, i2] = still_finish_pixel(
+                    dr[o..o + 3].copy_from_slice(&still_finish_pixel(lut_slice,
                         f32::from(sr[o]), f32::from(sr[o + 1]), f32::from(sr[o + 2]),
                         gains, &m, ccm_on, lift, white_level, hi_thr, max_idx,
-                    );
-                    dr[o] = lut_slice[i0];
-                    dr[o + 1] = lut_slice[i1];
-                    dr[o + 2] = lut_slice[i2];
+                    ));
                 }
             }
         }
@@ -829,3 +850,75 @@ pub unsafe extern "C" fn mars_isp_still_finish_u16_v1(
     }
 }
 
+
+/// Linear RGB with the same intermediate clipping and highlight guard as still finish.
+/// # Safety
+/// Supply disjoint, aligned packed buffers of width * height RGB pixels and valid
+/// arrays of 3 gains and 9 row-major matrix coefficients.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_linear_rgb_v1(
+    src: *const u8, dst: *mut f32, width: usize, height: usize, sample_bytes: usize,
+    gains: *const [f32; 3], matrix: *const [f32; 9], exposure: f32, white: f32,
+    threshold: f32, use_ccm: u32,
+) -> i32 {
+    use crate::{ffi_slice, ffi_slice_mut};
+    let Some(len) = width.checked_mul(height).and_then(|n| n.checked_mul(3)) else { return -1 };
+    if len == 0 || use_ccm > 1 || !white.is_finite() || white <= 0.0
+        || !exposure.is_finite() || exposure < 0.0 || !(0.0..=1.0).contains(&threshold)
+    {
+        return -1;
+    }
+    let Some(&[g]) = (unsafe { ffi_slice(gains, 1) }) else { return -1 };
+    let Some(&[m]) = (unsafe { ffi_slice(matrix, 1) }) else { return -1 };
+    if g.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || m.iter().any(|v| !v.is_finite())
+        || m.chunks_exact(3).any(|row| row.iter().map(|x| x.abs() as f64).sum::<f64>()
+            * white as f64 > f32::MAX as f64)
+    {
+        return -1;
+    }
+    let Some(d) = (unsafe { ffi_slice_mut(dst, len) }) else { return -1 };
+    let on = use_ccm != 0;
+    match sample_bytes {
+        1 => {
+            let Some(s) = (unsafe { ffi_slice(src, len) }) else { return -1 };
+            parallel_zip_rows(s, d, width * 3, width * 3, height, len / 3, 262_144, |_, a, b| {
+                for (p, q) in a.as_chunks::<3>().0.iter().zip(b.as_chunks_mut::<3>().0) {
+                    let [r, green, blue] = p.map(f32::from);
+                    *q = still_finish_pixel(&[], r, green, blue, g, &m, on, exposure, white, threshold, 0.0);
+                }
+            });
+        }
+        2 => {
+            let Some(s) = (unsafe { ffi_slice(src.cast::<u16>(), len) }) else { return -1 };
+            finish_still_u16_typed(s, d, &[], width, height, None, g, m, on, exposure, white, threshold, 0.0);
+        }
+        4 => {
+            let Some(s) = (unsafe { ffi_slice(src.cast::<f32>(), len) }) else { return -1 };
+            if !finish_still_v3_typed(s, d, &[], width, height, None, g, m, on,
+                                      exposure, white, threshold, 0.0) {
+                return -2;
+            }
+        }
+        _ => return -1,
+    }
+    0
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+#[test]
+fn linear_rgb_checks_buffers_and_preserves_fractional_values() {
+    let src = [31u16, 40, 250].repeat(17);
+    let mut dst = [0f32; 51];
+    let gains = [1.5, 1.0, 2.0];
+    let m = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    let mut run = |width| unsafe {
+        mars_isp_linear_rgb_v1(src.as_ptr().cast(), dst.as_mut_ptr(), width, 1, 2,
+                               &gains, &m, 0.5, 255., 0.7, 1)
+    };
+    assert_eq!(run(usize::MAX), -1);
+    assert_eq!(run(0), -1);
+    assert_eq!(run(17), 0);
+    assert!(dst.chunks_exact(3).all(|p| p == [23.25, 20., 127.5]));
+}

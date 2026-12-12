@@ -45,3 +45,6 @@ pub use color::{
 pub use pixel::{
     mars_isp_autocontrast_v1, mars_isp_convert_v1, mars_isp_equalize_v1, mars_isp_invert_v1,
 };
+
+#[cfg(not(target_os = "android"))]
+pub use still_finish::mars_isp_linear_rgb_v1;

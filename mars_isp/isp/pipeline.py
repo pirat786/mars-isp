@@ -4,6 +4,7 @@ from __future__ import annotations
 from ctypes import c_float
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
+from math import isfinite
 from typing import Any, Callable
 
 from mars_isp._buffers import storage
@@ -284,7 +285,19 @@ class IspPipeline:
     linear_hook: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
     post_hook: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
 
+    exposure_ev: float = 0.0
+
+    def _exposure_factor(self) -> float:
+        ev = float(self.exposure_ev)
+        if not -150 < ev < 128:
+            raise ValueError("exposure_ev must give a positive finite float32 multiplier")
+        factor = 2.0 ** ev
+        if not isfinite(c_float(factor).value):
+            raise ValueError("Exposure multiplier exceeds float32 range")
+        return factor
+
     def __post_init__(self) -> None:
+        self._exposure_factor()
         for step in self.raw_steps:
             if step not in RAW_STEPS:
                 raise ValueError(f"Unknown raw_step {step!r}; expected one of {tuple(RAW_STEPS)}")
@@ -335,6 +348,8 @@ class IspPipeline:
             tone.append("shade")
         if self.use_ccm:
             tone.append("ccm")
+        if self.exposure_ev:
+            tone.append(f"exposure({self.exposure_ev:+g} EV)")
         tone.append("srgb")
         parts.append("+".join(tone))
         parts.extend(self.post_steps)
@@ -426,6 +441,10 @@ class IspPipeline:
             ops.neutralize_clipped(rgb_in, wl, gains, green_frac=float(self.green_clip_frac))
 
         lift_val = float(self.lift) if self.lift is not None else float(auto_lift)
+        if self.exposure_ev:
+            lift_val *= self._exposure_factor()
+            if not isfinite(c_float(lift_val).value):
+                raise ValueError("Combined lift and exposure exceed float32 range")
         lut = ops.srgb_lut(wl, gamma=float(self.gamma), shoulder=float(self.shoulder), out16=self.out16, native_buffer=native_buffer)
         out_dtype = buffers.uint16 if self.out16 else buffers.uint8
         out_buf = workspace.get_out(rgb_in.shape, out_dtype) if workspace is not None else None

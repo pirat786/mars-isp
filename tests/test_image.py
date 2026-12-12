@@ -11,6 +11,14 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_linear_rgb(self):
+        image = mars.Image.from_buffer(bytearray([31, 40, 250]), 1, 1, 3)
+        result = mars.apply_linear_rgb(image, (1.5, 1, 2), exposure=0.5)
+        self.assertIsInstance(result, mars.Image)
+        self.assertEqual(result.dtype, "float32")
+        self.assertEqual([result[0, 0, i] for i in range(3)], [23.25, 20, 127.5])
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_color_spaces(self):
         image = mars.Image.from_buffer(bytearray([0, 0, 0, 255, 255, 255, 25, 115, 77]), 3, 1, 3)
         for encode, decode in ((mars.rgb_to_xyz, mars.xyz_to_rgb),

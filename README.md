@@ -23,6 +23,10 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Linear RGB before tone mapping
+
+`mars.apply_linear_rgb(rgb, gains, matrix, exposure=0.85, white_level=1023)` returns packed float32 RGB in input units. Supply linear RGB, three gains and a row-major 3×3 matrix. White defaults to 255 for uint8, 65535 for uint16 and 1 for float32. WB, highlight-protected CCM and exposure each clip to the white level. As in still finish, multipliers within 1e-6 of unity are skipped. Pass a separate float32 buffer via `out=` to reuse memory. In `IspPipeline`, `exposure_ev` adjusts manual or automatic lift by a factor of 2**EV before the LUT.
+
 ### Color spaces
 
 Use `rgb_to_xyz`, `rgb_to_yuv` and `rgb_to_lab` with packed H×W×3 sRGB in RGB order. Integer inputs use the full uint8 or uint16 range. Float32 RGB is clipped to [0, 1]. Outputs are float32. XYZ has D65 white (x=0.3127, y=0.3290, Y=1). Lab uses this same white and unscaled L*, a*, b*. Full-range YUV uses encoded RGB, BT.601 luma, U=0.492(B−Y) and V=0.877(R−Y) without chroma offsets.
@@ -189,6 +193,21 @@ Measured on `5472×3648` (`19.96 MP`) and `1920×1080` (`1080p`), `tests/bench_m
 ---
 
 ## Русский
+
+### Линейный RGB до тоновой кривой
+
+```python
+import mars_isp as mars
+
+# rgb10 — линейный RGB после демозаики с белой точкой 1023
+ccm = ((1.25, -0.18, -0.07), (-0.08, 1.19, -0.11), (-0.04, -0.23, 1.27))
+linear = mars.apply_linear_rgb(rgb10, (1.62, 1, 1.37), ccm, exposure=0.85, white_level=1023)
+pipe = mars.IspPipeline(exposure_ev=-1)
+```
+
+Функция принимает `Image` или массив NumPy H×W×3. Результат — float32 в исходном масштабе без округления и LUT. По умолчанию уровень белого равен 255 для uint8, 65535 для uint16 и 1 для float32. Можно передать отдельный выходной буфер через `out=`. Rust ограничивает значения после баланса белого, CCM и умножения на `exposure`. Когда зелёный канал после баланса белого выше `highlight_threshold × white_level` (порог по умолчанию 0,70), CCM сохраняет как минимум исходные после баланса значения красного и синего каналов. Параметр `use_ccm=False` отключает и матрицу, и защиту светов.
+
+В основном конвейере `exposure_ev` задаёт поправку в ступенях к автоматическому или ручному `lift`. При −1 EV множитель уменьшается вдвое. По умолчанию поправка нулевая. Режим `raw_only` пропускает этот этап.
 
 ### Цветовые пространства и ΔE
 
