@@ -256,3 +256,33 @@ def info() -> dict[str, object]:
         "threads": get_num_threads(),
         "simd": simd_caps(),
     }
+
+
+def _filter_args(radius, max_radius, tile_size, memory_limit_mb):
+    """Validate before converting to unsigned native arguments."""
+    max_mb = min(1048576, _C_SIZE(-1).value >> 20)
+    for name, value, low, high in (("radius", radius, 1, max_radius),
+                                   ("tile_size", tile_size, 0, 1048576),
+                                   ("memory_limit_mb", memory_limit_mb, 0, max_mb)):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{name} must be an integer in {low}..{high}")
+    return tile_size, memory_limit_mb << 20
+
+
+def _run_strip_filter(symbol, buf, params, extra):
+    types = (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE)
+    if extra:
+        types += {
+            "mars_isp_sharpen_y": (_C_SIZE, _C_FLOAT, _C_SIZE, _C_SIZE),
+            "mars_isp_denoise_bayer": (_C_SIZE, _C_SIZE, _C_SIZE),
+        }[symbol]
+        fn = _require_fn(symbol + "_v2", types)
+    else:
+        fn = _isp_function(symbol + "_v1", types)
+    if fn is None or buf is None:
+        return None
+    h, w = buf.shape[:2]
+    rc = fn(buf.ctypes.data, w, h, *params, int(buf.itemsize), *extra)
+    if rc == -2:
+        raise MemoryError(f"{symbol} cannot fit one strip and its halo in memory_limit_mb")
+    return buf if rc == 0 else None

@@ -36,7 +36,13 @@ cfg.isp.exposure_ev = 1.5
 cfg.isp.awb.enabled = True
 cfg.isp.sharpen.enabled = True
 cfg.isp.sharpen.amount = 0.8
+cfg.isp.sharpen.radius = 3
+cfg.isp.sharpen.threshold = 0.02
 cfg.enable_step("bayer_nr")
+cfg.isp.denoise.radius = 5
+cfg.isp.denoise.strength = 0.8
+cfg.runtime.tile_size = 256
+cfg.runtime.memory_limit_mb = 512
 cfg.stitch.pyramid.levels = 5
 cfg.stitch.pyramid.scale = 0.5
 cfg.stitch.phase.threshold = 0.12
@@ -48,7 +54,7 @@ cfg.quality.min_focus = 35
 cfg.quality.min_focus_ratio = 0.25
 cfg.quality.max_clipped_pct = 5
 cfg.quality.duplicate_mae = 1.5
-cfg.runtime.threads = 12
+cfg.runtime.auto_threads = True
 cfg.runtime.simd = "auto"
 cfg.runtime.timings = True
 cfg.configure("resize", width=512, height=512, mode="area")
@@ -67,6 +73,12 @@ print(camera.timings)
 `balanced` preserves the previous defaults. `custom` starts with the same values. `fast` uses EA, fewer AWB samples, no post stages and no drift correction. `quality` uses RCD, more AWB samples, two-band blending, rotation checks and quality reporting. These are presets, with no automatic guarantee of better results. Use `cfg.reset("balanced")` to clear overrides while retaining camera snapshots. See `cfg.ranges()` and `cfg.operations()` for accepted settings and signatures.
 
 Use one config per concurrent camera. `with cfg.active():` applies only native overrides on the current thread and workers for synchronous calls. Avoid awaiting inside that scope. `cfg.pipeline()` captures ISP settings at that moment. Call `cfg.run()` for live settings and timings. `reuse_buffers=True` allows subsequent calls to overwrite previous output. Copy frames before retaining them. `threads=0` inherits the global limit. `scalar` disables the library's AVX2 dispatch on x86-64. NEON, compiler vectorization and FFT dispatch are independent.
+
+### Local filters and scratch memory
+
+Bayer radius 1–8 counts samples of the same CFA phase, separated by two pixels. The default 2 gives a 5×5 window per phase. Sharpening radius 1–64 counts RGB pixels. The default 1 gives a 3×3 box. The detail threshold is a fraction of full scale, independent of 3×3 spike suppression. Set `spike_thresh=0` to disable spike suppression.
+
+For these two filters, `tile_size` caps the number of full-width output rows per strip and `memory_limit_mb` caps temporary image buffers per invocation in MiB. Zero removes that limit. The budget excludes input, output, worker stacks, allocator overhead and other stages. A budget too small for one strip with halo raises `MemoryError`. Strips trade throughput for memory. `runtime.auto_threads=True` selects `threads=0`. Use a matching v2 filter build for custom options.
 
 ### Frame quality before stitching
 
@@ -276,7 +288,13 @@ cfg.isp.exposure_ev = 1.5
 cfg.isp.awb.enabled = True
 cfg.isp.sharpen.enabled = True
 cfg.isp.sharpen.amount = 0.8
+cfg.isp.sharpen.radius = 3
+cfg.isp.sharpen.threshold = 0.02
 cfg.enable_step("bayer_nr")
+cfg.isp.denoise.radius = 5
+cfg.isp.denoise.strength = 0.8
+cfg.runtime.tile_size = 256
+cfg.runtime.memory_limit_mb = 512
 cfg.stitch.pyramid.levels = 5
 cfg.stitch.pyramid.scale = 0.5
 cfg.stitch.phase.threshold = 0.12
@@ -288,7 +306,7 @@ cfg.quality.min_focus = 35
 cfg.quality.min_focus_ratio = 0.25
 cfg.quality.max_clipped_pct = 5
 cfg.quality.duplicate_mae = 1.5
-cfg.runtime.threads = 12
+cfg.runtime.auto_threads = True
 cfg.runtime.simd = "auto"
 cfg.runtime.timings = True
 cfg.configure("resize", width=512, height=512, mode="area")
@@ -318,6 +336,13 @@ print(camera.timings)
 - `cfg.pipeline()` создаёт снимок ISP. Для живых изменений используйте `cfg.run`. `cfg.timings` содержит миллисекунды последнего вызова. Объединённые операции измеряются вместе. `cfg.configure` задаёт аргументы одноимённого `cfg.call`. Явные аргументы имеют приоритет.
 - Для каждой параллельной камеры создайте отдельный экземпляр. Блок `with cfg.active():` применяет нативные настройки к текущему потоку и его рабочим потокам. Внутри используйте синхронные вызовы без `await`. При `cfg.runtime.reuse_buffers = True` копируйте сохраняемые кадры до следующего запуска.
 - `threads=0` наследует глобальный лимит. Режим `scalar` выключает выбор AVX2 библиотекой на x86-64. На NEON, автовекторизацию и внутреннюю реализацию FFT он не влияет.
+
+### Радиусы фильтров и память
+
+- `isp.denoise.radius` от 1 до 8 задаёт радиус в отсчётах одного цвета Bayer с шагом два пикселя. По умолчанию 2 даёт окно 5×5 на каждой из четырёх фаз. Для включения нужен шаг `bayer_nr`. При силе 0 этап пропускается. Старые JSON с `bayer_nr_strength` загружаются автоматически.
+- `isp.sharpen.radius` от 1 до 64 задаёт радиус размытия в пикселях RGB. По умолчанию 1 даёт окно 3×3. При `threshold=0.02` усиление применяется, если модуль разницы с размытой яркостью превышает 2% полной шкалы. Подавление выбросов 3×3 работает отдельно и отключается через `spike_thresh=0`.
+- Только для этих двух фильтров `tile_size` ограничивает число выходных строк в полосе на всю ширину кадра. `memory_limit_mb` ограничивает временные буферы изображений одного вызова в МиБ. Вход, выход, стеки, накладные расходы аллокатора и другие этапы сюда не входят. Ноль отключает соответствующее ограничение. Если даже одна строка с полями не помещается, возникает `MemoryError`. Полосы экономят память ценой скорости.
+- `runtime.auto_threads=True` выбирает `threads=0`. Для новых настроек фильтров требуется сборка с символами v2. Прямые вызовы `mars.sharpen_y` и `mars.denoise_bayer` меняют переданный буфер на месте.
 
 ### Контроль кадров перед сшивкой
 

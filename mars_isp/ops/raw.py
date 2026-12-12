@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 from mars_isp._buffers import storage, default_storage
 from mars_isp._ffi import (
+    _filter_args,
+    _run_strip_filter,
     _C_FLOAT,
     _C_PTR,
     _C_SIZE,
@@ -207,15 +209,13 @@ def hotpix_cfa(raw: np.ndarray, sigma: float = 6.0) -> np.ndarray | None:
     return buf if fn(buf.ctypes.data, w, h, float(sigma), int(buf.itemsize)) == 0 else None
 
 
-def denoise_bayer(raw: np.ndarray, strength: float = 1.0, white_level: float = 1023.0) -> np.ndarray | None:
-    """Anscombe variance-stabilized Bayer CFA denoising before demosaic."""
-    fn = _isp_function("mars_isp_denoise_bayer_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE))
-    buf = _require_bayer2d(raw, writeable=True)
-    if fn is None or buf is None:
-        return None
-    h, w = buf.shape
-    return buf if fn(buf.ctypes.data, w, h, float(strength), float(white_level), int(buf.itemsize)) == 0 else None
-
+def denoise_bayer(raw: np.ndarray, strength: float = 1.0, white_level: float = 1023.0, *,
+                  radius: int = 2, tile_size: int = 0, memory_limit_mb: int = 0) -> np.ndarray | None:
+    """In-place Anscombe denoising. Radius counts same-phase samples, tile_size counts raw rows."""
+    strip = _filter_args(radius, 8, tile_size, memory_limit_mb)
+    extra = (radius, *strip) if radius != 2 or any(strip) else ()
+    return _run_strip_filter("mars_isp_denoise_bayer", _require_bayer2d(raw, writeable=True),
+                             (float(strength), float(white_level)), extra)
 
 
 def lsc_mesh(buf: np.ndarray, mesh: Any) -> np.ndarray | None:

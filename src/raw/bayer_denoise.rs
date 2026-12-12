@@ -9,6 +9,7 @@ unsafe fn denoise_anscombe_row_avx2(
     sw: usize,
     inv_2h2: f32,
     white_level: f32,
+    radius: usize,
 ) -> usize {
     use core::arch::x86_64::*;
 
@@ -38,15 +39,15 @@ unsafe fn denoise_anscombe_row_avx2(
     let zero = _mm256_setzero_ps();
     let wlvl = _mm256_set1_ps(white_level);
 
-    let mut x = 2usize;
-    while x + 8 <= sw - 2 {
+    let mut x = radius;
+    while x + 8 <= sw - radius {
         unsafe {
             let c = _mm256_loadu_ps(ans.as_ptr().add(y * sw + x));
             let mut sum = zero;
             let mut wsum = zero;
-            for yy in y - 2..=y + 2 {
+            for yy in y - radius..=y + radius {
                 let row_ptr = ans.as_ptr().add(yy * sw + x);
-                for dx in -2isize..=2 {
+                for dx in -(radius as isize)..=radius as isize {
                     let nb = _mm256_loadu_ps(row_ptr.offset(dx));
                     let d = _mm256_sub_ps(nb, c);
                     let w = fast_exp_neg(_mm256_mul_ps(_mm256_mul_ps(d, d), inv2h2_v));
@@ -71,6 +72,7 @@ unsafe fn denoise_anscombe_row_neon(
     sw: usize,
     inv_2h2: f32,
     white_level: f32,
+    radius: usize,
 ) -> usize {
     use core::arch::aarch64::*;
 
@@ -100,15 +102,15 @@ unsafe fn denoise_anscombe_row_neon(
     let zero = unsafe { vdupq_n_f32(0.0) };
     let wlvl = unsafe { vdupq_n_f32(white_level) };
 
-    let mut x = 2usize;
-    while x + 4 <= sw - 2 {
+    let mut x = radius;
+    while x + 4 <= sw - radius {
         unsafe {
             let c = vld1q_f32(ans.as_ptr().add(y * sw + x));
             let mut sum = zero;
             let mut wsum = zero;
-            for yy in y - 2..=y + 2 {
+            for yy in y - radius..=y + radius {
                 let row_ptr = ans.as_ptr().add(yy * sw + x);
-                for dx in -2isize..=2 {
+                for dx in -(radius as isize)..=radius as isize {
                     let nb = vld1q_f32(row_ptr.offset(dx));
                     let d = vsubq_f32(nb, c);
                     let w = fast_exp_neg(vmulq_f32(vmulq_f32(d, d), inv2h2_v));
@@ -125,13 +127,13 @@ unsafe fn denoise_anscombe_row_neon(
     x
 }
 
-fn denoise_anscombe_subplane(plane: &[f32], sw: usize, sh: usize, strength: f32, white_level: f32) -> Vec<f32> {
+fn denoise_anscombe_subplane(plane: &[f32], sw: usize, sh: usize, strength: f32, white_level: f32, radius: usize) -> Vec<f32> {
     let n = sw * sh;
     let mut ans = Vec::with_capacity(n);
     for &v in plane {
         ans.push(2.0 * (v.max(0.0) + 0.375).sqrt());
     }
-    // Fast 5x5 range-weighted bilateral filter in Anscombe domain (sigma_range ~ strength)
+    // Variable-radius range-weighted bilateral filter in Anscombe domain (sigma_range ~ strength)
     let h = (0.85 * strength).max(0.25);
     let inv_2h2 = 0.5 / (h * h);
     let mut out = vec![0.0f32; n];
@@ -140,58 +142,26 @@ fn denoise_anscombe_subplane(plane: &[f32], sw: usize, sh: usize, strength: f32,
 
     for y in 0..sh {
         let o_row = &mut out[y * sw..(y + 1) * sw];
-        let y0 = y.saturating_sub(2);
-        let y1 = (y + 2).min(sh - 1);
-        #[allow(unused_mut)]
-        let mut x_tail = 0usize;
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 && y >= 2 && y + 2 < sh && sw >= 12 {
-            for x in 0..2 {
-                let c = ans[y * sw + x];
-                let (mut sum, mut wsum) = (0.0f32, 0.0f32);
-                let x0 = x.saturating_sub(2);
-                let x1 = (x + 2).min(sw - 1);
-                for yy in y0..=y1 {
-                    let row = &ans[yy * sw..(yy + 1) * sw];
-                    for xx in x0..=x1 {
-                        let d = row[xx] - c;
-                        let w = (-d * d * inv_2h2).exp();
-                        sum += row[xx] * w;
-                        wsum += w;
-                    }
-                }
-                let a = sum / wsum.max(1e-6);
-                o_row[x] = (0.25 * a * a - 0.375).clamp(0.0, white_level);
-            }
-            x_tail = unsafe { denoise_anscombe_row_avx2(&ans, o_row, y, sw, inv_2h2, white_level) };
-        }
-        #[cfg(target_arch = "aarch64")]
-        if y >= 2 && y + 2 < sh && sw >= 8 {
-            for x in 0..2 {
-                let c = ans[y * sw + x];
-                let (mut sum, mut wsum) = (0.0f32, 0.0f32);
-                let x0 = x.saturating_sub(2);
-                let x1 = (x + 2).min(sw - 1);
-                for yy in y0..=y1 {
-                    let row = &ans[yy * sw..(yy + 1) * sw];
-                    for xx in x0..=x1 {
-                        let d = row[xx] - c;
-                        let w = (-d * d * inv_2h2).exp();
-                        sum += row[xx] * w;
-                        wsum += w;
-                    }
-                }
-                let a = sum / wsum.max(1e-6);
-                o_row[x] = (0.25 * a * a - 0.375).clamp(0.0, white_level);
-            }
-            x_tail = unsafe { denoise_anscombe_row_neon(&ans, o_row, y, sw, inv_2h2, white_level) };
-        }
-        for x in x_tail..sw {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius).min(sh - 1);
+        let tail = if y >= radius && y + radius < sh {
+            crate::simd_dispatch!(
+                use_avx2;
+                avx2 => if sw >= 2 * radius + 8 {
+                    unsafe { denoise_anscombe_row_avx2(&ans, o_row, y, sw, inv_2h2, white_level, radius) }
+                } else { 0 },
+                neon => if sw >= 2 * radius + 4 {
+                    unsafe { denoise_anscombe_row_neon(&ans, o_row, y, sw, inv_2h2, white_level, radius) }
+                } else { 0 },
+                fallback => 0,
+            )
+        } else { 0 };
+        for x in (0..radius.min(tail)).chain(tail..sw) {
             let c = ans[y * sw + x];
             let mut sum = 0.0f32;
             let mut wsum = 0.0f32;
-            let x0 = x.saturating_sub(2);
-            let x1 = (x + 2).min(sw - 1);
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius).min(sw - 1);
             for yy in y0..=y1 {
                 let row = &ans[yy * sw..(yy + 1) * sw];
                 for xx in x0..=x1 {
@@ -215,6 +185,7 @@ fn denoise_bayer_impl<T: Copy + Send + Sync>(
     height: usize,
     strength: f32,
     white_level: f32,
+    radius: usize,
     to_f32: fn(T) -> f32,
     from_f32: fn(f32) -> T,
 ) {
@@ -223,7 +194,7 @@ fn denoise_bayer_impl<T: Copy + Send + Sync>(
         width,
         height,
         to_f32,
-        |sub, sw, sh| denoise_anscombe_subplane(sub, sw, sh, strength, white_level),
+        |sub, sw, sh| denoise_anscombe_subplane(sub, sw, sh, strength, white_level, radius),
         from_f32,
     );
 }
@@ -241,6 +212,18 @@ pub unsafe extern "C" fn mars_isp_denoise_bayer_v1(
     white_level: f32,
     sample_bytes: usize,
 ) -> i32 {
+    unsafe { mars_isp_denoise_bayer_v2(raw, width, height, strength, white_level, sample_bytes, 2, 0, 0) }
+}
+
+/// Radius is measured on a single CFA subplane. Budget is in bytes.
+/// # Safety
+/// Same writable sample requirements as mars_isp_denoise_bayer_v1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_denoise_bayer_v2(
+    raw: *mut u8, width: usize, height: usize, strength: f32, white_level: f32,
+    sample_bytes: usize, radius: usize, tile: usize, budget: usize,
+) -> i32 {
+    if !(1..=8).contains(&radius) { return -1; }
     if width < 4 || height < 4 || !strength.is_finite() || strength <= 0.0 || !white_level.is_finite() || white_level <= 0.0 {
         return -1;
     }
@@ -250,13 +233,15 @@ pub unsafe extern "C" fn mars_isp_denoise_bayer_v1(
     match sample_bytes {
         1 => {
             let Some(buf) = (unsafe { crate::ffi_slice_mut(raw, pixels) }) else { return -1; };
-            denoise_bayer_impl(buf, width, height, strength, white_level, |v| v as f32, |v| (v + 0.5).clamp(0.0, 255.0) as u8);
-            0
+            super::filter_strips(buf, width, height, 1, 2 * radius, tile, budget, 12, |strip, h| {
+                denoise_bayer_impl(strip, width, h, strength, white_level, radius, |v| v as f32, |v| (v + 0.5).clamp(0.0, 255.0) as u8);
+            })
         }
         2 => {
             let Some(buf) = (unsafe { crate::ffi_slice_mut(raw.cast::<u16>(), pixels) }) else { return -1; };
-            denoise_bayer_impl(buf, width, height, strength, white_level, |v| v as f32, |v| (v + 0.5).clamp(0.0, 65535.0) as u16);
-            0
+            super::filter_strips(buf, width, height, 1, 2 * radius, tile, budget, 12, |strip, h| {
+                denoise_bayer_impl(strip, width, h, strength, white_level, radius, |v| v as f32, |v| (v + 0.5).clamp(0.0, 65535.0) as u16);
+            })
         }
         _ => -1,
     }

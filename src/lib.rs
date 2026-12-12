@@ -72,9 +72,9 @@ pub use cv::{
 };
 #[cfg(not(target_os = "android"))]
 pub use raw::{
-    mars_isp_black_level_v1, mars_isp_defect_map_u16_v1, mars_isp_denoise_bayer_v1,
+    mars_isp_black_level_v1, mars_isp_defect_map_u16_v1, mars_isp_denoise_bayer_v1, mars_isp_denoise_bayer_v2,
     mars_isp_estimate_cfa_black_v1, mars_isp_estimate_cfa_black_v2, mars_isp_hotpix_cfa_v1,
-    mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1, mars_isp_stack_accum_u16_v1,
+    mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1, mars_isp_sharpen_y_v2, mars_isp_stack_accum_u16_v1,
 };
 #[cfg(not(target_os = "android"))]
 pub use bayer::{mars_isp_demosaic_ahd_v1, mars_isp_demosaic_rcd_v1};

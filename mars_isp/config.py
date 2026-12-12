@@ -75,13 +75,15 @@ def _optional_int(low=0):
 _R = _Rule
 _SCHEMA = {
     "runtime": dict(threads=_R(0, 0, 1024), simd=_choice("auto", "auto", "scalar"),
+                    tile_size=_R(0, 0, 1048576),
+                    memory_limit_mb=_R(0, 0, min(1048576, ct.c_size_t(-1).value >> 20)),
                     block_size=_R(4096, 64, 1048576), reuse_buffers=_R(False), timings=_R(False)),
     "isp": dict(
         pattern=_choice("RGGB", "RGGB", "GRBG", "GBRG", "BGGR"), white_level=_R(1023., 1, 65535),
         raw_steps=_choice(("dpc",), *RAW_STEPS), post_steps=_choice(("chroma_nr", "defringe"), *POST_STEPS),
         raw_only=_R(False), demosaic=_choice("malvar5x5", *DEMOSAIC_METHODS),
         hotpix_sigma=_R(6., 0), dpc_abs_thr=_R(12., 0), dpc_rel_thr=_R(.3, 0),
-        bayer_nr_strength=_R(1., 0), black_level_pct=_R(0., 0, 100),
+        denoise=dict(strength=_R(1., 0), radius=_R(2, 1, 8)), black_level_pct=_R(0., 0, 100),
         awb=dict(enabled=_R(True), gains=_R(None, 0, size=3), ring=_R((.32, .78), 0, size=2),
                  chroma_max=_R(.22, 1e-8), target_med=_R(.16, 1e-8, 1), floor=_unit(.02), ceil=_unit(.90),
                  gain_min=_R(.01, 1e-8), gain_max=_R(4., 0), luma_floor=_unit(.004),
@@ -96,7 +98,8 @@ _SCHEMA = {
         defringe_strength=_R(.85, 0), defringe=dict(
             contrast_lo=_unit(.12), contrast_hi=_unit(.30), bright_lo=_unit(.35),
             bright_span=_unit(.20), sobel_gain=_R(4., 0), luma_shift=_unit(.704), max_frac=_unit(.12)),
-        sharpen=dict(enabled=_R(False), amount=_R(.25, 0), spike_thresh=_R(6., 0)),
+        sharpen=dict(enabled=_R(False), radius=_R(1, 1, 64), threshold=_unit(0.),
+                     amount=_R(.25, 0), spike_thresh=_R(6., 0)),
         ring_mask=_R(None, size=4), hflip=_R(False), vflip=_R(False)),
     "stitch": dict(
         axis=_choice("horizontal", "horizontal", "vertical"), min_overlap=_optional_int(8),
@@ -134,14 +137,26 @@ class _Section:
             for k, v in schema.items()})
 
     def __getattr__(self, key):
+        if self._path == "isp." and key == "bayer_nr_strength":
+            return self.denoise.strength
+        if self._path == "runtime." and key == "auto_threads":
+            return self.threads == 0
         if key not in self._values:
             raise AttributeError(self._path+key)
         return self._values[key]
 
     def __dir__(self):
-        return sorted(set(super().__dir__()) | self._values.keys())
+        aliases = {"runtime.": {"auto_threads"}, "isp.": {"bayer_nr_strength"}}
+        return sorted(set(super().__dir__()) | self._values.keys() | aliases.get(self._path, set()))
 
     def __setattr__(self, key, value):
+        if self._path == "isp." and key == "bayer_nr_strength":
+            self.denoise.strength = value
+            return
+        if self._path == "runtime." and key == "auto_threads":
+            auto = _Rule(True).parse("runtime.auto_threads", value)
+            self.threads = 0 if auto else (self.threads or 1)
+            return
         rule = self._rules.get(key)
         if not isinstance(rule, _Rule):
             raise AttributeError(f"Unknown or non-leaf option: {self._path}{key}")
@@ -150,6 +165,12 @@ class _Section:
     def update(self, data):
         if not isinstance(data, dict):
             raise ValueError(f"Expected settings object at {self._path}")
+        if self._path == "isp." and "bayer_nr_strength" in data:
+            data = dict(data)
+            strength = data.pop("bayer_nr_strength")
+            if "denoise" in data:
+                raise ValueError("Use either denoise or legacy bayer_nr_strength")
+            data["denoise"] = {"strength": strength}
         for key, value in data.items():
             if key not in self._rules:
                 raise ValueError(f"Unknown setting: {self._path}{key}")
@@ -381,6 +402,9 @@ class Config(_Section):
         if opts:
             bound = inspect.signature(fn).bind_partial(*args, **kwargs)
             kwargs = {**{k: v for k, v in opts.items() if k not in bound.arguments}, **kwargs}
+        if operation in ("sharpen_y", "ops.sharpen_y", "denoise_bayer", "ops.denoise_bayer"):
+            kwargs.setdefault("tile_size", self.runtime.tile_size)
+            kwargs.setdefault("memory_limit_mb", self.runtime.memory_limit_mb)
         return self._invoke(fn, *args, **kwargs)
 
     def pipeline(self, **overrides):
@@ -396,7 +420,14 @@ class Config(_Section):
         for key in ("gain_min", "gain_max", "ceil", "floor", "luma_floor", "target_samples"):
             kw["wb_"+key] = a[key]
         kw["defringe_params"] = kw.pop("defringe")
+        denoise = kw.pop("denoise")
+        kw["bayer_nr_radius"] = denoise["radius"]
+        kw["bayer_nr_strength"] = denoise["strength"]
+        kw["tile_size"] = self.runtime.tile_size
+        kw["memory_limit_mb"] = self.runtime.memory_limit_mb
         sharp = kw.pop("sharpen")
+        kw["sharpen_radius"] = sharp["radius"]
+        kw["sharpen_threshold"] = sharp["threshold"]
         kw["sharpen_amount"] = sharp["amount"]
         kw["sharpen_spike_thresh"] = sharp["spike_thresh"]
         for step, enabled in (("sharpen_y", sharp["enabled"]), ("mask_ring", kw["ring_mask"] is not None),

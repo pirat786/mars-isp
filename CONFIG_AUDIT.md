@@ -6,11 +6,11 @@
 
 | Участок | Доступно | Что остаётся внутри реализации |
 | --- | --- | --- |
-| Bayer и цвет | `cfg.isp`, порядок шагов, экспозиция, AWB, CCM, тон, подавление шума, резкость | Размеры ядер демозаики и резкости, коэффициенты интерполяции, минимальная яркость выборки AWB |
+| Bayer и цвет | `cfg.isp`, радиусы Bayer NR и резкости, порядок шагов, экспозиция, AWB, CCM, тон, подавление шума, резкость | Размеры ядер демозаики и медианного фильтра 3×3, коэффициенты интерполяции, минимальная яркость выборки AWB |
 | Геометрия и оптика | `cfg.configure("isp.build_borehole_unwrap_maps", ...)`, `resize`, `remap`, `rotate` | Карты, исходные изображения и буферы передаются при вызове |
 | Сшивка | `cfg.stitch`, масштаб, число уровней, размер грубого уровня, поиск, фаза, поворот, дрейф и замыкание | Пирамида останавливается при короткой стороне меньше 48 или если перекрытие следующего уровня меньше 6. Для масштаба кроме 0.5 минимальная новая сторона равна 16. Для поворота остаётся ограничение смещения 0.42 размера блока |
 | Контроль качества | `cfg.quality`, пороги, глубина поиска повторов, режим отчёта и фильтрации | Яркость и доли пикселей считаются без внешней рамки шириной один пиксель |
-| Потоки | `cfg.runtime`, лимит потоков, размер блока для плоских массивов, выбор AVX2, буферы и таймеры | Пороги распараллеливания отдельных ядер, NEON, оптимизации компилятора и FFT |
+| Потоки | `cfg.runtime`, лимит потоков, полосы и память двух фильтров, размер блока для плоских массивов, выбор AVX2, буферы и таймеры | Пороги распараллеливания отдельных ядер, NEON, оптимизации компилятора и FFT |
 | Захват и классы | Методы объектов камер, потоков и накопителей вызываются напрямую | Управление устройствами, дескрипторы, обратные вызовы и время жизни памяти не входят в профиль |
 
 ## Диапазоны
@@ -21,6 +21,8 @@
 | --- | --- | --- | --- | --- |
 | `runtime.threads` | `0` | 0 | 1024 | — |
 | `runtime.simd` | `auto` | — | — | auto, scalar |
+| `runtime.tile_size` | `0` | 0 | 1048576 | — |
+| `runtime.memory_limit_mb` | `0` | 0 | 1048576 | — |
 | `runtime.block_size` | `4096` | 64 | 1048576 | — |
 | `runtime.reuse_buffers` | `False` | — | — | — |
 | `runtime.timings` | `False` | — | — | — |
@@ -33,7 +35,8 @@
 | `isp.hotpix_sigma` | `6.0` | 0 | — | — |
 | `isp.dpc_abs_thr` | `12.0` | 0 | — | — |
 | `isp.dpc_rel_thr` | `0.3` | 0 | — | — |
-| `isp.bayer_nr_strength` | `1.0` | 0 | — | — |
+| `isp.denoise.strength` | `1.0` | 0 | — | — |
+| `isp.denoise.radius` | `2` | 1 | 8 | — |
 | `isp.black_level_pct` | `0.0` | 0 | 100 | — |
 | `isp.awb.enabled` | `True` | — | — | — |
 | `isp.awb.gains` | `None` | 0 | — | 3 |
@@ -72,6 +75,8 @@
 | `isp.defringe.luma_shift` | `0.704` | 0 | 1 | — |
 | `isp.defringe.max_frac` | `0.12` | 0 | 1 | — |
 | `isp.sharpen.enabled` | `False` | — | — | — |
+| `isp.sharpen.radius` | `1` | 1 | 64 | — |
+| `isp.sharpen.threshold` | `0.0` | 0 | 1 | — |
 | `isp.sharpen.amount` | `0.25` | 0 | — | — |
 | `isp.sharpen.spike_thresh` | `6.0` | 0 | — | — |
 | `isp.ring_mask` | `None` | — | — | 4 |
@@ -119,6 +124,10 @@
 | `quality.max_dark_pct` | `60.0` | 0 | 100 | — |
 | `quality.duplicate_mae` | `0.0` | 0 | 255 | — |
 | `quality.lookback` | `1` | 0 | 2147483647 | — |
+
+Псевдонимы не дублируются в JSON. `runtime.auto_threads = True` устанавливает `runtime.threads = 0` с наследованием глобальной настройки. Значение `False` сохраняет явный лимит либо выбирает один поток. Старое имя `isp.bayer_nr_strength` читается и записывается через `isp.denoise.strength`.
+
+`runtime.tile_size` задаёт максимальную высоту полосы в строках. `runtime.memory_limit_mb` задаёт бюджет временных буферов одного вызова в МиБ. Оба ограничения действуют только для `denoise_bayer` и `sharpen_y` в `cfg.run` и `cfg.call`. Ноль отключает соответствующее ограничение. Для прямого вызова задайте те же аргументы функции.
 
 ## Справочник функций
 
@@ -169,7 +178,7 @@
 | `defringe`, `ops.defringe` | `rgb`, `strength=0.85`, `contrast_lo=0.12`, `contrast_hi=0.3`, `bright_lo=0.35`, `bright_span=0.2`, `sobel_gain=4.0`, `luma_shift=0.704`, `max_frac=0.12` |
 | `delta_e76`, `ops.delta_e76` | `left`, `right`, `out=None` |
 | `demosaic`, `ops.demosaic` | `raw`, `pattern`, `out=None`, `method='ea'` |
-| `denoise_bayer`, `ops.denoise_bayer` | `raw`, `strength=1.0`, `white_level=1023.0` |
+| `denoise_bayer`, `ops.denoise_bayer` | `raw`, `strength=1.0`, `white_level=1023.0`, `radius=2`, `tile_size=0`, `memory_limit_mb=0` |
 | `denoise_chroma`, `ops.denoise_chroma` | `rgb`, `strength=4`, `gray_floor=True`, `gray_y_lo=12.0`, `gray_y_span=36.0`, `out=None` |
 | `diff`, `ops.diff` | `src`, `axis=-1`, `out=None` |
 | `dilate`, `cv.dilate`, `ops.dilate` | `src`, `ksize=3`, `out=None` |
@@ -245,7 +254,7 @@
 | `seam_metrics`, `ops.seam_metrics` | `left`, `right` |
 | `set_gentl_log_fn` | `fn` |
 | `set_num_threads` | `n` |
-| `sharpen_y`, `ops.sharpen_y` | `rgb`, `amount=0.25`, `spike_thresh=6.0` |
+| `sharpen_y`, `ops.sharpen_y` | `rgb`, `amount=0.25`, `spike_thresh=6.0`, `radius=1`, `threshold=0.0`, `tile_size=0`, `memory_limit_mb=0` |
 | `simd_caps` | — |
 | `sobel`, `cv.sobel`, `ops.sobel` | `src`, `out_gx=None`, `out_gy=None` |
 | `split_channels`, `ops.split_channels` | `src`, `strict=False` |

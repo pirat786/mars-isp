@@ -134,6 +134,16 @@ int mars_isp_denoise_bayer_v1(
 int mars_isp_sharpen_y_v1(
     uint8_t *rgb, size_t width, size_t height, float amount, float spike_thresh, size_t sample_bytes);
 
+/* v2 filters use full-width strips. Zero selects full height or unlimited scratch.
+ * Return -2 if the buffer budget cannot accommodate a strip with its halo.
+ * Radius in CFA samples (1..8) or RGB pixels (1..64). Threshold in [0,1]. */
+int mars_isp_denoise_bayer_v2(
+    uint8_t *raw, size_t width, size_t height, float strength, float white_level,
+    size_t sample_bytes, size_t radius, size_t tile_rows, size_t scratch_bytes);
+int mars_isp_sharpen_y_v2(
+    uint8_t *rgb, size_t width, size_t height, float amount, float spike_thresh,
+    size_t sample_bytes, size_t radius, float threshold, size_t tile_rows, size_t scratch_bytes);
+
 int mars_isp_lsc_mesh_v1(
     uint8_t *buf, size_t width, size_t height,
     const float *mesh, size_t mesh_w, size_t mesh_h, size_t channels, size_t sample_bytes);

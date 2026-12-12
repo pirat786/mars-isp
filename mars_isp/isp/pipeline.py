@@ -65,7 +65,11 @@ def _step_dpc(work, pipe: IspPipeline, wl: float, ws: IspWorkspace | None = None
 
 
 def _step_bayer_nr(work, pipe: IspPipeline, wl: float):
-    res = ops.denoise_bayer(work, strength=float(pipe.bayer_nr_strength), white_level=wl)
+    if pipe.bayer_nr_strength == 0:
+        return work
+    res = ops.denoise_bayer(work, strength=float(pipe.bayer_nr_strength), white_level=wl,
+                            radius=pipe.bayer_nr_radius, tile_size=pipe.tile_size,
+                            memory_limit_mb=pipe.memory_limit_mb)
     return res if res is not None else work
 
 
@@ -107,7 +111,9 @@ def _step_defringe(out, pipe: IspPipeline):
 
 
 def _step_sharpen_y(out, pipe: IspPipeline):
-    res = ops.sharpen_y(out, amount=float(pipe.sharpen_amount), spike_thresh=float(pipe.sharpen_spike_thresh))
+    res = ops.sharpen_y(out, amount=float(pipe.sharpen_amount), spike_thresh=float(pipe.sharpen_spike_thresh),
+                        radius=pipe.sharpen_radius, threshold=pipe.sharpen_threshold,
+                        tile_size=pipe.tile_size, memory_limit_mb=pipe.memory_limit_mb)
     return res if res is not None else out
 
 
@@ -289,6 +295,11 @@ class IspPipeline:
     exposure_ev: float = 0.0
     wb_luma_floor: float = 0.004
     wb_target_samples: int = 80_000
+    bayer_nr_radius: int = 2
+    sharpen_radius: int = 1
+    sharpen_threshold: float = 0.0
+    tile_size: int = 0
+    memory_limit_mb: int = 0
 
     def _exposure_factor(self) -> float:
         ev = float(self.exposure_ev)

@@ -163,6 +163,8 @@ fn sharpen_y_impl<T: Copy + Send + Sync>(
     amount: f32,
     spike_thresh: f32,
     top: f32,
+    radius: usize,
+    threshold: f32,
     to_f32: fn(T) -> f32,
     from_f32: fn(f32) -> T,
 ) {
@@ -174,6 +176,55 @@ fn sharpen_y_impl<T: Copy + Send + Sync>(
             yc[i] = crate::rgb_to_y_bt601(to_f32(px[0]), to_f32(px[1]), to_f32(px[2]));
         }
     });
+
+    if radius != 1 || threshold != 0.0 {
+        // Sliding box with replicated edges. Keep spike detection local (3x3).
+        // f64 sums prevent drift across long rows and different strip heights.
+        let diameter = 2 * radius + 1;
+        let area = (diameter * diameter) as f64;
+        let row = |y: usize| &y_plane[y * width..(y + 1) * width];
+        crate::parallel_rows_mut(buf, row_samples, height, n, 131_072, |start, chunk| {
+            let mut columns = vec![0.0f64; width];
+            for dy in 0..diameter {
+                let src = row((start + dy).saturating_sub(radius).min(height - 1));
+                for (sum, &v) in columns.iter_mut().zip(src) {
+                    *sum += f64::from(v);
+                }
+            }
+            for (dy, dest) in chunk.chunks_exact_mut(row_samples).enumerate() {
+                let y = start + dy;
+                if dy > 0 {
+                    let add = row((y + radius).min(height - 1));
+                    let sub = row((y - 1).saturating_sub(radius));
+                    for x in 0..width {
+                        columns[x] += f64::from(add[x]) - f64::from(sub[x]);
+                    }
+                }
+                let a = row(y.saturating_sub(1));
+                let b = row(y);
+                let c = row((y + 1).min(height - 1));
+                let mut sum: f64 = (0..diameter)
+                    .map(|x| columns[x.saturating_sub(radius).min(width - 1)]).sum();
+                for (x, pixel) in dest.chunks_exact_mut(3).enumerate() {
+                    let mut clean = b[x];
+                    if spike_thresh > 0.0 {
+                        let l = x.saturating_sub(1);
+                        let r = (x + 1).min(width - 1);
+                        let median = median9_f32([a[l], a[x], a[r], b[l], b[x], b[r], c[l], c[x], c[r]]);
+                        if (clean - median).abs() > spike_thresh { clean = median; }
+                    }
+                    let detail = clean - (sum / area) as f32;
+                    let boost = if detail.abs() > threshold * top { detail * amount } else { 0.0 };
+                    let delta = (clean + boost).clamp(0.0, top) - b[x];
+                    for channel in pixel {
+                        *channel = from_f32((to_f32(*channel) + delta).clamp(0.0, top));
+                    }
+                    sum += columns[(x + radius + 1).min(width - 1)] - columns[x.saturating_sub(radius)];
+                }
+            }
+        });
+        return;
+    }
 
     #[allow(unused_variables)]
     let use_avx2 = crate::has_avx2();
@@ -258,7 +309,19 @@ pub unsafe extern "C" fn mars_isp_sharpen_y_v1(
     spike_thresh: f32,
     sample_bytes: usize,
 ) -> i32 {
-    if !amount.is_finite() || !spike_thresh.is_finite() {
+    unsafe { mars_isp_sharpen_y_v2(rgb, width, height, amount, spike_thresh, sample_bytes, 1, 0., 0, 0) }
+}
+
+/// Threshold is a fraction of full scale. Budget is in bytes.
+/// # Safety
+/// Same writable sample requirements as mars_isp_sharpen_y_v1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_sharpen_y_v2(
+    rgb: *mut u8, width: usize, height: usize, amount: f32, spike_thresh: f32,
+    sample_bytes: usize, radius: usize, threshold: f32, tile: usize, budget: usize,
+) -> i32 {
+    if !(1..=64).contains(&radius) || !(0.0..=1.0).contains(&threshold)
+        || !amount.is_finite() || !spike_thresh.is_finite() {
         return -1;
     }
     let Some(samples) = crate::checked_samples(width, height, 3) else {
@@ -267,13 +330,15 @@ pub unsafe extern "C" fn mars_isp_sharpen_y_v1(
     match sample_bytes {
         1 => {
             let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb, samples) }) else { return -1; };
-            sharpen_y_impl(buf, width, height, amount, spike_thresh, 255.0, |v| v as f32, |v| (v + 0.5) as u8);
-            0
+            super::filter_strips(buf, width, height, 3, radius, tile, budget, 12, |strip, h| {
+                sharpen_y_impl(strip, width, h, amount, spike_thresh, 255.0, radius, threshold, |v| v as f32, |v| (v + 0.5) as u8);
+            })
         }
         2 => {
             let Some(buf) = (unsafe { crate::ffi_slice_mut(rgb.cast::<u16>(), samples) }) else { return -1; };
-            sharpen_y_impl(buf, width, height, amount, spike_thresh * 257.0, 65535.0, |v| v as f32, |v| (v + 0.5) as u16);
-            0
+            super::filter_strips(buf, width, height, 3, radius, tile, budget, 12, |strip, h| {
+                sharpen_y_impl(strip, width, h, amount, spike_thresh * 257.0, 65535.0, radius, threshold, |v| v as f32, |v| (v + 0.5) as u16);
+            })
         }
         _ => -1,
     }

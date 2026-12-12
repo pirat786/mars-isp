@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 from mars_isp._buffers import storage, default_storage
 from mars_isp.image import Image
 from mars_isp._ffi import (
+    _filter_args,
+    _run_strip_filter,
     _C_FLOAT,
     _C_INT,
     _C_PTR,
@@ -148,15 +150,16 @@ def finish_still_rgb(
 
 
 
-def sharpen_y(rgb: np.ndarray, amount: float = 0.25, spike_thresh: float = 6.0) -> np.ndarray | None:
-    """Despeckle luma spikes and sharpen luminance in-place on uint8/uint16 RGB."""
-    fn = _isp_function("mars_isp_sharpen_y_v1", (_C_PTR, _C_SIZE, _C_SIZE, _C_FLOAT, _C_FLOAT, _C_SIZE))
-    buf = _require_rgb3d(rgb, writeable=True)
-    if fn is None or buf is None:
-        return None
-    h, w = buf.shape[:2]
-    return buf if fn(buf.ctypes.data, w, h, float(amount), float(spike_thresh), int(buf.itemsize)) == 0 else None
-
+def sharpen_y(rgb: np.ndarray, amount: float = 0.25, spike_thresh: float = 6.0, *,
+              radius: int = 1, threshold: float = 0.0, tile_size: int = 0,
+              memory_limit_mb: int = 0) -> np.ndarray | None:
+    """Sharpen RGB luma in place. threshold is normalized, spike_thresh uses 8-bit units."""
+    strip = _filter_args(radius, 64, tile_size, memory_limit_mb)
+    if type(threshold) not in (float, int) or not 0 <= threshold <= 1:
+        raise ValueError("threshold must be in [0, 1]")
+    extra = (radius, float(threshold), *strip) if radius != 1 or threshold or any(strip) else ()
+    return _run_strip_filter("mars_isp_sharpen_y", _require_rgb3d(rgb, writeable=True),
+                             (float(amount), float(spike_thresh)), extra)
 
 
 def defringe(

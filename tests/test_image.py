@@ -16,7 +16,15 @@ class ImageTests(unittest.TestCase):
         cfg = mars.Config.from_dict(mars.Config().to_dict())
         cfg.runtime.timings = True
         cfg.runtime.reuse_buffers = True
+        cfg.runtime.tile_size = 7
+        cfg.runtime.memory_limit_mb = 1
+        cfg.isp.denoise.radius = 3
+        cfg.isp.sharpen.radius = 4
+        cfg.isp.sharpen.threshold = .02
+        cfg.enable_step("bayer_nr").enable_step("sharpen_y")
         self.assertIsInstance(cfg.run(raw), mars.Image)
+        self.assertIn("raw.bayer_nr", cfg.timings)
+        self.assertIn("post.sharpen_y", cfg.timings)
         self.assertIn("demosaic", cfg.timings)
         self.assertIn("resize", cfg.operations())
 

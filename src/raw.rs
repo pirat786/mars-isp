@@ -100,7 +100,7 @@ pub(super) fn cfa_subplanes_process<T, S, F, G, H>(
 
     let phases = [(0usize, 0usize), (0, 1), (1, 0), (1, 1)];
     let slots: [std::sync::Mutex<Option<(usize, usize, Vec<S>)>>; 4] = Default::default();
-    crate::parallel_for(4, 4, |idx| {
+    crate::parallel_for(4, crate::resolve_max_threads().min(4), |idx| {
         let (oy, ox) = phases[idx];
         let res = process_phase(oy, ox);
         if let Ok(mut g) = slots[idx].lock() {
@@ -125,21 +125,84 @@ pub(super) fn cfa_subplanes_process<T, S, F, G, H>(
 }
 
 
+// Full-width strips retain unmodified halo rows across in-place writes.
+// scratch_bpp bounds kernel image buffers including one row per worker.
+fn filter_strips<T: Copy>(
+    data: &mut [T], width: usize, height: usize, channels: usize, halo: usize,
+    tile: usize, budget: usize, scratch_bpp: usize, apply: impl Fn(&mut [T], usize),
+) -> i32 {
+    let stride = width * channels;
+    let mut rows = if tile == 0 { height } else { height.min(tile) };
+    if rows == height && (budget == 0 || height <= budget / width / scratch_bpp) {
+        apply(data, height);
+        return 0;
+    }
+    let bpp = channels * core::mem::size_of::<T>();
+    if budget != 0 {
+        let available = (budget / width).saturating_sub(halo * bpp);
+        rows = rows.min((available / (scratch_bpp + bpp)).saturating_sub(2 * halo));
+        if rows == 0 { return -2; }
+    }
+    let mut block = Vec::with_capacity((rows + 2 * halo).min(height) * stride);
+    let mut history = Vec::with_capacity(halo.min(height) * stride);
+    for start in (0..height).step_by(rows) {
+        let end = (start + rows).min(height);
+        let bottom = (end + halo).min(height);
+        let offset = history.len();
+        block.clear();
+        block.extend_from_slice(&history);
+        block.extend_from_slice(&data[start * stride..bottom * stride]);
+        let stop = offset + (end - start) * stride;
+        history.clear();
+        history.extend_from_slice(&block[stop.saturating_sub(halo.min(height) * stride)..stop]);
+        let count = block.len() / stride;
+        apply(&mut block, count);
+        data[start * stride..end * stride].copy_from_slice(&block[offset..stop]);
+    }
+    0
+}
+
 mod hotpix;
 mod bayer_denoise;
 mod sharpen_lsc;
 
 pub use hotpix::mars_isp_hotpix_cfa_v1;
-pub use bayer_denoise::mars_isp_denoise_bayer_v1;
+pub use bayer_denoise::{mars_isp_denoise_bayer_v1, mars_isp_denoise_bayer_v2};
 pub use sharpen_lsc::{
     mars_isp_black_level_v1, mars_isp_defect_map_u16_v1, mars_isp_estimate_cfa_black_v1,
-    mars_isp_estimate_cfa_black_v2, mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1,
+    mars_isp_estimate_cfa_black_v2, mars_isp_lsc_mesh_v1, mars_isp_sharpen_y_v1, mars_isp_sharpen_y_v2,
     mars_isp_stack_accum_u16_v1,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_filter_rejects_bad_options_before_writes() {
+        let mut data = [42u8; 8 * 8 * 3];
+        let ptr = data.as_mut_ptr();
+        unsafe {
+            assert_eq!(mars_isp_sharpen_y_v2(ptr, 8, 8, 1., 0., 1, 0, 0., 0, 0), -1);
+            assert_eq!(mars_isp_sharpen_y_v2(ptr, 8, 8, 1., 0., 1, 1, f32::NAN, 1, 0), -1);
+            assert_eq!(mars_isp_denoise_bayer_v2(ptr, 8, 8, 1., 255., 1, 9, 0, 0), -1);
+            assert_eq!(mars_isp_denoise_bayer_v2(ptr, 8, 8, 1., 255., 1, 2, 1, 1), -2);
+        }
+        assert_eq!(data, [42u8; 8 * 8 * 3]);
+    }
+
+    #[test]
+    fn strips_preserve_phase_and_original_halos() {
+        let mut input: Vec<u8> = (0..31 * 39 * 3).map(|i| (i * 13 + i / 7) as u8).collect();
+        let mut tiled = input.clone();
+        unsafe {
+            for (buf, rows) in [(&mut input, 0), (&mut tiled, 3)] {
+                assert_eq!(mars_isp_denoise_bayer_v2(buf.as_mut_ptr(), 39, 31, 4., 255., 1, 3, rows, 0), 0);
+                assert_eq!(mars_isp_sharpen_y_v2(buf.as_mut_ptr(), 39, 31, 1., 6., 1, 4, 0.02, rows, 0), 0);
+            }
+        }
+        assert_eq!(input, tiled);
+    }
 
     #[test]
     fn hotpix_cfa_fixes_single_outlier_and_keeps_uniform() {
