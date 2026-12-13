@@ -1,6 +1,6 @@
 # Настройки mars-isp
 
-Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 177 функций под 339 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
+Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 178 функций под 340 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
 
 ## Где менять параметры
 
@@ -91,7 +91,7 @@
 | `stitch.max_drift` | `8` | 0 | 2147483647 | — |
 | `stitch.min_confidence` | `0.55` | 0 | 1 | — |
 | `stitch.fallback` | `zncc` | — | — | zncc, sad |
-| `stitch.curve` | `cosine` | — | — | cosine, linear, twoband, hard, overwrite |
+| `stitch.curve` | `cosine` | — | — | cosine, linear, twoband, multiband, hard, overwrite |
 | `stitch.blend_width` | `None` | 0 | 2147483647 | — |
 | `stitch.low_band_width` | `None` | 0 | 2147483647 | — |
 | `stitch.pyramid.levels` | `0` | 0 | 32 | — |
@@ -300,6 +300,7 @@
 | `stitch.stitch_fixed` | `frames`, `dx`, `dy=0`, `curve='cosine'`, `blend_width=None`, `gain_match=False`, `axis='horizontal'`, `low_band_width=None`, `gain_mode='luma'`, `gain_clamp=(0.75, 1.35)` |
 | `stitch.stitch_fixed_to_png` | `frames`, `out_path`, `dx`, `dy=0`, `curve='twoband'`, `blend_width=None`, `gain_match=False`, `axis='horizontal'`, `low_band_width=None`, `gain_mode='luma'`, `gain_clamp=(0.75, 1.35)` |
 | `stitch.stitch_fixed_to_raw` | `frames`, `out_path`, `dx`, `dy=0`, `curve='twoband'`, `blend_width=None`, `gain_match=False`, `axis='horizontal'`, `low_band_width=None`, `gain_mode='luma'`, `gain_clamp=(0.75, 1.35)` |
+| `stitch.stitch_stream` | `frames`, `out_path`, `length`, `reorder=0`, `late='error'`, `curve='cosine'`, `blend_width=None`, `low_band_width=None`, `axis='horizontal'`, `gain_match=False`, `gain_mode='luma'`, `gain_clamp=(0.75, 1.35)` |
 | `stitch.stitch_halves` | `top`, `bottom`, `rotate_bottom_180=True`, `offset=None`, `min_overlap=150`, `max_overlap=None`, `max_drift_x=120`, `seam_overlap=140`, `curve='twoband'`, `blend_width=6`, `low_band_width=48`, `gain_match=True`, `gain_mode='rgb'`, `crop_margins=True`, `auto_rotate=True`, `use_dp_seam=True`, `feather_radius=2` |
 | `stitch.stitch_halves_with_report` | `top`, `bottom`, `rotate_bottom_180=True`, `offset=None`, `min_overlap=150`, `max_overlap=None`, `max_drift_x=120`, `seam_overlap=140`, `curve='twoband'`, `blend_width=6`, `low_band_width=48`, `gain_match=True`, `gain_mode='rgb'`, `crop_margins=True`, `auto_rotate=True`, `use_dp_seam=True`, `feather_radius=2` |
 | `stitch.stitch_placed` | `frames`, `placements`, `curve='hard'`, `blend_width=None`, `low_band_width=None`, `axis='horizontal'` |

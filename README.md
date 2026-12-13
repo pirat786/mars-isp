@@ -981,6 +981,23 @@ fused = mars.exposure_fusion(frames, times, reference=1, white_level=4095)
 - `temporal_denoise_bgra(cur, prev, *, alpha=..., motion_threshold=..., out=None)` — временное шумоподавление для BGRA-потока.
 
 #### 7. Сшивка полос и панорам (`mars_isp.stitch`)
+`stitch_stream` принимает итератор пар из абсолютной координаты в пикселях и кадра `Image` или массива uint8. Для четырёх кадров шириной 640 с шагом 480 можно записать панораму так.
+
+```python
+import mars_isp as mars
+
+stats = mars.stitch.stitch_stream(
+    ((480 * i, frame) for i, frame in enumerate(frames)),
+    "strip.png", length=2080, reorder=2, late="error",
+    curve="multiband", blend_width=8, low_band_width=32,
+    gain_match=True, gain_mode="rgb", gain_clamp=(0.75, 1.35),
+)
+```
+
+Длина `length` задаёт ширину, при `axis="vertical"` — высоту. Размер и число каналов одинаковы во всей серии. Координаты после сортировки начинаются с нуля, растут без разрывов покрытия и заканчиваются полным покрытием заданной длины. Очередь смотрит вперёд на `reorder` кадров (по умолчанию 0). При повторе координаты или движении назад `late="error"` прерывает запись, `"drop"` пропускает кадр. Отрицательные координаты недопустимы. Обновляется только перекрытие, пиксели до начала нового кадра уже зафиксированы. В конце временный файл заменяет целевой. PNG использует промежуточный RAW на диске. RAW содержит строки без заголовка. Отчёт возвращает `width`, `height`, `channels`, `frames`, `dropped`.
+
+Режим `multiband` разделяет сигнал поперёк шва на три полосы. `blend_width` задаёт ширину перехода для деталей, `low_band_width` — радиус сглаживания для нижней полосы. Ошибки регистрации могут оставить двойной контур. Через `cfg = mars.Config()` доступны `cfg.stitch.curve`, `cfg.configure("stitch.stitch_stream", reorder=2, late="drop")` и `cfg.stitch_stream(frames_with_positions, "strip.raw", length=2080)`.
+
 - `stitch_fixed`, `stitch_fixed_to_png`, `stitch_fixed_to_raw` — сшивка с фиксированным смещением (в память или напрямую в PNG/RAW без удержания всего холста).
 - `align_sad`, `stitch_sad`, `stitch_sad_with_report`, `stitch_placed` — авто-выравнивание (`sad`/`zmsad`/`zncc`) и сшивка с отчётом и компенсацией яркости/цвета.
 - `equalize_seam_ramp`, `align_vertical_sectors`, `align_horizontal_sectors`, `stitch_vertical_seam` — секторное выравнивание, выравнивание рампы яркости и параллельный DP-шов минимальной ошибки.

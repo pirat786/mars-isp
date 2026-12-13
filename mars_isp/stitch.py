@@ -74,6 +74,7 @@ _CURVE_CODES = {
     "cosine": 0,
     "linear": 1,
     "twoband": 2,
+    "multiband": 5,
     "hard": 3,
     "overwrite": 4,
 }
@@ -168,11 +169,105 @@ def _make_cfg(
     )
 
 
+_NextFrame = ctypes.CFUNCTYPE(_C_INT, ctypes.POINTER(_MarsStitchFrame), ctypes.POINTER(_C_SIZE))
+
+
+def stitch_stream(
+    frames, out_path, *, length: int, reorder: int = 0, late: Literal["error", "drop"] = "error",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "cosine",
+    blend_width: int | None = None, low_band_width: int | None = None,
+    axis: Literal["horizontal", "vertical"] = "horizontal", gain_match: bool = False,
+    gain_mode: Literal["luma", "rgb"] = "luma", gain_clamp: tuple[float, float] = (0.75, 1.35),
+) -> dict[str, int]:
+    """Write (absolute pixel position, image) pairs to RAW or PNG.
+
+    length is the final extent along axis. Sort with up to reorder frames of
+    lookahead. Starts must increase from zero without gaps in coverage.
+    Late or duplicate starts raise unless late="drop". Publish only at EOF.
+    """
+    import heapq
+    import operator
+    import os
+    from pathlib import Path
+    from tempfile import NamedTemporaryFile
+
+    path = Path(out_path)
+    suffix = path.suffix.lower()
+    if suffix not in (".png", ".raw"):
+        raise ValueError("expected .png or .raw output")
+    length, reorder = operator.index(length), operator.index(reorder)
+    if not 0 < length <= 0xffffffff or reorder < 0 or late not in ("drop", "error"):
+        raise ValueError("invalid length, reorder or late policy")
+    if axis not in ("horizontal", "vertical") or curve not in _CURVE_CODES or gain_mode not in ("luma", "rgb"):
+        raise ValueError("invalid axis, curve or gain_mode")
+    cfg = _make_cfg(curve, blend_width, low_band_width, axis, gain_match, gain_mode, gain_clamp)
+    fn = _require_fn("mars_isp_stitch_stream_v1", (_C_TEXT, _C_INT, _C_SIZE, _C_PTR, _NextFrame), _C_INT)
+
+    def ordered():
+        pending = []
+        for seq, (position, image) in enumerate(frames):
+            pos = operator.index(position)
+            if pos < 0 or pos >= length:
+                raise ValueError("position outside panorama")
+            kept, _ = _prepare_frames([image])
+            # A camera may reuse its capture buffer on the very next read.
+            heapq.heappush(pending, (pos, seq, kept[0].copy() if reorder else kept[0]))
+            if len(pending) > reorder:
+                yield heapq.heappop(pending)
+        while pending:
+            yield heapq.heappop(pending)
+
+    source = ordered()
+    stats = dict(frames=0, dropped=0)
+    last = -1
+    current = failure = None
+
+    @_NextFrame
+    def pull(frame, offset):
+        nonlocal last, current, failure
+        try:
+            for pos, _, image in source:
+                if pos <= last:
+                    if late == "error":
+                        raise ValueError(f"late or duplicate position {pos} after {last}")
+                    stats["dropped"] += 1
+                    continue
+                current, descriptor = _prepare_frames([image])
+                frame[0] = desc = descriptor[0]
+                offset[0] = last = pos
+                stats.update(width=length if axis == "horizontal" else desc.width,
+                             height=length if axis == "vertical" else desc.height, channels=desc.format)
+                stats["frames"] += 1
+                return 1
+            return 0
+        except BaseException as exc:
+            failure = exc
+            return -1
+
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        staging = Path(tmp.name)
+    try:
+        rc = fn(str(staging).encode("utf-8"), suffix == ".png", length, ctypes.byref(cfg), pull)
+        if failure is not None:
+            raise failure
+        if rc == -5:
+            raise OSError("could not write panorama")
+        if rc == -4:
+            raise ValueError("stream must cover the entire length without gaps or overflow")
+        if rc:
+            raise ValueError(f"invalid stitch stream or inconsistent frame geometry ({rc})")
+        os.replace(staging, path)
+        return stats
+    finally:
+        source.close()
+        staging.unlink(missing_ok=True)
+
+
 def stitch_fixed(
     frames: Sequence[npt.NDArray[np.uint8]],
     dx: int,
     dy: int = 0,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "cosine",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "cosine",
     blend_width: int | None = None,
     gain_match: bool = False,
     axis: Literal["horizontal", "vertical"] = "horizontal",
@@ -199,7 +294,7 @@ def _stitch_fixed_to_file(
     out_path: str,
     dx: int,
     dy: int,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"],
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"],
     blend_width: int | None,
     gain_match: bool,
     axis: Literal["horizontal", "vertical"],
@@ -236,7 +331,7 @@ def stitch_fixed_to_png(
     out_path: str,
     dx: int,
     dy: int = 0,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "twoband",
     blend_width: int | None = None,
     gain_match: bool = False,
     axis: Literal["horizontal", "vertical"] = "horizontal",
@@ -256,7 +351,7 @@ def stitch_fixed_to_raw(
     out_path: str,
     dx: int,
     dy: int = 0,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "twoband",
     blend_width: int | None = None,
     gain_match: bool = False,
     axis: Literal["horizontal", "vertical"] = "horizontal",
@@ -313,7 +408,7 @@ def stitch_sad_with_report(
     max_overlap_x: int = 128,
     max_dy: int = 8,
     stride_step: int = 2,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "cosine",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "cosine",
     blend_width: int | None = None,
     gain_match: bool = False,
     axis: Literal["horizontal", "vertical"] = "horizontal",
@@ -364,7 +459,7 @@ def stitch_sad(
     max_overlap_x: int = 128,
     max_dy: int = 8,
     stride_step: int = 2,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "cosine",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "cosine",
     blend_width: int | None = None,
     gain_match: bool = False,
     axis: Literal["horizontal", "vertical"] = "horizontal",
@@ -582,7 +677,7 @@ def _stitch_pyramid(frames, axis, curve, blend_width, low_band_width, correct_ro
 def stitch_placed(
     frames: Sequence[npt.NDArray[np.uint8]],
     placements: Sequence[tuple[int, int]],
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "hard",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "hard",
     blend_width: int | None = None,
     low_band_width: int | None = None,
     *, axis: Literal["horizontal", "vertical"] = "horizontal",
@@ -861,7 +956,7 @@ def stitch_halves_with_report(
     max_overlap: int | None = None,
     max_drift_x: int = 120,
     seam_overlap: int | None = 140,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "twoband",
     blend_width: int | None = 6,
     low_band_width: int | None = 48,
     gain_match: bool = True,
@@ -1004,7 +1099,7 @@ def stitch_halves(
     max_overlap: int | None = None,
     max_drift_x: int = 120,
     seam_overlap: int | None = 140,
-    curve: Literal["cosine", "linear", "twoband", "hard", "overwrite"] = "twoband",
+    curve: Literal["cosine", "linear", "twoband", "multiband", "hard", "overwrite"] = "twoband",
     blend_width: int | None = 6,
     low_band_width: int | None = 48,
     gain_match: bool = True,
@@ -1038,6 +1133,7 @@ def stitch_halves(
 
 
 __all__ = [
+    "stitch_stream",
     "align_halves",
     "align_horizontal_sectors",
     "align_sad",

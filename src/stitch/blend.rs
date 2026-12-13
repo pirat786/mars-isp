@@ -423,3 +423,50 @@ pub fn equalize_vertical_ramp(
         );
     }
 }
+
+/// Three frequency bands along the seam normal. Only fine detail uses the narrow ramp.
+pub struct MultiBandBlender {
+    radius: usize,
+    detail_width: usize,
+}
+
+impl MultiBandBlender {
+    pub const fn new(radius: usize, detail_width: usize) -> Self {
+        Self { radius, detail_width }
+    }
+}
+
+thread_local! {
+    static MIDBAND_SCRATCH: std::cell::RefCell<TwoBandCache> =
+        const { std::cell::RefCell::new(TwoBandCache::new()) };
+}
+
+impl Blender for MultiBandBlender {
+    fn blend_row_overlap(&self, dst: &mut [u8], src: &[u8], n: usize, ch: usize) {
+        if n <= 1 { return; }
+        TWOBAND_SCRATCH.with(|outer| MIDBAND_SCRATCH.with(|inner| {
+            let low = &mut *outer.borrow_mut();
+            let mid = &mut *inner.borrow_mut();
+            let width = self.detail_width.min(n);
+            low.ensure_alphas(n, width);
+            mid.ensure_alphas(n, width + (n - width) / 2);
+            let radius = self.radius.clamp(1, n);
+            for (cache, r) in [(&mut *low, radius), (&mut *mid, (radius / 4).max(1))] {
+                box_blur_1d_into(dst, n, ch, r, &mut cache.low_dst, &mut cache.prefix);
+                box_blur_1d_into(src, n, ch, r, &mut cache.low_src, &mut cache.prefix);
+            }
+            // Blend differences of successive low-pass levels, then reconstruct.
+            for (x, &(a, c)) in low.alphas.iter().enumerate() {
+                let b = mid.alphas[x].1;
+                for i in x * ch..(x + 1) * ch {
+                    let coarse = low.low_src[i] - low.low_dst[i];
+                    let smooth = mid.low_src[i] - mid.low_dst[i];
+                    let delta = src[i] as f32 - dst[i] as f32;
+                    let value = dst[i] as f32 + a * coarse + b * (smooth - coarse)
+                        + c * (delta - smooth);
+                    dst[i] = value.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }));
+    }
+}

@@ -11,6 +11,17 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_stream_without_numpy(self):
+        image = mars.Image.from_buffer(bytearray(range(90)), 6, 5, 3)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "stream.png"
+            mars.stitch.stitch_stream([(3, image), (0, image)], out, length=9,
+                                      reorder=1, curve="multiband")
+            ref = mars.stitch.stitch_fixed([image, image], 3, curve="multiband")
+            self.assertEqual(mars.imread(out).buffer, ref.buffer)
+
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_new_formats_without_numpy(self):
         image = mars.Image.from_buffer(bytearray(range(90)), 6, 5, 3)
         for fmt in ("ppm", "bmp", "webp", "png", "tiff", "bigtiff"):

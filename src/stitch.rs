@@ -7,6 +7,7 @@ pub mod pipeline;
 mod pyramid;
 mod ring;
 mod quality;
+mod stream;
 pub use quality::{mars_isp_stitch_quality_v1, FrameQuality, QualityLimits};
 pub use ring::{mars_isp_close_panorama_v1, mars_isp_estimate_rotation_v1};
 pub use pyramid::{mars_isp_stitch_pyramid_v1, PyramidPlacement};
@@ -23,7 +24,7 @@ pub use align::{
 };
 pub use blend::{
     equalize_vertical_ramp, FeatherBlender, HardCutBlender, OverwriteBlender, RampCurve,
-    TwoBandBlender,
+    MultiBandBlender, TwoBandBlender,
 };
 pub use image::{ImageBuf, ImageView, PixelFormat, StitchError};
 pub use pipeline::{Axis, GainMode, StitchConfig, StitchPipeline};
@@ -136,6 +137,7 @@ fn parse_curve_name(code: i32) -> &'static str {
         2 => "twoband",
         3 => "hard",
         4 => "overwrite",
+        5 => "multiband",
         _ => "cosine",
     }
 }
@@ -200,6 +202,12 @@ fn dispatch_stitch_into<A: Aligner, S: FrameSink>(
         _ => RampCurve::Cosine,
     };
     match curve {
+        "multiband" => StitchPipeline::new(
+            aligner,
+            MultiBandBlender::new(low_band_width.unwrap_or(32), blend_width.unwrap_or(8)),
+            cfg,
+        )
+        .stitch_into(views, sink),
         "twoband" => StitchPipeline::new(
             aligner,
             TwoBandBlender::new(low_band_width.unwrap_or(32), blend_width.unwrap_or(8)),
@@ -464,6 +472,12 @@ pub unsafe extern "C" fn mars_isp_stitch_placed_v1(
             .stitch_placed_to_memory(&views, &placements),
         "overwrite" => StitchPipeline::new(FixedStepAligner::new(0, 0), OverwriteBlender, cfg)
             .stitch_placed_to_memory(&views, &placements),
+        "multiband" => StitchPipeline::new(
+            FixedStepAligner::new(0, 0),
+            MultiBandBlender::new(lbw.unwrap_or(32), bw.unwrap_or(8)),
+            cfg,
+        )
+        .stitch_placed_to_memory(&views, &placements),
         "twoband" => StitchPipeline::new(
             FixedStepAligner::new(0, 0),
             TwoBandBlender::new(lbw.unwrap_or(32), bw.unwrap_or(8)),

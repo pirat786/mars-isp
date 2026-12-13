@@ -241,92 +241,13 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
 
         sink.init(total_w, total_h, format)?;
 
-        let (g_min, g_max) = (
-            self.config.gain_clamp.0.max(0.1),
-            self.config.gain_clamp.1.max(self.config.gain_clamp.0.max(0.1)),
-        );
-        let mut gains = [1.0f32; 4];
-        let mut adjusted_buf: Vec<u8> = Vec::new();
+        let mut series = SeriesGain::new();
         for (idx, ((px, py, overlap), frame)) in
             placements.into_iter().zip(frames.iter().copied()).enumerate()
         {
-            if self.config.gain_match && idx > 0 && overlap > 0 {
-                let prev = frames[idx - 1];
-                let local = match self.config.axis {
-                    Axis::Horizontal => compute_overlap_gains(
-                        prev,
-                        frame,
-                        overlap,
-                        alignments[idx - 1].dy,
-                        self.config.gain_mode,
-                        (g_min, g_max),
-                    ),
-                    Axis::Vertical => compute_overlap_gains_vertical(
-                        prev,
-                        frame,
-                        overlap,
-                        alignments[idx - 1].dx,
-                        self.config.gain_mode,
-                        (g_min, g_max),
-                    ),
-                };
-                let anchor = self.config.gain_anchor.clamp(0.0, 1.0);
-                for c in 0..4 {
-                    let g = (gains[c] * local[c]).powf(1.0 - anchor);
-                    gains[c] = g.clamp(g_min, g_max);
-                }
-            } else if idx == 0 {
-                gains = [1.0f32; 4];
-            }
-
-            let channels = format.channels();
-            let view_to_blit = if gains[..channels].iter().any(|&g| (g - 1.0).abs() > 0.005) {
-                let needed = frame.width * frame.height * channels;
-                adjusted_buf.resize(needed, 0);
-                let mut luts = [[0u8; 256]; 4];
-                for c in 0..channels {
-                    let g = gains[c];
-                    for (v, out) in luts[c].iter_mut().enumerate() {
-                        *out = ((v as f32) * g).round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-                let row_bytes = frame.width * channels;
-                for y in 0..frame.height {
-                    let src_row = frame.row(y);
-                    let dst_row = &mut adjusted_buf[y * row_bytes..(y + 1) * row_bytes];
-                    match channels {
-                        1 => {
-                            let lut0 = &luts[0];
-                            for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
-                                *d = lut0[s as usize];
-                            }
-                        }
-                        3 => {
-                            let (lut0, lut1, lut2) = (&luts[0], &luts[1], &luts[2]);
-                            for (d, s) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.chunks_exact(3)) {
-                                d[0] = lut0[s[0] as usize];
-                                d[1] = lut1[s[1] as usize];
-                                d[2] = lut2[s[2] as usize];
-                            }
-                        }
-                        4 => {
-                            let (lut0, lut1, lut2, lut3) = (&luts[0], &luts[1], &luts[2], &luts[3]);
-                            for (d, s) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.chunks_exact(4)) {
-                                d[0] = lut0[s[0] as usize];
-                                d[1] = lut1[s[1] as usize];
-                                d[2] = lut2[s[2] as usize];
-                                d[3] = lut3[s[3] as usize];
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Some(ImageView::new(frame.width, frame.height, format, &adjusted_buf)?)
-            } else {
-                None
-            };
-
-            let src_view = view_to_blit.unwrap_or(frame);
+            let previous = idx.checked_sub(1);
+            let (dx, dy) = previous.map(|i| (alignments[i].dx, alignments[i].dy)).unwrap_or_default();
+            let src_view = series.apply(self.config, previous.map(|i| frames[i]), frame, overlap, dx, dy)?;
             match self.config.axis {
                 Axis::Horizontal => {
                     sink.blit_frame(src_view, px - min_x, py - min_y, overlap, &self.blender)?;
@@ -338,6 +259,107 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
         }
 
         Ok(alignments)
+    }
+}
+
+pub(super) struct SeriesGain {
+    gains: [f32; 4],
+    adjusted: Vec<u8>,
+}
+
+impl SeriesGain {
+    pub(super) fn new() -> Self {
+        Self { gains: [1.0; 4], adjusted: Vec::new() }
+    }
+
+    pub(super) fn apply<'a>(
+        &'a mut self, config: StitchConfig, previous: Option<ImageView<'_>>,
+        frame: ImageView<'a>, overlap: usize, dx: isize, dy: isize,
+    ) -> Result<ImageView<'a>, StitchError> {
+        let format = frame.format;
+        let gains = &mut self.gains;
+        let adjusted_buf = &mut self.adjusted;
+        let (g_min, g_max) = (
+            config.gain_clamp.0.max(0.1),
+            config.gain_clamp.1.max(config.gain_clamp.0.max(0.1)),
+        );
+        if config.gain_match && previous.is_some() && overlap > 0 {
+            let prev = previous.unwrap();
+            let local = match config.axis {
+                Axis::Horizontal => compute_overlap_gains(
+                    prev,
+                    frame,
+                    overlap,
+                    dy,
+                    config.gain_mode,
+                    (g_min, g_max),
+                ),
+                Axis::Vertical => compute_overlap_gains_vertical(
+                    prev,
+                    frame,
+                    overlap,
+                    dx,
+                    config.gain_mode,
+                    (g_min, g_max),
+                ),
+            };
+            let anchor = config.gain_anchor.clamp(0.0, 1.0);
+            for c in 0..4 {
+                let g = (gains[c] * local[c]).powf(1.0 - anchor);
+                gains[c] = g.clamp(g_min, g_max);
+            }
+        } else if previous.is_none() {
+            *gains = [1.0f32; 4];
+        }
+
+        let channels = format.channels();
+        let view_to_blit = if gains[..channels].iter().any(|&g| (g - 1.0).abs() > 0.005) {
+            let needed = frame.width * frame.height * channels;
+            adjusted_buf.resize(needed, 0);
+            let mut luts = [[0u8; 256]; 4];
+            for c in 0..channels {
+                let g = gains[c];
+                for (v, out) in luts[c].iter_mut().enumerate() {
+                    *out = ((v as f32) * g).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            let row_bytes = frame.width * channels;
+            for y in 0..frame.height {
+                let src_row = frame.row(y);
+                let dst_row = &mut adjusted_buf[y * row_bytes..(y + 1) * row_bytes];
+                match channels {
+                    1 => {
+                        let lut0 = &luts[0];
+                        for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *d = lut0[s as usize];
+                        }
+                    }
+                    3 => {
+                        let (lut0, lut1, lut2) = (&luts[0], &luts[1], &luts[2]);
+                        for (d, s) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.chunks_exact(3)) {
+                            d[0] = lut0[s[0] as usize];
+                            d[1] = lut1[s[1] as usize];
+                            d[2] = lut2[s[2] as usize];
+                        }
+                    }
+                    4 => {
+                        let (lut0, lut1, lut2, lut3) = (&luts[0], &luts[1], &luts[2], &luts[3]);
+                        for (d, s) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.chunks_exact(4)) {
+                            d[0] = lut0[s[0] as usize];
+                            d[1] = lut1[s[1] as usize];
+                            d[2] = lut2[s[2] as usize];
+                            d[3] = lut3[s[3] as usize];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(ImageView::new(frame.width, frame.height, format, adjusted_buf)?)
+        } else {
+            None
+        };
+
+        Ok(view_to_blit.unwrap_or(frame))
     }
 }
 

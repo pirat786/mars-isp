@@ -106,7 +106,7 @@ _SCHEMA = {
         axis=_choice("horizontal", "horizontal", "vertical"), min_overlap=_optional_int(8),
         max_drift=_R(8, 0, 2147483647), min_confidence=_unit(.55),
         fallback=_choice("zncc", "zncc", "sad"), curve=_choice("cosine", "cosine", "linear",
-                                                              "twoband", "hard", "overwrite"),
+                                                              "twoband", "multiband", "hard", "overwrite"),
         blend_width=_optional_int(), low_band_width=_optional_int(),
         pyramid=dict(levels=_R(0, 0, 32), scale=_R(.5, .25, .9), coarse_size=_R(128, 16, 65536),
                      search_radius=_R(2, 1, 64)),
@@ -486,6 +486,13 @@ class Config(_Section):
 
     def align(self, frames, **kwargs):
         return self.call("stitch.align_pyramid", frames, **{**self._alignment(), **kwargs})
+
+    def stitch_stream(self, frames, out_path, **kwargs):
+        s = self.stitch
+        opts = dict(axis=s.axis, curve=s.curve, blend_width=s.blend_width,
+                    low_band_width=s.low_band_width)
+        opts.update(self._operations.get("stitch.stitch_stream", {}))
+        return self.call("stitch.stitch_stream", frames, out_path, **{**opts, **kwargs})
 
     def stitch_frames(self, frames, **kwargs):
         s = self.stitch

@@ -1,0 +1,12 @@
+[package]
+name = "mars-vulkan-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+ash = "0.38"
+naga = { version = "24", features = ["wgsl-in", "spv-out"] }
+libloading = "0.8"

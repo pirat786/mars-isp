@@ -41,14 +41,29 @@ def measure(a, runs):
     return stats
 
 
+def tilted(a, degrees):
+    y, x = np.indices(a.shape)
+    cy, cx = (np.array(a.shape)-1)/2
+    t = np.radians(degrees)
+    u = cx + (x-cx)*np.cos(t) + (y-cy)*np.sin(t)
+    v = cy - (x-cx)*np.sin(t) + (y-cy)*np.cos(t)
+    i, j = np.floor(u).astype(int), np.floor(v).astype(int)
+    fx, fy = u-i, v-j
+    return sum(a[(j+dy) % a.shape[0], (i+dx) % a.shape[1]] * wx * wy
+               for dx, wx in enumerate((1-fx, fx))
+               for dy, wy in enumerate((1-fy, fy))).astype("f")
+
+
 def accuracy(a):
     rng = np.random.default_rng(42)
     a = a.astype(np.float32)
     result = {}
-    for case in ("periodic", "bilinear", "noise", "exposure", "black_edges"):
+    for case in ("periodic", "bilinear", "noise", "exposure", "black_edges", "tilt_0.5deg"):
         rows = []
         for dx, dy in [(3.2, -8.45), (-5.35, 7.12), (10.49, -1.51), (.25, .6), (-9.8, -6.3)]:
             b = bilinear(a, dx, dy) if case == "bilinear" else shift(a, dx, dy)
+            if case == "tilt_0.5deg":
+                b = tilted(b, .5)
             if case == "noise":
                 b += rng.normal(0, 3, size=b.shape).astype("f")
             if case == "exposure":
@@ -64,7 +79,13 @@ def accuracy(a):
         errors = [r["error"] for r in rows]
         result[case] = dict(rows=rows, median=float(np.median(errors)), maximum=max(errors))
         print(case, "median/max px", result[case]["median"], max(errors))
-    if result["periodic"]["median"] > .1:
+        result[case]["rejected"] = sum(r["confidence"] < .15 for r in rows)
+        result[case]["false_matches"] = sum(r["confidence"] >= .15 and r["error"] > 1 for r in rows)
+        print("rejected/false", result[case]["rejected"], result[case]["false_matches"])
+    scores = [mars.phase_correlate(a, rng.normal(128, 40, a.shape).astype("f"))[2] for _ in range(25)]
+    result["unrelated"] = dict(trials=len(scores), false_matches=sum(v >= .15 for v in scores))
+    print("unrelated", result["unrelated"])
+    if max(result[k]["median"] for k in ("periodic", "bilinear")) > .1:
         raise ValueError("Median clean translation error exceeds 0.1 pixel")
     return result
 
