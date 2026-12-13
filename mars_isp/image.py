@@ -7,7 +7,6 @@ import operator
 import struct
 import sys
 from functools import lru_cache
-from pathlib import Path
 from typing import NamedTuple
 
 _FORMATS = {"uint8": "B", "uint16": "H", "float32": "f", "uint32": "I", "int32": "i", "uint64": "Q"}
@@ -159,12 +158,8 @@ class Image(_Buffer):
         return Image(self.width, self.height, self.channels, self.dtype, data=self.buffer, copy=True)
 
     def save(self, path, **options) -> None:
-        from .io.codecs import save_jpeg, save_png
-        writer = {".png": save_png, ".jpg": save_jpeg, ".jpeg": save_jpeg}.get(Path(path).suffix.lower())
-        if writer is None:
-            raise ValueError("Expected .png, .jpg or .jpeg")
-        if not writer(path, self, strict=True, **options):
-            raise OSError(f"Cannot save {path}")
+        from .io.formats import imwrite
+        imwrite(path, self, **options)
 
     def resize(self, width: int, height: int, *, mode="area", out: Image | None = None) -> Image:
         from .ops.geo import resize
@@ -267,14 +262,7 @@ def _gamma_table(dtype, exponent):
     return table
 
 
-def imread(path) -> Image:
-    """Read PNG or JPEG by signature, independent of the file extension."""
-    from .io.codecs import _invoke_image_decoder
-    data = Path(path).read_bytes()
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        symbol = "mars_isp_decode_png_v1"
-    elif data.startswith(b"\xff\xd8"):
-        symbol = "mars_isp_decode_jpeg_v1"
-    else:
-        raise ValueError("Expected PNG or JPEG")
-    return _invoke_image_decoder(symbol, data, strict=True, as_image=True)
+def imread(path, *, page=0, max_bytes=512 << 20) -> Image:
+    """Read by signature. Select TIFF pages from zero and bound decoded image bytes."""
+    from .io.formats import _file
+    return _file(path, page, max_bytes, False)

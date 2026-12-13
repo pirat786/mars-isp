@@ -17,4 +17,4 @@ numpy = ["numpy"]
 packages = ["mars_isp", "mars_isp.capture", "mars_isp.cv", "mars_isp.io", "mars_isp.isp", "mars_isp.ops"]
 
 [tool.setuptools.package-data]
-mars_isp = ["*.dll", "*.so", "*.dylib", "py.typed"]
+mars_isp = ["*.dll", "*.so", "*.dylib", "py.typed", "CODEC_LICENSES.txt"]

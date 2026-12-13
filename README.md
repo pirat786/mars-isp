@@ -23,6 +23,10 @@ small.save("result.png")
 
 High-performance native RAW/RGB image processing (ISP) and Linux USB3 Vision / GenICam capture library written in **Rust** with **x86_64 AVX2**, **ARM64 NEON**, and multi-threaded processing, exposed to **Python (NumPy)** via zero-copy `ctypes` ABI.
 
+### Image files and camera payloads
+
+`imread(path)` and `imdecode(data)` recognize PNG, JPEG, TIFF, BigTIFF, still WebP, binary PGM/PPM and uncompressed BMP by signature. `image_info(source)` reports the layout of a selected page. `imwrite(path, image)` chooses the encoder by suffix or explicit `format=`. Use `imencode(image, format)` for bytes. TIFF and WebP are independent default Cargo features. See [format support](#p6-formats) for pixel layouts, limits, and examples.
+
 ### Packed RAW and software exposure control
 
 `mars.unpack_raw(data, width, height, packing, stride=None, as_image=True)` produces an unscaled native uint16 plane. Use `mipi10`, `mipi12`, `mipi14` for complete groups of 4, 2, 4 pixels or `raw12le`, `raw14le` for byte-aligned rows of consecutive LSB-first samples. Pass the stride in bytes including padding. The final row needs only its payload. The camera must supply the matching packing.
@@ -651,6 +655,46 @@ def process(data, width, height):
     rgb = mars.IspPipeline().run(raw, pattern="RGGB", white_level=1023)
     rgb.save("frame.jpg", quality=90)
 ```
+
+<a id="p6-formats"></a>
+
+#### Файлы, страницы TIFF и кадры камер
+
+```python
+import mars_isp as mars
+
+image = mars.imread("photo.png")
+blob = mars.imencode(image, "webp")
+restored = mars.imdecode(blob)
+print(mars.image_info(blob))
+mars.imwrite("series.btf", [image, restored], rows_per_strip=32)
+second = mars.imread("series.btf", page=1, max_bytes=128 << 20)
+second.save("copy.dat", format="png")
+```
+
+| Формат | Поддержка |
+|---|---|
+| PNG, JPEG | Существующие кодеки. Для PNG можно задать `level`, для JPEG — `quality`, `full_chroma` и `bgr`. |
+| TIFF, BigTIFF | Несжатые Gray, RGB, RGBA с 8 или 16 бит на канал. Каналы одного пикселя хранятся подряд. Оба порядка байтов читаются, запись в системном порядке. Расширения `.tif`, `.tiff`, `.btf`, `.tf8`, `.bigtiff`. |
+| WebP | Чтение статических изображений. Запись без потерь, 8 бит, Gray, RGB или RGBA. При чтении серый представлен тремя каналами RGB. |
+| PGM, PPM | Двоичные P5 и P6. Отсчёты 16 бит хранятся старшим байтом вперёд. При нестандартном максимуме диапазон масштабируется до 255 или 65535. |
+| BMP | Чтение несжатых 24- и 32-битных строк в обоих направлениях, четвёртый байт игнорируется. Запись RGB8 в 24-битный BMP. |
+
+`imread` и `imdecode` возвращают самостоятельный `Image`. Для чтения укажите индекс `page` с нуля. Лимит `max_bytes` по умолчанию 512 МиБ относится к декодированным пикселям одной страницы. Рабочие массивы кодека в него не входят. `image_info` принимает путь или байты, возвращает формат, ширину, высоту, число каналов, тип, номер страницы, `has_next` и `decoded_bytes`. Он проверяет заголовок, полная проверка полезных данных выполняется при декодировании. EXIF и ICC автоматически не переносятся.
+
+В `imwrite` и `imencode` передайте `Image` либо массив NumPy, а для нескольких страниц TIFF — список или кортеж. Число строк полосы задаётся в `rows_per_strip` (64 по умолчанию). Для большого TIFF используйте `imwrite`, который пишет полосы во временный файл рядом с назначением и заменяет файл после успешной записи. `imencode` собирает все байты в памяти. При повреждении данных или превышении лимита возникает `ValueError`, при ошибке записи — `OSError`. Наличие TIFF и WebP определяется при сборке Rust. `cargo build --release --no-default-features` отключает оба кодека, `--features tiff` или `--features webp` включает выбранный. Лицензии новых компонентов поставляются в `mars_isp/CODEC_LICENSES.txt`.
+
+```python
+# Отдельные плоскости NV12 с отступами
+rgb = mars.decode_camera((y_plane, uv_plane), 1920, 1080, "nv12",
+                         strides=(2048, 2048), matrix="bt709", as_image=True)
+# Один кадр с двумя пикселями RGB565, красный и синий
+pair = mars.decode_camera(bytes([0, 248, 31, 0]), 2, 1, "rgb565", as_image=True)
+```
+
+Для `nv12` и `nv21` укажите Y и UV либо VU. Для `i420` (псевдоним `yuv420`) укажите Y, U, V, для `yv12` — Y, V, U. Для 4:2:0 обе размерности чётные. Для `yuyv` (псевдоним `yuy2`) и `uyvy` нужна чётная ширина. Шаг каждой строки в байтах задаётся через `strides`. В едином буфере следующая плоскость начинается после всех строк предыдущей, включая отступ последней. В раздельных буферах последний отступ можно опустить. Матрица `bt601` и ограниченный диапазон выбраны по умолчанию. Доступны `matrix="bt709"` и `full_range=True`.
+
+Для `rgb565` и `rgb565le` младший байт первый, для `rgb565be` — старший. Для `mjpeg` передайте один самостоятельный JPEG с заданными шириной и высотой. Разбор видеоконтейнеров отсутствует. Выход — RGB8 или BGR8 при `bgr=True`, с формой H×W×3. Задайте `as_image=True` для `Image`, иначе при наличии NumPy возвращается ndarray.
 
 <a id="raw-packing"></a>
 

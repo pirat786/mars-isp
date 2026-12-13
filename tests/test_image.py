@@ -11,6 +11,28 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_new_formats_without_numpy(self):
+        image = mars.Image.from_buffer(bytearray(range(90)), 6, 5, 3)
+        for fmt in ("ppm", "bmp", "webp", "png", "tiff", "bigtiff"):
+            data = mars.imencode(image, fmt)
+            self.assertEqual(mars.image_info(data)["format"], fmt)
+            self.assertEqual(mars.imdecode(data).buffer, image.buffer)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "stack.btf"
+            gray = mars.Image(7, 5, dtype="uint16")
+            gray[3, 5] = 55000
+            mars.imwrite(path, [image, gray], rows_per_strip=2)
+            self.assertTrue(mars.image_info(path)["has_next"])
+            self.assertEqual(mars.imread(path, page=1).buffer, gray.buffer)
+            self.assertEqual(mars.imdecode(mars.imencode(gray, "pgm")).buffer, gray.buffer)
+        for fmt in ("nv12", "nv21", "i420", "yv12"):
+            frame = mars.decode_camera(bytes([16,235,16,235,128,128]), 2, 2, fmt, as_image=True)
+            self.assertEqual(frame[0, 0, 0], 0)
+            self.assertEqual(frame[0, 1, 2], 255)
+        data = mars.imencode(image, "jpeg")
+        self.assertEqual(mars.decode_camera(data, 6, 5, "mjpeg", as_image=True).shape, image.shape)
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_malvar_horizontal_kernel(self):
         import random
         w, h = 65, 49

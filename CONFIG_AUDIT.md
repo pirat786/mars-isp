@@ -1,6 +1,6 @@
 # Настройки mars-isp
 
-Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 172 функции под 328 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
+Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 177 функций под 339 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
 
 ## Где менять параметры
 
@@ -220,7 +220,12 @@
 | `get_num_threads` | — |
 | `histogram`, `ops.histogram` | `src`, `strict=False` |
 | `hotpix_cfa`, `ops.hotpix_cfa` | `raw`, `sigma=6.0` |
-| `imread` | `path` |
+| `imread`, `io.imread` | `path`, `page=0`, `max_bytes=536870912` |
+| `imdecode`, `io.imdecode` | `data`, `page=0`, `max_bytes=536870912` |
+| `image_info`, `io.image_info` | `source`, `page=0`, `max_bytes=536870912` |
+| `imwrite`, `io.imwrite` | `path`, `frame`, `format=None`, `rows_per_strip=64`, параметры кодека |
+| `imencode`, `io.imencode` | `frame`, `format`, `rows_per_strip=64`, параметры кодека |
+| `decode_camera`, `io.decode_camera` | `data`, `width`, `height`, `format`, `strides=None`, `matrix="bt601"`, `full_range=False`, `bgr=False`, `as_image=None` |
 | `in_range`, `cv.in_range`, `ops.in_range` | `src`, `lower`, `upper`, `out=None`, `strict=False` |
 | `info` | — |
 | `integral`, `cv.integral`, `ops.integral` | `src`, `out=None`, `strict=False` |

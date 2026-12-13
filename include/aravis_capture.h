@@ -627,6 +627,41 @@ int mars_isp_match_template_v1(
 typedef void (*MarsIspImageDecodeVisitor)(
     const uint8_t *data, size_t len, size_t width, size_t height,
     size_t channels, size_t sample_bytes, void *context);
+/* Signature-based still image API. Zero means success, -1 invalid image, -2 output
+   limit exceeded, -3 disabled Cargo feature, -4 write error. Pages are zero-based. */
+enum MarsImageKind {
+    MARS_PNG = 1, MARS_JPEG = 2, MARS_TIFF = 3, MARS_BIGTIFF = 4,
+    MARS_WEBP = 5, MARS_PGM = 6, MARS_PPM = 7, MARS_BMP = 8
+};
+typedef struct {
+    const uint8_t *data;
+    uint32_t width, height, channels, sample_bytes;
+} MarsImagePage;
+/* info = format, width, height, channels, sample_bytes, has_next.
+   A NULL visitor requests only the header. Decoded pixels are valid during the callback. */
+int mars_isp_read_image_v1(
+    const uint8_t *data, size_t len, size_t page, size_t max_bytes, size_t info[6],
+    MarsIspImageDecodeVisitor visitor, void *context);
+/* For TIFF/BigTIFF, WebP, PGM/PPM and BMP. Pass an existing staging path
+   (UTF-8, NUL-terminated, truncated on open) or NULL to receive encoded bytes. */
+int mars_isp_write_image_v1(
+    const MarsImagePage *pages, size_t count, size_t format, uint32_t rows_per_strip,
+    const char *path, MarsIspJpegVisitor visitor, void *context);
+
+typedef struct {
+    const uint8_t *data;
+    size_t length, stride;
+} MarsCameraPlane;
+enum MarsCameraLayout {
+    MARS_NV12 = 0, MARS_NV21 = 1, MARS_I420 = 2, MARS_YV12 = 3, MARS_YUYV = 4,
+    MARS_UYVY = 5, MARS_RGB565_LE = 6, MARS_RGB565_BE = 7
+};
+/* flags: 1 full range, 2 BT.709, 4 BGR. Output covers width*height*3
+   disjoint writable bytes. For MJPEG use mars_isp_decode_jpeg_v1 per frame. */
+int mars_isp_camera_rgb_v1(
+    const MarsCameraPlane *planes, size_t count, uint8_t *dst, size_t width, size_t height,
+    uint32_t format, uint32_t flags);
+
 int mars_isp_decode_png_v1(
     const uint8_t *data, size_t len, MarsIspImageDecodeVisitor visitor, void *context);
 int mars_isp_decode_jpeg_v1(

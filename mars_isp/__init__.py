@@ -130,7 +130,7 @@ from mars_isp.ops import (
     unpack_mono10,
     unpack_raw,
 )
-from mars_isp.io import write_dng
+from mars_isp.io import write_dng, imwrite, imencode, imdecode, image_info, decode_camera
 from mars_isp.isp import (
     DEMOSAIC_METHODS,
     POST_STEPS,
@@ -160,7 +160,7 @@ __all__ = [
     "apply_linear_rgb", "rgb_to_xyz", "xyz_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "rgb_to_lab", "lab_to_rgb", "delta_e76",
     "where", "clip", "normalize", "diff", "cumsum", "bincount", "interp", "roll", "stack", "concatenate", "copy_contiguous",
     "sum", "mean", "var", "std", "count_nonzero", "argmin", "argmax", "median", "percentile", "quantile",
-    "Image", "imread",
+    "Image", "imread", "imwrite", "imencode", "imdecode", "image_info", "decode_camera",
     "__version__", "NativeUnavailableError", "set_num_threads", "get_num_threads", "simd_caps", "info",
     "available", "abi_version", "discover", "NativeBayerStream", "try_apply", "bayer8_stream_color",
     "black_level", "estimate_cfa_black", "demosaic", "unpack_mono10", "unpack_raw", "bayer_cells", "correct_defect_pixels",

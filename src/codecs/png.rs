@@ -1193,7 +1193,7 @@ pub(crate) fn decode_png_bytes(data: &[u8]) -> Option<(Vec<u8>, usize, usize, us
         let payload = &data[payload_start..payload_end];
         match ctype {
             b"IHDR" => {
-                if payload.len() != 13 {
+                if have_ihdr || pos != 8 || payload.len() != 13 {
                     return None;
                 }
                 w = u32::from_be_bytes(payload[0..4].try_into().ok()?) as usize;
