@@ -9,6 +9,8 @@ uint16 = _DType("uint16")
 float32 = _DType("float32")
 int32 = _DType("int32")
 uint32 = _DType("uint32")
+uint64 = _DType("uint64")
+float64 = _DType("float64")
 dtype = _DType
 
 
@@ -32,6 +34,8 @@ def storage(source):
 
 
 def empty(shape, dtype):
+    if not isinstance(shape, int) and dtype in (float64, uint64):
+        return _Buffer(shape, dtype)
     if isinstance(shape, int):
         return _Buffer((shape,), dtype)
     h, w, *tail = shape

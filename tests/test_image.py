@@ -11,6 +11,165 @@ import mars_isp as mars
 
 class ImageTests(unittest.TestCase):
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_camera_discovery_adapters(self):
+        from unittest.mock import patch
+        from mars_isp.capture import aravis, gentl
+
+        with patch.object(aravis, "_isp_function", return_value=None):
+            self.assertIsNone(mars.discover())
+        with (patch.object(gentl, "_EXTRA_CTI_DIRS", []),
+              patch.object(gentl, "_CTI_MEMO", ["producer.cti"]),
+              patch.object(gentl, "_LOG_FN", None)):
+            self.assertEqual(mars.discover_cti_files(), ["producer.cti"])
+            self.assertEqual(mars.prefer_usb_cti(["usb.cti"]), ["usb.cti"])
+            mars.register_cti_dirs("test-folder")
+            self.assertIsNone(gentl._CTI_MEMO)
+            mars.set_gentl_log_fn(print)
+            self.assertIs(gentl._LOG_FN, print)
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_packed_public_operations(self):
+        import random
+        rng = random.Random(42)
+        gray = mars.Image.from_buffer(bytearray(rng.randbytes(128*128)), 128, 128)
+        rgb = mars.merge_channels([gray]*3)
+        rgba = mars.merge_channels([gray]*4)
+        raw = mars.Image(128, 128, dtype="uint16")
+        mesh = mars.Image(2, 2, 4, "float32")
+        for i in range(16):
+            mesh.buffer.cast("B").cast("f")[i] = 1.
+        for name in ("autocontrast clahe dilate equalize erode flip focus_score frame_stats "
+                     "histogram laplacian median_blur minmax noise_sigma sobel "
+                     "threshold transpose").split():
+            with self.subTest(operation=name):
+                self.assertIsNotNone(getattr(mars, name)(gray))
+        for name, args in [
+            ("absdiff", (gray, gray)), ("add_weighted", (gray, .5, gray, .5)),
+            ("align_sad", (gray, gray)), ("bayer_cells", (raw, "RGGB")),
+            ("black_level", (raw, .01)), ("blend_feather", (rgb, rgb, 64)),
+            ("compress_strip_bgr", (rgb,)), ("defringe", (rgb.copy(),)),
+            ("denoise_chroma", (rgb.copy(),)), ("encode_png16_gray", (raw,)),
+            ("estimate_cfa_black", (raw,)), ("hotpix_cfa", (raw,)),
+            ("lsc_mesh", (raw, mesh)), ("mask_ring", (rgb.copy(), 64, 64)),
+            ("pad", (gray, (1, 1, 1, 1))), ("polar_unwrap", (gray, 64, 64, 10, 60)),
+            ("radial_shade", (rgb.copy(), 64, 64)), ("richardson_lucy", (gray, 1.)),
+            ("temporal_denoise_bgra", (rgba, rgba.copy())),
+        ]:
+            with self.subTest(operation=name):
+                self.assertIsNotNone(getattr(mars, name)(*args))
+        self.assertEqual(mars.median_mad(mesh, strict=True), (1., 0.))
+        blank = gray.copy()
+        mars.copy_masked(gray, gray, blank, strict=True)
+        self.assertEqual(blank.buffer, gray.buffer)
+        self.assertIn("resize", mars.available_steps()["direct"])
+        self.assertEqual(mars.apply_step(gray, "resize", width=16, height=16).shape, (16,16))
+        self.assertTrue(mars.available())
+        self.assertEqual(mars.abi_version(), mars.info()["abi_version"])
+        self.assertEqual(mars.simd_caps(), mars.info()["simd"])
+        self.assertTrue(mars.set_num_threads(0))
+        jpeg = mars.encode_jpeg(rgb)
+        self.assertEqual(mars.decode_jpeg(jpeg, as_image=True).shape, rgb.shape)
+        roi = mars.parse_stream_roi("0,0,1,1")
+        tagged = mars.embed_jpeg_roi_tag(jpeg, mars.flip_roi_norm(roi))
+        self.assertTrue(mars.extract_jpeg_roi_tag(tagged)[0])
+        src = mars.acquire_stream_plane((16,16), as_image=True)
+        cp = mars.copy_stream_plane(src)
+        self.assertEqual(src.buffer, cp.buffer)
+        mars.release_stream_plane(cp)
+        mars.release_stream_plane(src)
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_packed_stitch_exports(self):
+        import random
+        src = mars.Image.from_buffer(bytearray(random.Random(4).randbytes(192*192)), 192, 192)
+        a = mars.crop(src, 0, 0, 128, 128)
+        b = mars.crop(src, 64, 0, 128, 128)
+        c = mars.crop(src, 0, 64, 128, 128)
+        st = mars.stitch
+        self.assertEqual(st.flip_180(st.flip_180(a)).buffer, a.buffer)
+        self.assertEqual(st.align_sad(a,b,max_overlap_x=90)[:2], (64,0))
+        self.assertEqual(st.align_halves(a,c,max_overlap=90,max_drift_x=4)[:2], (64,0))
+        self.assertEqual(st.stitch_sad([a,b], max_overlap_x=90).shape, (128,192))
+        self.assertEqual(st.stitch_vertical_seam(a,c,64).shape, (192,128))
+        self.assertAlmostEqual(st.estimate_halves_tilt(a,c,64,0), 0., delta=.1)
+        self.assertEqual(st.equalize_seam_ramp(a,c).shape, a.shape)
+        self.assertEqual(len(st.align_horizontal_sectors(a,a,4,8)[0]), 4)
+        self.assertEqual(len(st.align_vertical_sectors(a,c,4,32,96)[0]), 4)
+        with tempfile.TemporaryDirectory() as folder:
+            for ext in ("raw", "png"):
+                write = getattr(st, "stitch_fixed_to_"+ext)
+                self.assertEqual(write([a,b], Path(folder)/("a."+ext), 64), (192,128,1))
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_preview_tables_without_numpy(self):
+        matrix = ((1,0,0), (0,1,0), (0,0,1))
+        src = mars.Image.from_buffer(bytearray(range(192)), 8, 8, 3)
+        dst = mars.Image(8, 8, 3)
+        self.assertTrue(mars.apply_preview(src, dst, matrix, (1,1,1)))
+        wb, tone = mars.preview_tables((1,1,1), as_image=True)
+        self.assertEqual(dst[0, 1, 2], tone[5])
+        self.assertTrue(mars.bayer8_stream_color(mars.Image(8, 8), "RGGB", dst, matrix, wb, tone))
+
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_packed_capture_and_stack(self):
+        from mars_isp.capture.stream import PlanePool, crop_roi
+        pool = PlanePool()
+        plane = pool.acquire((64, 64), "uint16", as_image=True)
+        stack = mars.RawStacker()
+        for value, expected in [(10, 10), (30, 20), (900, 30), (20, 25)]:
+            plane[8, 8] = value
+            stack.add(plane)
+            self.assertEqual(stack.result()[8, 8], expected)
+        copied = pool.copy(plane)
+        self.assertEqual(copied.buffer, plane.buffer)
+        pool.release(copied)
+        self.assertIs(pool.acquire(plane.shape, plane.dtype, as_image=True), copied)
+        self.assertEqual(crop_roi(plane, (0, 0, .5, .5), min_side=4).shape, (32, 32))
+        pipe = mars.IspPipeline(raw_only=True, raw_steps=())
+        rgb = next(pipe.run_stream([plane]))
+        panorama, shift = mars.stitch.stitch_halves(rgb, rgb, rotate_bottom_180=False,
+                                            offset=(32, 0), use_dp_seam=False)
+        self.assertEqual(shift, (32, 0))
+        self.assertEqual(panorama.shape, (96, 64, 3))
+
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_optics_and_raw_without_numpy(self):
+        raw = mars.Image(32, 32, dtype="uint16")
+        raw[8, 9] = 900
+        self.assertIn((8, 9), mars.build_defect_map(raw))
+        coords = mars.load_defect_map("8:9", as_image=True)
+        self.assertEqual(tuple(map(tuple, coords)), ((8,), (9,)))
+        corrected, _ = mars.correct_defect_pixels(raw, 1023, coords, keep_u16=True)
+        self.assertEqual(corrected[8, 9], 0)
+        self.assertEqual(mars.integral(raw, strict=True)[32, 32], 900)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "raw.dng"
+            mars.write_dng(str(out), raw)
+            self.assertTrue(out.read_bytes().endswith(raw.buffer.cast("B").tobytes()))
+        image = mars.Image(32, 32)
+        self.assertEqual(mars.match_template(image, mars.Image(3, 3), "sad").shape, (30, 30))
+        mx, my, *_ = mars.build_fisheye_undistort_maps(32, 32, 16, 16, 15, as_image=True)
+        self.assertEqual(mars.remap(image, mx, my).shape, (32, 32))
+        for fn in (mars.build_borehole_unwrap_maps, mars.build_borehole_wall_maps):
+            x, y, *_ = fn(16, 16, 4, 15, 12, out_width=16, out_height=7, as_image=True)
+            self.assertEqual(mars.remap(image, x, y).shape, (7, 16))
+
+
+    @unittest.skipUnless(mars.available(), "native library required")
+    def test_fused_without_numpy(self):
+        src = mars.Image.from_buffer(bytearray(range(24)), 4, 2, 3)
+        mask, hits = mars.threshold_count(src, 20)
+        self.assertEqual((hits, mask[1, 3, 0]), (3, 255))
+        self.assertEqual(mars.black_gain(src, 3, 2)[1, 3, 2], 40)
+        out = mars.resize_normalize(src, 4, 2, swap_rb=True)
+        self.assertAlmostEqual(out[0, 0, 0], 2/255)
+        maps = mars.compose_maps(2, 2, [("crop", 1, 0)], as_image=True)
+        self.assertEqual(mars.remap(src, *maps)[0, 0, 0], 3)
+
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_stream_without_numpy(self):
         image = mars.Image.from_buffer(bytearray(range(90)), 6, 5, 3)
         with tempfile.TemporaryDirectory() as folder:
@@ -422,4 +581,23 @@ if __name__ == "__main__":
         raise RuntimeError("The installed wheel must include the native library")
     if importlib.util.find_spec("numpy") or importlib.util.find_spec("PIL"):
         raise RuntimeError("Run this standalone check without NumPy and Pillow")
-    unittest.main()
+    # Count actual public function entries, collapsing aliases in the config catalog.
+    import inspect
+    from mars_isp.config import Config, _operation
+    public = {inspect.unwrap(_operation(k)).__code__: k for k in Config.operations()}
+    seen = set()
+
+    def record(frame, event, arg):
+        if event == "call" and frame.f_code in public:
+            seen.add(frame.f_code)
+
+    sys.setprofile(record)
+    try:
+        run = unittest.main(exit=False)
+    finally:
+        sys.setprofile(None)
+    missing = sorted(public[code] for code in public.keys()-seen)
+    print(f"Exercised {len(seen)}/{len(public)} public functions without NumPy or Pillow")
+    if missing:
+        print("Missing calls:", missing)
+    sys.exit(int(not run.result.wasSuccessful() or bool(missing)))

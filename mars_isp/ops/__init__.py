@@ -112,7 +112,10 @@ from mars_isp.ops.geo import (
     transpose,
 )
 
+from mars_isp.ops.fused import black_gain, threshold_count, resize_normalize, compose_maps
+
 __all__ = [
+    "black_gain", "threshold_count", "resize_normalize", "compose_maps",
     "mse", "psnr", "ssim", "seam_metrics",
     "temperature_profile", "correct_chromatic", "fit_ccm", "merge_hdr",
     "exposure_fusion", "temporal_raw", "local_tone_map",

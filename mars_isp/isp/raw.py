@@ -4,6 +4,9 @@ from __future__ import annotations
 import ctypes
 import os
 
+from mars_isp.image import Image
+from mars_isp._buffers import storage
+
 from mars_isp._ffi import _C_FLOAT, _C_PTR, _C_SIZE, _isp_function
 
 
@@ -18,12 +21,16 @@ class RawStacker:
         self.dtype = None
 
     def add(self, plane) -> None:
-        import numpy as np
-
-        p = np.asarray(plane)
+        packed = isinstance(plane, Image)
+        if self.n and packed != isinstance(self._sum, Image):
+            raise ValueError("use one storage type per stack")
+        if packed and (plane.ndim != 2 or plane.dtype != "uint16"):
+            raise ValueError("expected a uint16 Bayer Image")
+        np = storage(plane)
+        p = plane if packed else np.asarray(plane)
         if self._sum is None:
             self.dtype = p.dtype
-            self._sum = p.astype(np.float32)
+            self._sum = np.require(p, dtype=np.float32) if packed else p.astype(np.float32)
             self._min = p.copy()
             self._max = p.copy()
         else:
@@ -43,6 +50,8 @@ class RawStacker:
                     if fn(pc.ctypes.data, self._sum.ctypes.data, self._min.ctypes.data, self._max.ctypes.data, int(pc.size)) == 0:
                         self.n += 1
                         return
+            if packed:
+                raise RuntimeError('native stack accumulation failed')
             self._sum += p
             np.minimum(self._min, p, out=self._min)
             np.maximum(self._max, p, out=self._max)
@@ -50,10 +59,16 @@ class RawStacker:
 
     def result(self):
         """Return float32 plane in sensor DN, or ``None`` if empty."""
-        import numpy as np
-
         if self.n == 0:
             return None
+        if isinstance(self._sum, Image):
+            out = Image(self._sum.width, self._sum.height, dtype="float32")
+            fn = _isp_function("mars_isp_stack_finish_u16_v1", (_C_PTR, _C_PTR, _C_PTR, _C_PTR, _C_SIZE, _C_SIZE))
+            if fn is None or fn(self._sum.ctypes.data, self._min.ctypes.data, self._max.ctypes.data,
+                                out.ctypes.data, out.size, self.n):
+                raise RuntimeError("native stack finalization failed")
+            return out
+        import numpy as np
         if self.n < 3:
             return self._sum / float(self.n)
         out = self._sum.astype(np.float32, copy=True)
@@ -63,22 +78,27 @@ class RawStacker:
         return out
 
 
-def load_defect_map(path: str, log=None):
+def load_defect_map(path: str, log=None, *, as_image=None):
     """Load ``(ys, xs)`` defect coordinates from a ``.npy`` file or ``'y:x,y:x'`` string."""
-    import numpy as np
+    from mars_isp._buffers import default_storage
 
     if not path:
         return None
     if not os.path.isfile(path):
         try:
             pairs = [p.split(":") for p in path.split(",") if ":" in p]
-            arr = np.array([[int(y), int(x)] for y, x in pairs], dtype=np.intp)
+            values = [(int(y), int(x)) for y, x in pairs]
+            np = default_storage(as_image)
+            if not hasattr(np, "intp"):
+                return tuple(zip(*values)) if values else None
+            arr = np.array(values, dtype=np.intp)
         except ValueError:
             if log is not None:
                 log(f"dpc: invalid defect map string: {path[:60]}")
             return None
         return (arr[:, 0], arr[:, 1]) if len(arr) else None
     try:
+        import numpy as np
         arr = np.load(path)
         if arr.ndim != 2 or arr.shape[1] != 2 or not len(arr):
             return None
@@ -97,10 +117,12 @@ def build_defect_map(
     sigma: float = 8.0,
     ref_white_level: float = 1023.0,
 ):
-    """Build an ``N x 2`` ``(y, x)`` int32 hot-pixel coordinate map from a dark frame."""
-    import numpy as np
-
-    arr = np.asarray(dark_plane)
+    """Build an ``N x 2`` ``(y, x)`` hot-pixel coordinates, as pairs for Image or an int32 array for NumPy."""
+    packed = isinstance(dark_plane, Image)
+    if packed and (dark_plane.ndim != 2 or dark_plane.dtype != "uint16"):
+        raise ValueError("expected a uint16 dark frame")
+    np = storage(dark_plane)
+    arr = dark_plane if packed else np.asarray(dark_plane)
     scale = float(white_level) / max(float(ref_white_level), 1.0)
     if arr.size == 0:
         return np.empty((0, 2), dtype=np.int32)
@@ -123,6 +145,8 @@ def build_defect_map(
             ) == 0:
                 n_found = int(cnt.value)
                 if n_found <= cap:
+                    if packed:
+                        return list(zip(ys_buf.buffer[:n_found], xs_buf.buffer[:n_found]))
                     return np.stack([ys_buf[:n_found], xs_buf[:n_found]], axis=1)
                 ys_buf = np.empty(n_found, dtype=np.int32)
                 xs_buf = np.empty(n_found, dtype=np.int32)
@@ -131,7 +155,11 @@ def build_defect_map(
                     float(sigma), float(min_dn_10bit), ys_buf.ctypes.data, xs_buf.ctypes.data,
                     n_found, ctypes.byref(cnt),
                 ) == 0:
+                    if packed:
+                        return list(zip(ys_buf.buffer, xs_buf.buffer))
                     return np.stack([ys_buf, xs_buf], axis=1)
+    if packed:
+        raise RuntimeError("native defect map unavailable")
     if np.issubdtype(arr.dtype, np.unsignedinteger) and arr.dtype.itemsize <= 2:
         hist = np.bincount(arr.ravel())
         n = int(arr.size)

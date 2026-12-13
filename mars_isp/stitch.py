@@ -811,6 +811,17 @@ def flip_180(arr: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
     return out
 
 
+def _half_resolution(frame):
+    if isinstance(frame, Image):
+        from mars_isp.ops import compose_maps, merge_channels, remap, split_channels
+        if frame.channels == 4:
+            return merge_channels([_half_resolution(ch) for ch in split_channels(frame, strict=True)], strict=True)
+        h, w = frame.shape[:2]
+        maps = compose_maps((w+1)//2, (h+1)//2, [("matrix", (2,0,0, 0,2,0, 0,0,1))], as_image=True)
+        return remap(frame, *maps, interpolation="nearest")
+    return storage(frame).ascontiguousarray(frame[::2, ::2])
+
+
 def align_halves(
     top: npt.NDArray[np.uint8],
     bottom: npt.NDArray[np.uint8],
@@ -821,9 +832,8 @@ def align_halves(
     max_drift_x: int = 120,
 ) -> tuple[int, int, float]:
     """Two-stage coarse-to-fine vertical ZMSAD alignment returning ``(dy, dx, confidence)``."""
-    import numpy as np
-    top_arr = np.ascontiguousarray(top, dtype=np.uint8)
-    bot_arr = np.ascontiguousarray(bottom, dtype=np.uint8)
+    from mars_isp.ops.geo import crop
+    (top_arr, bot_arr), _ = _prepare_frames([top, bottom])
     if rotate_bottom_180:
         bot_arr = flip_180(bot_arr)
 
@@ -831,8 +841,8 @@ def align_halves(
     min_ov = min(int(min_overlap), max(8, max_ov // 2))
 
     if max(top_arr.shape[0], top_arr.shape[1]) > 900 and max_ov - min_ov > 40:
-        t_ds = np.ascontiguousarray(top_arr[::2, ::2])
-        b_ds = np.ascontiguousarray(bot_arr[::2, ::2])
+        t_ds = _half_resolution(top_arr)
+        b_ds = _half_resolution(bot_arr)
         dx_2, dy_2, _ = align_sad(
             t_ds,
             b_ds,
@@ -853,8 +863,8 @@ def align_halves(
             x0_b = max(0, -dx_est)
             cw = min(top_arr.shape[1] - x0_t, bot_arr.shape[1] - x0_b)
             if cw >= 64:
-                t_win = np.ascontiguousarray(top_arr[:, x0_t:x0_t + cw])
-                b_win = np.ascontiguousarray(bot_arr[:, x0_b:x0_b + cw])
+                t_win = crop(top_arr, x0_t, 0, cw, top_arr.shape[0], strict=True)
+                b_win = crop(bot_arr, x0_b, 0, cw, bot_arr.shape[0], strict=True)
                 r_dx, r_dy, r_conf = align_sad(
                     t_win,
                     b_win,
@@ -967,9 +977,8 @@ def stitch_halves_with_report(
     feather_radius: int = 2,
 ) -> tuple[npt.NDArray[np.uint8], dict[str, Any]]:
     """Align and stitch two core halves, returning ``(stitched, report)`` with ``dy, dx, confidence, tilt_deg, method``."""
-    import numpy as np
-    top_arr = np.ascontiguousarray(top, dtype=np.uint8)
-    bot_arr = np.ascontiguousarray(bottom, dtype=np.uint8)
+    from mars_isp.ops.geo import crop
+    (top_arr, bot_arr), _ = _prepare_frames([top, bottom])
     if rotate_bottom_180:
         bot_arr = flip_180(bot_arr)
 
@@ -1011,8 +1020,8 @@ def stitch_halves_with_report(
         x0_bot = max(0, -dx)
         common_w = min(top_arr.shape[1] - x0_top, bot_arr.shape[1] - x0_bot)
         if common_w > 0:
-            top_arr = np.ascontiguousarray(top_arr[:, x0_top:x0_top + common_w])
-            bot_arr = np.ascontiguousarray(bot_arr[:, x0_bot:x0_bot + common_w])
+            top_arr = crop(top_arr, x0_top, 0, common_w, top_arr.shape[0], strict=True)
+            bot_arr = crop(bot_arr, x0_bot, 0, common_w, bot_arr.shape[0], strict=True)
             dx = 0
 
     actual_overlap = top_arr.shape[0] - dy
@@ -1027,7 +1036,7 @@ def stitch_halves_with_report(
         if actual_overlap > dp_band:
             trim_top = actual_overlap - dp_band
             if trim_top < bot_arr.shape[0] - 16:
-                bot_arr = np.ascontiguousarray(bot_arr[trim_top:, :])
+                bot_arr = crop(bot_arr, 0, trim_top, bot_arr.shape[1], bot_arr.shape[0]-trim_top, strict=True)
                 dy = top_arr.shape[0] - dp_band
         out = stitch_vertical_seam(
             top_arr,
@@ -1051,8 +1060,8 @@ def stitch_halves_with_report(
                 band = min(seam_overlap + 40, top_arr.shape[0], bot_arr.shape[0] - trim_top)
                 if band >= 48 and top_arr.shape[1] >= 64:
                     pad = min(20, trim_top)
-                    s_top = np.ascontiguousarray(top_arr[top_arr.shape[0] - band:, :])
-                    s_bot = np.ascontiguousarray(bot_arr[trim_top - pad:trim_top - pad + band + pad, :])
+                    s_top = crop(top_arr, 0, top_arr.shape[0]-band, top_arr.shape[1], band, strict=True)
+                    s_bot = crop(bot_arr, 0, trim_top-pad, bot_arr.shape[1], band+pad, strict=True)
                     _, ldy, _ = align_sad(
                         s_top,
                         s_bot,
@@ -1066,7 +1075,7 @@ def stitch_halves_with_report(
                     )
                     shift_y = ldy - pad
                     trim_top = max(0, min(bot_arr.shape[0] - 16, trim_top - shift_y))
-            bot_arr = np.ascontiguousarray(bot_arr[trim_top:, :])
+            bot_arr = crop(bot_arr, 0, trim_top, bot_arr.shape[1], bot_arr.shape[0]-trim_top, strict=True)
             dy = top_arr.shape[0] - (actual_overlap - trim_top)
 
     out = stitch_fixed(

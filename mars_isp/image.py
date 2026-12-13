@@ -9,7 +9,7 @@ import sys
 from functools import lru_cache
 from typing import NamedTuple
 
-_FORMATS = {"uint8": "B", "uint16": "H", "float32": "f", "uint32": "I", "int32": "i", "uint64": "Q"}
+_FORMATS = {"uint8": "B", "uint16": "H", "float32": "f", "uint32": "I", "int32": "i", "uint64": "Q", "float64": "d", "int16": "h"}
 
 
 class _DType(str):
@@ -49,7 +49,7 @@ class _Buffer:
         if data is None:
             data = bytearray(n)
         view = memoryview(data)
-        if view.format.lstrip("@=<>!") not in ("B", "b", "c", "H", "f", "I", "i", "Q"):
+        if view.format.lstrip("@=<>!") not in ("B", "b", "c", "H", "f", "I", "i", "Q", "d", "h"):
             raise ValueError("Expected a numeric pixel buffer")
         if view.itemsize > 1:
             order = view.format[0]

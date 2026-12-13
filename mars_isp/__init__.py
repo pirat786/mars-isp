@@ -152,7 +152,10 @@ from mars_isp import capture, cv, io, isp, ops, stitch
 
 from mars_isp.config import Config
 
+from mars_isp.ops.fused import black_gain, threshold_count, resize_normalize, compose_maps
+
 __all__ = [
+    "black_gain", "threshold_count", "resize_normalize", "compose_maps",
     "Config",
     "mse", "psnr", "ssim", "seam_metrics",
     "temperature_profile", "correct_chromatic", "fit_ccm", "merge_hdr",

@@ -268,7 +268,7 @@ def integral(
     strict: bool = False,
 ) -> np.ndarray | None:
     """Compute ``(H + 1, W + 1)`` integral image (``uint64`` for integers, ``float64`` for float32)."""
-    import numpy as np
+    buffers = storage(src)
 
     fn = _isp_function("mars_isp_integral_v1", (_C_PTR, _C_PTR, _C_SIZE, _C_SIZE, _C_SIZE))
     if fn is None:
@@ -281,7 +281,7 @@ def integral(
             raise ValueError("Expected 2D uint8/uint16/float32 grayscale array")
         return None
     s, sw, sh, _ = parsed
-    out_dt = np.float64 if s.dtype == np.float32 else np.uint64
+    out_dt = buffers.float64 if s.dtype == buffers.float32 else buffers.uint64
     out_buf = _alloc_out_buf(out, (sh + 1, sw + 1), out_dt, s)
     rc = fn(s.ctypes.data, out_buf.ctypes.data, sw, sh, int(s.itemsize))
     if rc != 0:

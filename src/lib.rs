@@ -34,6 +34,8 @@ mod post;
 #[cfg(not(target_os = "android"))]
 mod geometry;
 #[cfg(not(target_os = "android"))]
+mod fused;
+#[cfg(not(target_os = "android"))]
 mod stitch;
 #[cfg(not(target_os = "android"))]
 pub use geometry::{

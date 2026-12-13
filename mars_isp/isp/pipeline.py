@@ -415,6 +415,34 @@ class IspPipeline:
         parts.extend(self.post_steps)
         return " -> ".join(parts)
 
+    def run_stream(self, frames, pattern: str = "RGGB", white_level: float = 1023.0, *,
+                   maps=None, normalize=None, workspace: IspWorkspace | None = None):
+        """Lazily process one Bayer frame per request, then remap and/or normalize.
+
+        A workspace may reuse the previous output on the next iteration.
+        Copy results before retaining them when using a workspace. The caller
+        owns the input iterator, its camera leases and any supplied maps.
+        """
+        from mars_isp.ops import remap, resize_normalize
+
+        if maps is not None:
+            mx, my = maps
+            if mx.ndim != 2 or mx.shape != my.shape:
+                raise ValueError("expected two matching coordinate planes")
+        if normalize is not None:
+            options = dict(normalize)
+            if "width" not in options or "height" not in options:
+                raise ValueError("normalization requires width and height")
+        for raw in frames:
+            rgb = self.run(raw, pattern, white_level, workspace=workspace)
+            if maps is not None:
+                rgb = remap(rgb, mx, my)
+                if rgb is None:
+                    raise ValueError("unable to remap ISP output")
+            if normalize is not None:
+                rgb = resize_normalize(rgb, **options)
+            yield rgb
+
     def memory_plan(self, raw, white_level=1023.0, *, workspace=None):
         """Estimate live ISP image buffers, excluding caller inputs and external hooks."""
         return memory_plan(self, raw, float(white_level), workspace is not None)

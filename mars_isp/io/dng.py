@@ -69,16 +69,30 @@ def write_dng(
     orientation: int = 1,
 ) -> None:
     """Write an uncompressed 16-bit Bayer CFA DNG file."""
-    import numpy as np
+    from mars_isp.image import Image
 
-    arr = np.asarray(plane)
-    if arr.ndim != 2:
-        raise ValueError("DNG requires a 2D Bayer plane")
-    if arr.dtype != np.uint16:
-        arr = np.clip(arr, 0, 65535).astype(np.uint16)
-    arr = np.ascontiguousarray(arr)
-    height, width = int(arr.shape[0]), int(arr.shape[1])
-    payload = memoryview(arr) if sys.byteorder == "little" else arr.tobytes(order="C")
+    if isinstance(plane, Image):
+        if plane.ndim != 2 or plane.dtype != "uint16":
+            raise ValueError("DNG expects a uint16 Bayer Image")
+        arr = plane
+        payload = arr.buffer
+    else:
+        import numpy as np
+
+        arr = np.asarray(plane)
+        if arr.ndim != 2:
+            raise ValueError("DNG requires a 2D Bayer plane")
+        if arr.dtype != np.uint16:
+            arr = np.clip(arr, 0, 65535).astype(np.uint16)
+        arr = np.ascontiguousarray(arr)
+        payload = memoryview(arr)
+    if sys.byteorder != "little":
+        from array import array
+        little = array("H")
+        little.frombytes(payload.cast("B"))
+        little.byteswap()
+        payload = memoryview(little)
+    height, width = map(int, arr.shape)
     payload_len = int(arr.nbytes)
     cfa = _CFA.get(str(kind).lower(), _CFA["rggb"])
     model = _ascii(camera_model)

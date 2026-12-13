@@ -1,6 +1,6 @@
 # Настройки mars-isp
 
-Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 178 функций под 340 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
+Инвентаризация экспортов `mars_isp`, `ops`, `cv`, `isp`, `stitch` и `io`. В таблице ниже 182 функции под 348 именами. Повторные экспорты объединены по объекту функции. Проверить текущий состав можно через `mars.Config.operations()`. Метод возвращает имена и полные сигнатуры.
 
 ## Где менять параметры
 
@@ -145,7 +145,7 @@
 | --- | --- |
 | `abi_version`, `ops.abi_version` | — |
 | `absdiff`, `ops.absdiff` | `a`, `b`, `out=None`, `strict=False` |
-| `acquire_stream_plane` | `shape` |
+| `acquire_stream_plane` | `shape`, `as_image=None` |
 | `add_weighted`, `ops.add_weighted` | `a`, `alpha`, `b`, `beta`, `gamma=0.0`, `out=None`, `strict=False` |
 | `align_sad`, `ops.align_sad` | `a`, `b`, `min_overlap_x=16`, `max_overlap_x=256`, `max_dy=8`, `stride_step=2` |
 | `apply_linear_rgb`, `ops.apply_linear_rgb` | `src`, `gains=(1, 1, 1)`, `matrix=(1, 0, 0, 0, 1, 0, 0, 0, 1)`, `exposure=1.0`, `white_level=None`, `highlight_threshold=0.7`, `use_ccm=True`, `out=None` |
@@ -161,12 +161,16 @@
 | `bayer8_stream_color`, `ops.bayer8_stream_color` | `bayer`, `pattern`, `dst`, `matrix`, `wb`, `tone`, `hflip=False`, `vflip=False` |
 | `bayer_cells`, `ops.bayer_cells` | `raw`, `pattern`, `cell_step=1`, `out=None` |
 | `bincount`, `ops.bincount` | `src`, `minlength=0` |
+| `black_gain`, `ops.black_gain` | `src`, `black=0.0`, `gain=1.0`, `out=None` |
+| `compose_maps`, `ops.compose_maps` | `width`, `height`, `steps`, `as_image=None` |
+| `resize_normalize`, `ops.resize_normalize` | `src`, `width`, `height`, `swap_rb=False`, `scale=None`, `bias=0.0`, `out=None` |
+| `threshold_count`, `ops.threshold_count` | `src`, `thresh`, `maxval=None`, `out=None` |
 | `black_level`, `ops.black_level` | `raw`, `black_pct`, `white_level=1023.0` |
 | `blend_feather`, `ops.blend_feather` | `left`, `right`, `dx`, `dy=0`, `cosine=True`, `out=None` |
-| `build_borehole_unwrap_maps`, `isp.build_borehole_unwrap_maps` | `cx`, `cy`, `rho_inner`, `rho_outer`, `rho_wall=None`, `out_width=None`, `out_height=None`, `gamma_step_deg=None` |
-| `build_borehole_wall_maps`, `isp.build_borehole_wall_maps` | `cx`, `cy`, `rho_inner`, `rho_outer`, `rho_wall`, `projection='equisolid'`, `fov_deg=180.0`, `out_width=None`, `out_height=None`, `min_rho_ratio=0.3`, `max_theta_deg=89.0`, `z_step=1.0` |
+| `build_borehole_unwrap_maps`, `isp.build_borehole_unwrap_maps` | `cx`, `cy`, `rho_inner`, `rho_outer`, `rho_wall=None`, `out_width=None`, `out_height=None`, `gamma_step_deg=None`, `as_image=None` |
+| `build_borehole_wall_maps`, `isp.build_borehole_wall_maps` | `cx`, `cy`, `rho_inner`, `rho_outer`, `rho_wall`, `projection='equisolid'`, `fov_deg=180.0`, `out_width=None`, `out_height=None`, `min_rho_ratio=0.3`, `max_theta_deg=89.0`, `z_step=1.0`, `as_image=None` |
 | `build_defect_map`, `isp.build_defect_map` | `dark_plane`, `white_level=1023.0`, `min_dn_10bit=6.0`, `sigma=8.0`, `ref_white_level=1023.0` |
-| `build_fisheye_undistort_maps`, `isp.build_fisheye_undistort_maps` | `h`, `w`, `cx`, `cy`, `radius`, `projection='linear'`, `fov=360.0`, `theta_min_deg=0.0`, `out_w=None`, `out_h=None`, `x0=0`, `x1=None`, `y0=0`, `y1=None`, `with_delta=False` |
+| `build_fisheye_undistort_maps`, `isp.build_fisheye_undistort_maps` | `h`, `w`, `cx`, `cy`, `radius`, `projection='linear'`, `fov=360.0`, `theta_min_deg=0.0`, `out_w=None`, `out_h=None`, `x0=0`, `x1=None`, `y0=0`, `y1=None`, `with_delta=False`, `as_image=None` |
 | `clahe`, `cv.clahe`, `ops.clahe` | `src`, `clip_limit=2.0`, `tile_grid=(8, 8)`, `out=None`, `strict=False` |
 | `clip`, `ops.clip` | `src`, `lo`, `hi`, `out=None` |
 | `compress_strip_bgr`, `ops.compress_strip_bgr`, `io.compress_strip_bgr` | `bgr`, `adler_in=1`, `level=1` |
@@ -233,7 +237,7 @@
 | `invert`, `ops.invert` | `src`, `out=None`, `strict=False` |
 | `lab_to_rgb`, `ops.lab_to_rgb` | `src`, `dtype='float32'`, `out=None` |
 | `laplacian`, `cv.laplacian`, `ops.laplacian` | `src`, `out=None`, `strict=False` |
-| `load_defect_map`, `isp.load_defect_map` | `path`, `log=None` |
+| `load_defect_map`, `isp.load_defect_map` | `path`, `log=None`, `as_image=None` |
 | `lsc_mesh`, `ops.lsc_mesh` | `buf`, `mesh` |
 | `mask_ring`, `ops.mask_ring` | `rgb`, `cx`, `cy`, `core_mask=0.0`, `rim_mask=0.0` |
 | `match_template`, `cv.match_template`, `ops.match_template` | `image`, `template`, `method='zncc'`, `out=None`, `strict=False` |
@@ -254,7 +258,7 @@
 | `phase_correlate`, `cv.phase_correlate`, `ops.phase_correlate` | `reference`, `moving`, `window=False` |
 | `polar_unwrap`, `ops.polar_unwrap` | `src`, `cx`, `cy`, `r_inner`, `r_outer`, `out_w=None`, `out_h=None`, `start_angle_deg=0.0`, `sweep_deg=360.0`, `interpolation='bilinear'`, `border_value=0`, `out=None` |
 | `prefer_usb_cti` | `paths` |
-| `preview_tables`, `ops.preview_tables` | `gains`, `lift=1.0`, `gamma=1.0`, `curve=None` |
+| `preview_tables`, `ops.preview_tables` | `gains`, `lift=1.0`, `gamma=1.0`, `curve=None`, `as_image=None` |
 | `psnr`, `ops.psnr` | `left`, `right`, `data_range=None` |
 | `quantile`, `ops.quantile` | `src`, `q`, `**options` |
 | `radial_shade`, `ops.radial_shade` | `rgb`, `cx`, `cy`, `edge=0.3`, `start=1300.0`, `slope=170.0`, `ref_r=1895.0`, `boost=5.0` |
@@ -331,7 +335,7 @@
 | `Config` | `active`, `align`, `as_dict`, `call`, `close_panorama`, `configure`, `enable_step`, `for_camera`, `frame_quality`, `from_dict`, `load`, `memory_plan`, `operations`, `phase_correlate`, `pipeline`, `ranges`, `remember_camera`, `reset`, `run`, `save`, `set_bit_depth`, `stitch_frames`, `to_dict`, `update`, `validate` |
 | `Image` | `argmax`, `argmin`, `bincount`, `clip`, `copy`, `count_nonzero`, `cumsum`, `diff`, `from_buffer`, `gamma`, `interp`, `mean`, `median`, `normalize`, `percentile`, `quantile`, `resize`, `roll`, `save`, `statistics`, `std`, `sum`, `var` |
 | `NativeBayerStream` | `open`, `read_into`, `verify` |
-| `IspPipeline` | `describe`, `fisheye`, `from_dict`, `memory_plan`, `run`, `standard`, `to_dict` |
+| `IspPipeline` | `describe`, `fisheye`, `from_dict`, `memory_plan`, `run`, `run_stream`, `standard`, `to_dict` |
 | `IspWorkspace` | `get_demosaic`, `get_out`, `get_post`, `get_raw` |
 | `AravisBackend` | `BufferStatus`, `Camera`, `get_device_id`, `get_n_devices`, `update_device_list` |
 | `AravisCamera` | `apply_capture_controls`, `apply_normalized_roi`, `close`, `configure_software_trigger`, `create_capture_stream`, `execute_command`, `get_boolean`, `get_device`, `get_float`, `get_height`, `get_height_bounds`, `get_integer`, `get_integer_increment`, `get_region`, `get_sensor_size`, `get_string`, `get_width`, `get_width_bounds`, `new`, `pick_capture_format`, `set_binning`, `set_boolean`, `set_float`, `set_integer`, `set_region`, `set_string`, `software_trigger`, `start_acquisition`, `stop_acquisition` |

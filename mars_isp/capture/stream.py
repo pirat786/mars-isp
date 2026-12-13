@@ -37,7 +37,7 @@ def crop_roi_with_norm(
     roi: tuple[float, float, float, float],
     min_side: int = 128,
 ) -> tuple[object, tuple[float, float, float, float]]:
-    """Crop a Bayer/RGB frame using even-aligned bounds (preserving CFA phase) and return ``(view, actual_norm)``."""
+    """Crop a Bayer/RGB frame using even-aligned bounds (preserving CFA phase) and return a view or packed Image copy and the actual ROI."""
     h, w = frame.shape[:2]
     x0, y0, x1, y1 = roi
     cw = max(min(int(round((x1 - x0) * w)) & ~1, w & ~1), min(min_side, w & ~1))
@@ -45,6 +45,10 @@ def crop_roi_with_norm(
     cx0 = min(max(int(round(x0 * w)) & ~1, 0), (w - cw) & ~1)
     cy0 = min(max(int(round(y0 * h)) & ~1, 0), (h - ch) & ~1)
     actual = (cx0 / w, cy0 / h, (cx0 + cw) / w, (cy0 + ch) / h)
+    from mars_isp.image import Image
+    if isinstance(frame, Image):
+        from mars_isp.ops.geo import crop
+        return crop(frame, cx0, cy0, cw, ch, strict=True), actual
     return frame[cy0:cy0 + ch, cx0:cx0 + cw], actual
 
 
@@ -120,21 +124,26 @@ class PlanePool:
         self._pool: list = []
         self._lock = threading.Lock()
 
-    def acquire(self, shape: tuple[int, ...], dtype="uint8"):
-        import numpy as np
+    def acquire(self, shape: tuple[int, ...], dtype="uint8", *, as_image=None):
+        from mars_isp._buffers import default_storage, storage
+        np = default_storage(as_image)
 
         dt = np.dtype(dtype)
         with self._lock:
             for i, cand in enumerate(self._pool):
-                if cand.shape == shape and cand.dtype == dt:
+                if cand.shape == shape and storage(cand) is np and cand.dtype == dt:
                     return self._pool.pop(i)
         return np.empty(shape, dtype=dt)
 
     def copy(self, plane):
-        import numpy as np
-
-        buf = self.acquire(tuple(plane.shape), dtype=plane.dtype)
-        np.copyto(buf, plane)
+        from mars_isp.image import Image
+        packed = isinstance(plane, Image)
+        buf = self.acquire(tuple(plane.shape), dtype=plane.dtype, as_image=packed)
+        if packed:
+            buf.buffer.cast("B")[:] = plane.buffer.cast("B")
+        else:
+            import numpy as np
+            np.copyto(buf, plane)
         return buf
 
     def release(self, plane) -> None:
@@ -148,9 +157,9 @@ class PlanePool:
 _DEFAULT_POOL = PlanePool()
 
 
-def acquire_stream_plane(shape: tuple[int, int]):
+def acquire_stream_plane(shape: tuple[int, int], *, as_image=None):
     """Acquire a 2D uint8 Bayer plane from the default pool."""
-    return _DEFAULT_POOL.acquire(shape)
+    return _DEFAULT_POOL.acquire(shape, as_image=as_image)
 
 
 def copy_stream_plane(plane):

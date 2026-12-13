@@ -1,5 +1,7 @@
 //! Geometry, polar unwrap, resize, and strip stitching (align + feather blend).
 
+mod compose;
+
 pub(super) use crate::SampleConvert as GeoSample;
 
 #[inline(always)]

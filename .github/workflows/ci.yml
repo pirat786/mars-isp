@@ -30,6 +30,11 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir dist-win .
           $whl = (Get-ChildItem dist-win\*.whl)[0].FullName
           python -m wheel tags --platform-tag win_amd64 --remove $whl
+      - name: Compare release kernels on synthetic images
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python -m pip install scipy scikit-image opencv-python-headless
+          python tests/bench_roadmap.py --build-command "cargo build --locked --release" --json dist-win/bench-windows.json
       - name: Test Windows wheel without NumPy or Pillow
         run: |
           python -m venv clean
@@ -61,6 +66,13 @@ jobs:
         env:
           MARS_ISP_LIBRARY: ${{ github.workspace }}/target/release/libcall_camera_isp.so
         run: python -m pytest tests -q
+      - name: Compare release kernels on synthetic images
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MARS_ISP_LIBRARY: ${{ github.workspace }}/target/release/libcall_camera_isp.so
+        run: |
+          python -m pip install scipy scikit-image opencv-python-headless
+          python tests/bench_roadmap.py --build-command "cargo build --locked --release" --json bench-linux.json
       - name: Build Linux ARM64 (.so for Raspberry Pi)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -69,6 +81,7 @@ jobs:
         run: |
           rm -f mars_isp/*.dll mars_isp/*.so mars_isp/*.dylib
           mkdir -p dist-x86_64 dist-aarch64
+          if [ -f bench-linux.json ]; then cp bench-linux.json dist-x86_64/; fi
 
           cp target/release/libcall_camera_isp.so mars_isp/libcall_camera_isp.so
           rm -rf build

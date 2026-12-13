@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import ctypes
+import math
 from functools import lru_cache
 import sys
 import threading
 from typing import TYPE_CHECKING, Any
 
 from mars_isp._buffers import storage, default_storage
-from mars_isp.image import Image
+from mars_isp.image import Image, _Buffer
 from mars_isp._ffi import (
     _filter_args,
     _run_strip_filter,
@@ -386,9 +387,29 @@ def _srgb_curve(gamma: float, shoulder: float = 0.0):
     return srgb_lut(255.0, gamma=gamma, shoulder=shoulder, out16=False)
 
 
-def preview_tables(gains: Any, *, lift: float = 1.0, gamma: float = 1.0, curve: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def preview_tables(gains: Any, *, lift: float = 1.0, gamma: float = 1.0, curve: np.ndarray | None = None,
+                   as_image: bool | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Build the RGB white-balance table and the uint8 tone table for a preview."""
-    import numpy as np
+    np = default_storage(as_image)
+    if not hasattr(np, "asarray"):
+        factors = tuple(ctypes.c_float(v).value for v in gains)
+        if len(factors) != 3 or not all(math.isfinite(v) and v >= 0 for v in factors):
+            raise ValueError("Expected three finite nonnegative RGB gains")
+        if not math.isfinite(lift) or lift < 0 or not math.isfinite(gamma) or gamma <= 0:
+            raise ValueError("Expected finite nonnegative lift and positive gamma")
+        if curve is None:
+            curve = srgb_lut(gamma=gamma, native_buffer=True)
+        if curve.shape != (256,) or curve.dtype.name != "uint8":
+            raise ValueError("Expected a 256-entry uint8 tone curve")
+        wb, tone = Image(1, 256, 3), _Buffer((256,), "uint8")
+        lift = ctypes.c_float(lift).value
+        def entry(value):
+            return round(min(255., ctypes.c_float(value).value))
+        for i in range(256):
+            for c, gain in enumerate(factors):
+                wb[i, 0, c] = entry(i * gain)
+            tone[i] = curve[entry(i * lift)]
+        return wb, tone
 
     gains_arr = np.asarray(gains, dtype=np.float32)
     if gains_arr.shape != (3,) or not np.all(np.isfinite(gains_arr) & (gains_arr >= 0)):
@@ -407,7 +428,7 @@ def preview_tables(gains: Any, *, lift: float = 1.0, gamma: float = 1.0, curve: 
 
 def apply_preview(src, dst, matrix, gains, *, lift=1.0, gamma=1.0, curve=None, cv=None, log=None) -> bool:
     """Prepare the preview tables and apply the native RGB8 ISP."""
-    wb, tone = preview_tables(gains, lift=lift, gamma=gamma, curve=curve)
+    wb, tone = preview_tables(gains, lift=lift, gamma=gamma, curve=curve, as_image=isinstance(src, Image))
     return try_apply(cv, src, dst, matrix, wb, tone, log=log)
 
 
@@ -608,12 +629,32 @@ def _check_stream_isp(cv, apply, key, matrix, coeff, log) -> None:
 def _prepare_stream_tables(matrix, wb, tone, dst, *, cv=None, apply=None, pkg=None, log=None):
     """Validate stream ISP LUTs/matrix, return cached ``(coeff, tables, tone)`` or ``None``."""
     global _stream_isp_checking, _cached_matrix_key, _cached_coeff, _cached_wb_key, _cached_tables
+    if isinstance(dst, Image):
+        if cv is not None:
+            raise ValueError("OpenCV parity verification requires ndarray buffers")
+        matrix = storage(dst).ascontiguousarray(matrix, dtype="float32")
     if (
         matrix.shape != (3, 3) or matrix.dtype.name != "float32"
         or wb.shape not in ((256, 1, 3), (256, 3)) or wb.dtype.name != "uint8"
         or tone.shape != (256,) or tone.dtype.name != "uint8" or not tone.flags.c_contiguous
     ):
         return None
+
+    if isinstance(dst, Image):
+        if not isinstance(wb, _Buffer) or not isinstance(tone, _Buffer):
+            return None
+        coeff = _Buffer((9,), "int16")
+        for i, v in enumerate(matrix.buffer.cast("B").cast("f")):
+            if not abs(v) < 16:
+                return None
+            coeff[i] = round(v * 1024)
+        tables = _Buffer((768,), "uint8")
+        packed = wb.buffer.cast("B")
+        for c in range(3):
+            tables.buffer[c*256:(c+1)*256] = packed[c::3]
+        if storage(dst).shares_memory(dst, tone):
+            tone = _Buffer((256,), "uint8", tone.buffer, copy=True)
+        return coeff, tables, tone
 
     import numpy as np
 

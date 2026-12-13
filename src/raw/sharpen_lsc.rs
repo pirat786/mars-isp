@@ -1120,3 +1120,27 @@ pub unsafe extern "C" fn mars_isp_estimate_cfa_black_v1(
     }
 }
 
+
+/// Finish an accumulated Bayer stack without modifying its state.
+///
+/// # Safety
+/// All input planes contain len samples. The float32 output must be disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mars_isp_stack_finish_u16_v1(
+    sum: *const f32, low: *const u16, high: *const u16, dst: *mut f32,
+    len: usize, count: usize,
+) -> i32 {
+    if count == 0 { return -1; }
+    let Some(s) = (unsafe { crate::ffi_slice(sum, len) }) else { return -1 };
+    let Some(lo) = (unsafe { crate::ffi_slice(low, len) }) else { return -1 };
+    let Some(hi) = (unsafe { crate::ffi_slice(high, len) }) else { return -1 };
+    let Some(out) = (unsafe { crate::ffi_slice_mut(dst, len) }) else { return -1 };
+    if count < 3 {
+        for (d, &v) in out.iter_mut().zip(s) { *d = v / count as f32; }
+    } else {
+        for i in 0..len {
+            out[i] = (s[i] - lo[i] as f32 - hi[i] as f32) / (count - 2) as f32;
+        }
+    }
+    0
+}

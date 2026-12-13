@@ -26,7 +26,7 @@ def match_template(
     strict: bool = False,
 ) -> np.ndarray | None:
     """Match ``template`` over ``image`` using ``zncc`` or ``sad``, returning ``(H - th + 1, W - tw + 1)`` float32 map."""
-    import numpy as np
+    from mars_isp._buffers import storage
 
     m_id = {"sad": 0, "zncc": 1, "ncc": 1}.get(method)
     if m_id is None:
@@ -44,7 +44,7 @@ def match_template(
         return None
     im, iw, ih, ch = p_im
     tm, tw, th, _ = p_tm
-    out_buf = _alloc_out_buf(out, (ih - th + 1, iw - tw + 1), np.float32, im, tm)
+    out_buf = _alloc_out_buf(out, (ih - th + 1, iw - tw + 1), storage(im).float32, im, tm)
     rc = fn(im.ctypes.data, iw, ih, tm.ctypes.data, tw, th, ch, int(im.itemsize), out_buf.ctypes.data, m_id)
     if rc != 0:
         if strict:

@@ -479,9 +479,11 @@ class NativeBayerStream:
 
     def verify(self, buffer, reference, scratch):
         """Compare a native read with the copy from the same AravisFrame."""
-        import numpy as np
+        from mars_isp._buffers import storage
+        from mars_isp.image import Image
 
         try:
+            np = storage(reference)
             height, width = self.shape
             pkg = sys.modules.get("mars_isp")
             frame_cls = getattr(pkg, "AravisFrame", AravisFrame) if pkg is not None else AravisFrame
@@ -493,7 +495,8 @@ class NativeBayerStream:
                 and self._writable_plane(scratch)
                 and not np.shares_memory(reference, scratch)
                 and self._copy(buffer._native_aravis_pointer, scratch.ctypes.data, width, height) == 0
-                and np.array_equal(reference, scratch)
+                and (reference.buffer == scratch.buffer if isinstance(reference, Image)
+                     else np.array_equal(reference, scratch))
             )
         except (AttributeError, TypeError, ValueError):
             self.verified = False
