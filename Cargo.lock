@@ -16,7 +16,7 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "call-camera-isp"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "crc32fast",
  "flate2",

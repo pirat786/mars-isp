@@ -304,6 +304,15 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(streamed, bytes(cfg.run(raw).buffer))
 
     @unittest.skipUnless(mars.available(), "native library required")
+    def test_integer_malvar_without_numpy(self):
+        raw = mars.Image.from_buffer(bytearray(b"\xff\x03" * (64 * 64)), 64, 64, dtype="uint16")
+        identity = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+        rgb = mars.ops.finish_bayer_u16(raw, "RGGB", (1., 1., 1.), identity,
+                                        white_level=1023., lut=mars.srgb_lut(1023., native_buffer=True))
+        self.assertIsInstance(rgb, mars.Image)
+        self.assertEqual(bytes(rgb.buffer), b"\xff" * (64 * 64 * 3))
+
+    @unittest.skipUnless(mars.available(), "native library required")
     def test_packed_color_without_numpy(self):
         import random
         raw = mars.Image.from_buffer(bytearray(random.Random(9).randbytes(65 * 83)), 83, 65)
@@ -471,6 +480,10 @@ class ImageTests(unittest.TestCase):
 
     def test_imports(self):
         for mod in pkgutil.walk_packages(mars.__path__, mars.__name__ + "."):
+            # Linux exposes the ctypes library to pkgutil as if it were a CPython extension.
+            if mod.name == "mars_isp.libcall_camera_isp":
+                self.assertTrue(mars.available())
+                continue
             __import__(mod.name)
 
     def test_packed_storage(self):

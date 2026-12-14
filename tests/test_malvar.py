@@ -5,6 +5,24 @@ import pytest
 import mars_isp as mars
 
 
+@pytest.mark.parametrize("pattern", ["RGGB", "GRBG", "GBRG", "BGGR"])
+@pytest.mark.parametrize("out16", [False, True])
+def test_fused_integer_highlights_match_standalone(pattern, out16):
+    rng = np.random.default_rng(42)
+    raw = rng.integers(0, 1024, (83, 258), dtype=np.uint16)[:, ::2]
+    original = raw.copy()
+    gains = (1.75, 1., 2.28)
+    matrix = np.array([[1.28, .09, -.37], [-.40, 1.90, -.50], [-.08, -.44, 1.52]], np.float32)
+    opts = dict(white_level=1023., lut=mars.srgb_lut(1023., out16=out16),
+                shade=(64., 41., .28, 12., 48., 0., 1.))
+    rgb = mars.demosaic(np.ascontiguousarray(raw), pattern, method="malvar5x5")
+    mars.neutralize_clipped(rgb, 1023., gains)
+    expected = mars.finish_still_rgb(rgb, gains, matrix, 1., **opts)
+    actual = mars.ops.finish_bayer_u16(raw, pattern, gains, matrix, **opts)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(raw, original)
+
+
 def reference(raw, pattern):
     windows = np.lib.stride_tricks.sliding_window_view(
         np.pad(raw.astype(np.int64), 2, mode="reflect"), (5, 5)

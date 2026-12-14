@@ -608,7 +608,7 @@ fn finish_still_u16_typed<L: FinishOutput>(
 fn malvar_finish<L: FinishOutput>(
     raw: &[u16], dst: &mut [L], lut: &[L], width: usize, height: usize, colors: [usize; 4],
     shade: Option<[f32; 7]>, gains: [f32; 3], matrix: [f32; 9], ccm: bool, lift: f32,
-    white: f32, hi: f32, max_idx: f32, clip: Option<Clip>,
+    white: f32, hi: f32, max_idx: f32, clip: Option<Clip>, round_clip: bool,
 ) {
     // Small strips keep linear RGB local. Both kernels use absolute row numbers
     // for CFA parity, reflected neighbors and the radial shading center.
@@ -626,7 +626,15 @@ fn malvar_finish<L: FinishOutput>(
                 raw, rgb, y, width, height, colors, 65535, avx2,
             );
             let count = out.len() / stride;
-            if clip.is_some() {
+            // Match the standalone u16 neutralizer before the SIMD shading pass.
+            if let Some(correction) = clip.filter(|_| round_clip) {
+                for px in rgb.as_chunks_mut::<3>().0 {
+                    if let Some(v) = correction.correct(px.map(f32::from)) {
+                        *px = v.map(|c| (c + 0.5) as u16);
+                    }
+                }
+            }
+            if clip.is_some() && !round_clip {
                 finish_still_v3_typed(rgb, out, lut, width, count, Some((y, &mut widened)), shade, gains,
                                       matrix, ccm, lift, white, hi, max_idx, clip);
             } else {
@@ -649,18 +657,18 @@ pub unsafe extern "C" fn mars_isp_malvar_finish_u16_v1(
     pattern: usize, neutralize: i32, green_frac: f32,
 ) -> i32 {
     let Some(colors) = crate::bayer::bayer_colors(pattern) else { return -1 };
-    if !matches!(neutralize, 0 | 1) { return -1; }
+    if !matches!(neutralize, 0..=2) { return -1; }
     unsafe {
         still_finish_dispatch(
             src, dst, width, height, gains, matrix, use_ccm, lift, white, threshold, shade,
             lut, lut_len, out_bytes, 1,
             |s, d, l, sh, g, m, ccm, hi, max_i| {
                 let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
-                malvar_finish(s, d, l, width, height, colors, sh, g, m, ccm, lift, white, hi, max_i, clip);
+                malvar_finish(s, d, l, width, height, colors, sh, g, m, ccm, lift, white, hi, max_i, clip, neutralize == 2);
             },
             |s, d, l, sh, g, m, ccm, hi, max_i| {
                 let clip = (neutralize != 0).then(|| Clip::new(g, white, green_frac));
-                malvar_finish(s, d, l, width, height, colors, sh, g, m, ccm, lift, white, hi, max_i, clip);
+                malvar_finish(s, d, l, width, height, colors, sh, g, m, ccm, lift, white, hi, max_i, clip, neutralize == 2);
             },
         )
     }

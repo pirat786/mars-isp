@@ -8,7 +8,7 @@
 
 ### Image without NumPy or Pillow
 
-Build the native library and install the wheel from this checkout. The previously published 0.10.2 wheels predate this change. NumPy is optional for the example below. Install `.[numpy]` for the existing ndarray API.
+Use the 0.11.0 wheel or build the native library from this checkout. NumPy is optional for the example below. Install `.[numpy]` for the existing ndarray API.
 
 ```python
 import mars_isp as mars
@@ -669,7 +669,7 @@ for tensor in pipe.run_stream([corrected], maps=maps,
 
 ### Image без NumPy и Pillow
 
-Нужна сборка из этой ветки. В опубликованных ранее колёсах 0.10.2 этих изменений ещё нет. Базовый пакет работает без сторонних пакетов Python. Для работы с ndarray можно установить `pip install ".[numpy]"`.
+Установите колесо версии 0.11.0 или соберите библиотеку из исходников. Базовый пакет работает без сторонних пакетов Python. Для работы с ndarray можно установить `pip install ".[numpy]"`.
 
 ```python
 import mars_isp as mars
@@ -1062,15 +1062,15 @@ stats = mars.stitch.stitch_stream(
 
 - **Windows (x86_64):**
   ```powershell
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.10.2/mars_isp-0.10.2-py3-none-win_amd64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.11.0/mars_isp-0.11.0-py3-none-win_amd64.whl
   ```
 - **Linux (x86_64):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.10.2/mars_isp-0.10.2-py3-none-manylinux_2_17_x86_64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.11.0/mars_isp-0.11.0-py3-none-manylinux_2_17_x86_64.whl
   ```
 - **Raspberry Pi / Linux (ARM64, `aarch64`):**
   ```sh
-  pip install https://github.com/pirat786/mars-isp/releases/download/v0.10.2/mars_isp-0.10.2-py3-none-manylinux_2_31_aarch64.whl
+  pip install https://github.com/pirat786/mars-isp/releases/download/v0.11.0/mars_isp-0.11.0-py3-none-manylinux_2_31_aarch64.whl
   ```
 
 Проверка после установки:
@@ -1078,7 +1078,7 @@ stats = mars.stitch.stitch_stream(
 ```python
 import mars_isp
 
-print(mars_isp.__version__)    # "0.10.2"
+print(mars_isp.__version__)    # "0.11.0"
 print(mars_isp.available())    # True
 print(mars_isp.abi_version())  # версия C ABI (4)
 print(mars_isp.info())         # версия, ABI, путь к библиотеке, потоки, SIMD (AVX2/NEON)

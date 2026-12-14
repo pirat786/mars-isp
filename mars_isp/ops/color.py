@@ -104,8 +104,26 @@ def _malvar_grid(raw, pattern, step):
     return grid
 
 
+def finish_bayer_u16(raw, pattern, gains, matrix, *, lut, white_level, use_ccm=True,
+                     highlight_threshold=0.70, shade=None, green_clip_frac=0.98):
+    """Fuse Malvar, integer highlight correction and finishing for fixed white balance."""
+    buffers = storage(raw)
+    if raw.ndim != 2 or raw.dtype != buffers.dtype("uint16") or _bayer_pattern_id(pattern) is None:
+        raise ValueError("Expected a uint16 Bayer plane and a valid CFA pattern")
+    raw = buffers.require(raw, requirements=["C", "A"])
+    lut = buffers.require(lut, requirements=["C", "A"])
+    if lut.ndim != 1 or not lut.size or lut.dtype not in (buffers.dtype("uint8"), buffers.dtype("uint16")):
+        raise ValueError("Expected a non-empty uint8 or uint16 LUT")
+    if _malvar_functions()[1] is None:
+        return None
+    matrix = buffers.ascontiguousarray(matrix, dtype=buffers.float32)
+    return _malvar_finish(raw, pattern, gains, matrix, 1.0, lut, white_level,
+                          use_ccm=use_ccm, highlight_threshold=highlight_threshold,
+                          shade=shade, out=None, green_clip_frac=green_clip_frac, round_clip=True)
+
+
 def _malvar_finish(raw, pattern, gains, matrix, lift, lut, white_level, *, use_ccm,
-                   highlight_threshold, shade, out, green_clip_frac):
+                   highlight_threshold, shade, out, green_clip_frac, round_clip=False):
     buffers = storage(raw)
     matrix = buffers.require(matrix, dtype=buffers.float32, requirements=["C", "A"])
     gains_arr = buffers.ascontiguousarray(gains, dtype=buffers.float32)
@@ -120,7 +138,8 @@ def _malvar_finish(raw, pattern, gains, matrix, lift, lut, white_level, *, use_c
             int(bool(use_ccm)), float(lift), float(white_level), float(highlight_threshold),
             shade_arr.ctypes.data if shade_arr is not None else 0,
             lut.ctypes.data, int(lut.size), int(lut.itemsize), _bayer_pattern_id(pattern),
-            int(green_clip_frac is not None), .98 if green_clip_frac is None else float(green_clip_frac))
+              (2 if round_clip else 1) if green_clip_frac is not None else 0,
+              .98 if green_clip_frac is None else float(green_clip_frac))
     return out if rc == 0 else None
 
 

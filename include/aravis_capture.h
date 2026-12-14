@@ -312,6 +312,7 @@ int mars_isp_bayer8_stream_v1(
 /* Grid stores ceil(width/step)*ceil(height/step) RGB16 pixels. */
 int mars_isp_malvar_grid_u16_v1(const uint16_t *raw, uint16_t *grid,
     size_t width, size_t height, size_t pattern, size_t step);
+/* neutralize: 0 off, 1 fractional, 2 round to uint16 before shading. */
 int mars_isp_malvar_finish_u16_v1(
     const uint16_t *raw, uint8_t *dst, size_t width, size_t height,
     const float gains[3], const float matrix[9], int32_t use_ccm,
