@@ -36,9 +36,16 @@ macro_rules! still_finish_neon_loop {
                 let (mut r_in, mut g_in, mut b_in): (float32x4_t, float32x4_t, float32x4_t) = $load;
                 if shade_on {
                     let dx = vaddq_f32(vdupq_n_f32($x as f32 - cx), dx_step);
-                    let d = vsqrtq_f32(vaddq_f32(vmulq_f32(dx, dx), dy2_v));
+                    let r2 = vfmaq_f32(dy2_v, dx, dx);
+                    let r2_safe = vmaxq_f32(r2, vdupq_n_f32(1e-30));
+                    let mut inv = vrsqrteq_f32(r2_safe);
+                    inv = vmulq_f32(inv, vrsqrtsq_f32(vmulq_f32(r2_safe, inv), inv));
+                    let d = vbslq_f32(vcgtq_f32(r2, zero), vmulq_f32(r2, inv), zero);
                     let over = vmaxq_f32(vsubq_f32(d, start_v), zero);
-                    let mut sg = vdivq_f32(one, vaddq_f32(one, vmulq_f32(over, inv_slope_v)));
+                    let denom = vfmaq_f32(one, over, inv_slope_v);
+                    let mut sg = vrecpeq_f32(denom);
+                    sg = vmulq_f32(sg, vrecpsq_f32(denom, sg));
+                    sg = vmulq_f32(sg, vrecpsq_f32(denom, sg));
                     if ref_on {
                         sg = vminq_f32(vmulq_f32(sg, ref_scale_v), max_gain_v);
                     }
@@ -51,9 +58,9 @@ macro_rules! still_finish_neon_loop {
                 let g = vminq_f32(vmaxq_f32(vmulq_f32(g_in, g1_v), zero), white_v);
                 let b = vminq_f32(vmaxq_f32(vmulq_f32(b_in, g2_v), zero), white_v);
                 let (mut o0, mut o1, mut o2) = if $ccm_on {
-                    let mut c0 = vaddq_f32(vaddq_f32(vmulq_f32(m00, r), vmulq_f32(m01, g)), vmulq_f32(m02, b));
-                    let c1 = vaddq_f32(vaddq_f32(vmulq_f32(m10, r), vmulq_f32(m11, g)), vmulq_f32(m12, b));
-                    let mut c2 = vaddq_f32(vaddq_f32(vmulq_f32(m20, r), vmulq_f32(m21, g)), vmulq_f32(m22, b));
+                    let mut c0 = vfmaq_f32(vfmaq_f32(vmulq_f32(m00, r), m01, g), m02, b);
+                    let c1 = vfmaq_f32(vfmaq_f32(vmulq_f32(m10, r), m11, g), m12, b);
+                    let mut c2 = vfmaq_f32(vfmaq_f32(vmulq_f32(m20, r), m21, g), m22, b);
                     let hi = vcgtq_f32(g, hi_w_v);
                     c0 = vbslq_f32(hi, vmaxq_f32(c0, r), c0);
                     c2 = vbslq_f32(hi, vmaxq_f32(c2, b), c2);

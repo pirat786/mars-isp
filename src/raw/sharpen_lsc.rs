@@ -155,6 +155,86 @@ unsafe fn sharpen_y_delta_row_neon(
     x
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rgb_u8_to_y_neon(src: &[u8], dst: &mut [f32]) -> usize {
+    use core::arch::aarch64::*;
+    let kr = vdupq_n_f32(0.299);
+    let kg = vdupq_n_f32(0.587);
+    let kb = vdupq_n_f32(0.114);
+    let n = dst.len();
+    let mut x = 0usize;
+    unsafe {
+        while x + 8 <= n {
+            let px = vld3_u8(src.as_ptr().add(x * 3));
+            let r16 = vmovl_u8(px.0);
+            let g16 = vmovl_u8(px.1);
+            let b16 = vmovl_u8(px.2);
+            let r0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16)));
+            let r1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16)));
+            let g0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+            let g1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
+            let b0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16)));
+            let b1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16)));
+            let y0 = vfmaq_f32(vfmaq_f32(vmulq_f32(kr, r0), kg, g0), kb, b0);
+            let y1 = vfmaq_f32(vfmaq_f32(vmulq_f32(kr, r1), kg, g1), kb, b1);
+            vst1q_f32(dst.as_mut_ptr().add(x), y0);
+            vst1q_f32(dst.as_mut_ptr().add(x + 4), y1);
+            x += 8;
+        }
+    }
+    x
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sharpen_apply_u8_row_neon(out_row: &mut [u8], delta_row: &[f32]) -> usize {
+    use core::arch::aarch64::*;
+    let n = delta_row.len();
+    let zero = vdupq_n_f32(0.0);
+    let top = vdupq_n_f32(255.0);
+    let half = vdupq_n_f32(0.5);
+    let mut x = 0usize;
+    unsafe {
+        while x + 8 <= n {
+            let d0 = vld1q_f32(delta_row.as_ptr().add(x));
+            let d1 = vld1q_f32(delta_row.as_ptr().add(x + 4));
+            if vmaxvq_f32(vmaxq_f32(vabsq_f32(d0), vabsq_f32(d1))) == 0.0 {
+                x += 8;
+                continue;
+            }
+            let dp = out_row.as_mut_ptr().add(x * 3);
+            let px = vld3_u8(dp);
+            let r16 = vmovl_u8(px.0);
+            let g16 = vmovl_u8(px.1);
+            let b16 = vmovl_u8(px.2);
+
+            let r_lo = vminq_f32(vmaxq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), d0), zero), top);
+            let r_hi = vminq_f32(vmaxq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), d1), zero), top);
+            let g_lo = vminq_f32(vmaxq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), d0), zero), top);
+            let g_hi = vminq_f32(vmaxq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), d1), zero), top);
+            let b_lo = vminq_f32(vmaxq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), d0), zero), top);
+            let b_hi = vminq_f32(vmaxq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), d1), zero), top);
+
+            let ru = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(r_lo, half))),
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(r_hi, half))),
+            );
+            let gu = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(g_lo, half))),
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(g_hi, half))),
+            );
+            let bu = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(b_lo, half))),
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(b_hi, half))),
+            );
+            vst3_u8(dp, uint8x8x3_t(vqmovn_u16(ru), vqmovn_u16(gu), vqmovn_u16(bu)));
+            x += 8;
+        }
+    }
+    x
+}
+
 fn sharpen_y_impl<T: Copy + Send + Sync>(
     buf: &mut [T],
     width: usize,
@@ -171,8 +251,17 @@ fn sharpen_y_impl<T: Copy + Send + Sync>(
     let mut y_plane = vec![0.0f32; n];
     let row_samples = width * 3;
     crate::parallel_zip_rows(buf, &mut y_plane, row_samples, width, height, n, 131_072, |_, bc, yc| {
-        for (i, px) in bc.as_chunks::<3>().0.iter().enumerate() {
-            yc[i] = crate::rgb_to_y_bt601(to_f32(px[0]), to_f32(px[1]), to_f32(px[2]));
+        let mut start = 0usize;
+        if size_of::<T>() == 1 {
+            let bc_u8 = unsafe { core::slice::from_raw_parts(bc.as_ptr().cast::<u8>(), bc.len()) };
+            start = crate::simd_dispatch!(
+                avx2 => 0usize,
+                neon => unsafe { rgb_u8_to_y_neon(bc_u8, yc) },
+                fallback => 0,
+            );
+        }
+        for (i, px) in bc[start * 3..].as_chunks::<3>().0.iter().enumerate() {
+            yc[start + i] = crate::rgb_to_y_bt601(to_f32(px[0]), to_f32(px[1]), to_f32(px[2]));
         }
     });
 
@@ -282,8 +371,20 @@ fn sharpen_y_impl<T: Copy + Send + Sync>(
                 let y_new = (y_clean + amount * (y_clean - blur)).clamp(0.0, top);
                 delta_row[x] = y_new - yc;
             }
-            for x in 0..width {
+            let mut apply_start = 0usize;
+            if size_of::<T>() == 1 {
+                let out_u8 = unsafe { core::slice::from_raw_parts_mut(out_row.as_mut_ptr().cast::<u8>(), out_row.len()) };
+                apply_start = crate::simd_dispatch!(
+                    avx2 => 0usize,
+                    neon => unsafe { sharpen_apply_u8_row_neon(out_u8, &delta_row) },
+                    fallback => 0,
+                );
+            }
+            for x in apply_start..width {
                 let delta = delta_row[x];
+                if delta == 0.0 {
+                    continue;
+                }
                 let o = x * 3;
                 out_row[o] = from_f32((to_f32(out_row[o]) + delta).clamp(0.0, top));
                 out_row[o + 1] = from_f32((to_f32(out_row[o + 1]) + delta).clamp(0.0, top));

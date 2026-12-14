@@ -593,6 +593,65 @@ unsafe fn defringe_apply_u8_row_avx2(out_row: &mut [u8], sh_row: &[f32], luma_sh
     x
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn defringe_apply_u8_row_neon(out_row: &mut [u8], sh_row: &[f32], luma_shift: f32) -> usize {
+    use core::arch::aarch64::*;
+    let n = sh_row.len();
+    let zero = vdupq_n_f32(0.0);
+    let top = vdupq_n_f32(255.0);
+    let half = vdupq_n_f32(0.5);
+    let ls_v = vdupq_n_f32(luma_shift);
+    let mut x = 0usize;
+    unsafe {
+        while x + 8 <= n {
+            let sh0 = vld1q_f32(sh_row.as_ptr().add(x));
+            let sh1 = vld1q_f32(sh_row.as_ptr().add(x + 4));
+            if vmaxvq_f32(vmaxq_f32(sh0, sh1)) <= 0.0 {
+                x += 8;
+                continue;
+            }
+            let s0 = vmaxq_f32(sh0, zero);
+            let s1 = vmaxq_f32(sh1, zero);
+            let dp = out_row.as_mut_ptr().add(x * 3);
+            let px = vld3_u8(dp);
+            let r16 = vmovl_u8(px.0);
+            let g16 = vmovl_u8(px.1);
+            let b16 = vmovl_u8(px.2);
+
+            let r_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16)));
+            let r_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16)));
+            let g_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+            let g_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
+            let b_lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16)));
+            let b_hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16)));
+
+            let ro_lo = vminq_f32(vmaxq_f32(vsubq_f32(r_lo, s0), zero), top);
+            let ro_hi = vminq_f32(vmaxq_f32(vsubq_f32(r_hi, s1), zero), top);
+            let go_lo = vminq_f32(vmaxq_f32(vfmaq_f32(g_lo, s0, ls_v), zero), top);
+            let go_hi = vminq_f32(vmaxq_f32(vfmaq_f32(g_hi, s1, ls_v), zero), top);
+            let bo_lo = vminq_f32(vmaxq_f32(vsubq_f32(b_lo, s0), zero), top);
+            let bo_hi = vminq_f32(vmaxq_f32(vsubq_f32(b_hi, s1), zero), top);
+
+            let ru = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(ro_lo, half))),
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(ro_hi, half))),
+            );
+            let gu = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(go_lo, half))),
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(go_hi, half))),
+            );
+            let bu = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(bo_lo, half))),
+                vqmovn_u32(vcvtq_u32_f32(vaddq_f32(bo_hi, half))),
+            );
+            vst3_u8(dp, uint8x8x3_t(vqmovn_u16(ru), vqmovn_u16(gu), vqmovn_u16(bu)));
+            x += 8;
+        }
+    }
+    x
+}
+
 trait DefringeSample: Copy {
     const MAX_VAL: f32;
     fn to_f32(self) -> f32;
@@ -617,12 +676,13 @@ impl DefringeSample for u8 {
     }
     #[inline(always)]
     fn apply_shift_row_simd(out_row: &mut [Self], sh_row: &[f32], luma_shift: f32, has_avx2: bool) -> usize {
-        #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-        if has_avx2 && sh_row.len() >= 10 {
-            return unsafe { defringe_apply_u8_row_avx2(out_row, sh_row, luma_shift) };
-        }
-        let _ = (out_row, sh_row, luma_shift, has_avx2);
-        0
+        let _n = sh_row.len();
+        crate::simd_dispatch!(
+            has_avx2;
+            avx2 => if _n >= 10 { unsafe { defringe_apply_u8_row_avx2(out_row, sh_row, luma_shift) } } else { 0 },
+            neon => if _n >= 8 { unsafe { defringe_apply_u8_row_neon(out_row, sh_row, luma_shift) } } else { 0 },
+            fallback => 0,
+        )
     }
 }
 
