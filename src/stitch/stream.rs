@@ -1,5 +1,4 @@
 use super::*;
-use blend::Blender;
 use pipeline::SeriesGain;
 
 type Next = unsafe extern "C" fn(*mut MarsStitchFrame, *mut usize) -> i32;
@@ -29,20 +28,7 @@ pub unsafe extern "C" fn mars_isp_stitch_stream_v1(
 }
 
 fn run<S: FileFrameSink>(path: &str, length: usize, raw: MarsStitchConfig, next: Next) -> Result<(), i32> {
-    let (cfg, curve, bw, lw) = build_stitch_config(raw);
-    let blender: Box<dyn Blender> = match curve {
-        "multiband" => Box::new(MultiBandBlender::new(lw.unwrap_or(32), bw.unwrap_or(8))),
-        "twoband" => Box::new(TwoBandBlender::new(lw.unwrap_or(32), bw.unwrap_or(8))),
-        "hard" => Box::new(FeatherBlender::with_max_width(RampCurve::Cosine, 0)),
-        "overwrite" => Box::new(OverwriteBlender),
-        _ => {
-            let ramp = if curve == "linear" { RampCurve::Linear } else { RampCurve::Cosine };
-            Box::new(match bw {
-                Some(w) => FeatherBlender::with_max_width(ramp, w),
-                None => FeatherBlender::new(ramp),
-            })
-        }
-    };
+    let (cfg, blender) = build_stitch_config(raw);
     let vertical = cfg.axis == Axis::Vertical;
     let mut sink = S::create_file(path).map_err(|_| -5)?;
     let mut previous: Option<ImageBuf> = None;
@@ -80,9 +66,9 @@ fn run<S: FileFrameSink>(path: &str, length: usize, raw: MarsStitchConfig, next:
         let corrected = series.apply(cfg, previous.as_ref().map(ImageBuf::as_view), view, overlap, 0, 0)
             .map_err(|_| -3)?;
         if vertical {
-            sink.blit_frame_vertical(corrected, 0, pos as isize, overlap, &*blender)
+            sink.blit_frame_vertical(corrected, 0, pos as isize, overlap, &blender)
         } else {
-            sink.blit_frame(corrected, pos as isize, 0, overlap, &*blender)
+            sink.blit_frame(corrected, pos as isize, 0, overlap, &blender)
         }.map_err(|_| -5)?;
         if cfg.gain_match {
             if previous.is_none() {

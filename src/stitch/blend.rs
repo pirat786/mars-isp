@@ -137,10 +137,7 @@ impl Blender for FeatherBlender {
             .unwrap_or(overlap_pixels);
 
         if band == 0 {
-            let mid = overlap_pixels / 2;
-            let byte_start = mid * channels;
-            let byte_end = overlap_pixels * channels;
-            dst[byte_start..byte_end].copy_from_slice(&src[byte_start..byte_end]);
+            HardCutBlender.blend_row_overlap(dst, src, overlap_pixels, channels);
             return;
         }
 
@@ -468,5 +465,47 @@ impl Blender for MultiBandBlender {
                 }
             }
         }));
+    }
+}
+
+/// Resolve C ABI curve IDs and defaults once, independent of the output sink.
+pub(super) enum Configured {
+    Feather(FeatherBlender),
+    Two(TwoBandBlender),
+    Multi(MultiBandBlender),
+    Hard,
+    Overwrite,
+}
+
+impl Configured {
+    pub(super) fn from_config(cfg: super::MarsStitchConfig) -> Self {
+        let width = usize::try_from(cfg.blend_width).ok();
+        let low = usize::try_from(cfg.low_band_width).unwrap_or(32);
+        match cfg.curve {
+            2 => Self::Two(TwoBandBlender::new(low, width.unwrap_or(8))),
+            3 => Self::Hard,
+            4 => Self::Overwrite,
+            5 => Self::Multi(MultiBandBlender::new(low, width.unwrap_or(8))),
+            _ => {
+                let ramp = if cfg.curve == 1 { RampCurve::Linear } else { RampCurve::Cosine };
+                Self::Feather(match width {
+                    Some(w) => FeatherBlender::with_max_width(ramp, w),
+                    None => FeatherBlender::new(ramp),
+                })
+            }
+        }
+    }
+}
+
+impl Blender for Configured {
+    fn blend_row_overlap(&self, dst: &mut [u8], src: &[u8], n: usize, ch: usize) {
+        let blender: &dyn Blender = match self {
+            Self::Feather(b) => b,
+            Self::Two(b) => b,
+            Self::Multi(b) => b,
+            Self::Hard => &HardCutBlender,
+            Self::Overwrite => &OverwriteBlender,
+        };
+        blender.blend_row_overlap(dst, src, n, ch);
     }
 }

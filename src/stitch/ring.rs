@@ -1,7 +1,7 @@
 //! Small in-plane rotation and closure of already unwrapped panoramas.
 use super::pyramid::{correlation, gray_sample};
 use super::{
-    blend::Blender, FeatherBlender, ImageBuf, ImageView, MarsStitchFrame, MarsStitchResult,
+    blend::{Blender, FeatherBlender}, ImageBuf, ImageView, MarsStitchFrame, MarsStitchResult,
     PixelFormat, collect_views, transpose_view,
 };
 use crate::{ffi_slice_mut, mars_isp_phase_correlate_v1, parallel_rows_mut};

@@ -17,7 +17,7 @@ pub(crate) fn cfa_offsets(pattern: usize) -> Option<[(usize, usize); 4]> {
     CFA_OFFSETS.get(pattern).copied()
 }
 
-pub(crate) trait Sample: Copy + Default + Send + Sync {
+pub(crate) trait Sample: malvar_demosaic::MalvarLoad + Copy + Default + Send + Sync {
     fn to_u32(self) -> u32;
     fn from_u32(v: u32) -> Self;
     fn demosaic_row_simd(
@@ -32,19 +32,31 @@ pub(crate) trait Sample: Copy + Default + Send + Sync {
     ) -> usize {
         0
     }
+    #[inline(always)]
     fn malvar_row_simd(
-        _r_m2: &[Self],
-        _r_m1: &[Self],
-        _r_0: &[Self],
-        _r_p1: &[Self],
-        _r_p2: &[Self],
-        _out_row: &mut [Self],
-        _width: usize,
-        _red_row: bool,
-        _first_is_green: bool,
-        _use_simd: bool,
+        r_m2: &[Self],
+        r_m1: &[Self],
+        r_0: &[Self],
+        r_p1: &[Self],
+        r_p2: &[Self],
+        out_row: &mut [Self],
+        width: usize,
+        red_row: bool,
+        first_is_green: bool,
+        use_simd: bool,
     ) -> usize {
-        0
+        crate::simd_dispatch!(use_simd && width >= 12;
+            avx2 => unsafe { malvar_demosaic::malvar_row_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) },
+            neon => if width >= 8 {
+                unsafe { malvar_demosaic::malvar_row_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) }
+            } else {
+                0
+            },
+            fallback => {
+                let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green);
+                0
+            },
+        )
     }
 }
 
@@ -81,32 +93,6 @@ impl Sample for u8 {
             fallback => 0,
         )
     }
-    #[inline(always)]
-    fn malvar_row_simd(
-        r_m2: &[Self],
-        r_m1: &[Self],
-        r_0: &[Self],
-        r_p1: &[Self],
-        r_p2: &[Self],
-        out_row: &mut [Self],
-        width: usize,
-        red_row: bool,
-        first_is_green: bool,
-        use_simd: bool,
-    ) -> usize {
-        crate::simd_dispatch!(use_simd && width >= 12;
-            avx2 => unsafe { malvar_demosaic::malvar_row_u8_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) },
-            neon => if width >= 8 {
-                unsafe { malvar_demosaic::malvar_row_u8_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) }
-            } else {
-                0
-            },
-            fallback => {
-                let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green);
-                0
-            },
-        )
-    }
 }
 
 impl Sample for u16 {
@@ -140,32 +126,6 @@ impl Sample for u16 {
                 ea_demosaic::demosaic_row_u16_neon(top, row, bottom, inner_dst, inner_px, red_row, first_is_green)
             },
             fallback => 0,
-        )
-    }
-    #[inline(always)]
-    fn malvar_row_simd(
-        r_m2: &[Self],
-        r_m1: &[Self],
-        r_0: &[Self],
-        r_p1: &[Self],
-        r_p2: &[Self],
-        out_row: &mut [Self],
-        width: usize,
-        red_row: bool,
-        first_is_green: bool,
-        use_simd: bool,
-    ) -> usize {
-        crate::simd_dispatch!(use_simd && width >= 12;
-            avx2 => unsafe { malvar_demosaic::malvar_row_u16_avx2(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) },
-            neon => if width >= 8 {
-                unsafe { malvar_demosaic::malvar_row_u16_neon(r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green) }
-            } else {
-                0
-            },
-            fallback => {
-                let _ = (r_m2, r_m1, r_0, r_p1, r_p2, out_row, width, red_row, first_is_green);
-                0
-            },
         )
     }
 }

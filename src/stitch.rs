@@ -22,14 +22,11 @@ pub use align::{
     align_horizontal_sectors_ncc, align_vertical_sectors_ncc, transpose_view, AlignMetric,
     Aligner, Alignment, FixedStepAligner, SadAligner,
 };
-pub use blend::{
-    equalize_vertical_ramp, FeatherBlender, HardCutBlender, OverwriteBlender, RampCurve,
-    MultiBandBlender, TwoBandBlender,
-};
+use blend::equalize_vertical_ramp;
 pub use image::{ImageBuf, ImageView, PixelFormat, StitchError};
 pub use pipeline::{Axis, GainMode, StitchConfig, StitchPipeline};
 pub use seam::stitch_vertical_dp_seam;
-pub use sink::{FrameSink, MemoryCanvas, StreamingPngSink, StreamingRawSink};
+pub use sink::{FrameSink, StreamingPngSink, StreamingRawSink};
 
 #[repr(C)]
 pub struct MarsStitchFrame {
@@ -131,18 +128,7 @@ fn parse_metric(code: i32) -> AlignMetric {
     }
 }
 
-fn parse_curve_name(code: i32) -> &'static str {
-    match code {
-        1 => "linear",
-        2 => "twoband",
-        3 => "hard",
-        4 => "overwrite",
-        5 => "multiband",
-        _ => "cosine",
-    }
-}
-
-fn build_stitch_config(cfg: MarsStitchConfig) -> (StitchConfig, &'static str, Option<usize>, Option<usize>) {
+fn build_stitch_config(cfg: MarsStitchConfig) -> (StitchConfig, blend::Configured) {
     let mut sc = StitchConfig {
         gain_match: cfg.gain_match != 0,
         gain_mode: if cfg.gain_mode == 1 { GainMode::Rgb } else { GainMode::Luma },
@@ -153,9 +139,7 @@ fn build_stitch_config(cfg: MarsStitchConfig) -> (StitchConfig, &'static str, Op
     if sc.gain_clamp.0 <= 0.0 || sc.gain_clamp.1 < sc.gain_clamp.0 {
         sc.gain_clamp = (0.75, 1.35);
     }
-    let blend_width = if cfg.blend_width >= 0 { Some(cfg.blend_width as usize) } else { None };
-    let low_band_width = if cfg.low_band_width >= 0 { Some(cfg.low_band_width as usize) } else { None };
-    (sc, parse_curve_name(cfg.curve), blend_width, low_band_width)
+    (sc, blend::Configured::from_config(cfg))
 }
 
 unsafe fn collect_views<'a>(
@@ -188,58 +172,6 @@ unsafe fn collect_views<'a>(
     Ok(views)
 }
 
-fn dispatch_stitch_into<A: Aligner, S: FrameSink>(
-    views: &[ImageView<'_>],
-    aligner: A,
-    sink: &mut S,
-    curve: &str,
-    blend_width: Option<usize>,
-    low_band_width: Option<usize>,
-    cfg: StitchConfig,
-) -> Result<Vec<Alignment>, StitchError> {
-    let ramp = match curve {
-        "linear" => RampCurve::Linear,
-        _ => RampCurve::Cosine,
-    };
-    match curve {
-        "multiband" => StitchPipeline::new(
-            aligner,
-            MultiBandBlender::new(low_band_width.unwrap_or(32), blend_width.unwrap_or(8)),
-            cfg,
-        )
-        .stitch_into(views, sink),
-        "twoband" => StitchPipeline::new(
-            aligner,
-            TwoBandBlender::new(low_band_width.unwrap_or(32), blend_width.unwrap_or(8)),
-            cfg,
-        )
-        .stitch_into(views, sink),
-        "overwrite" => StitchPipeline::new(aligner, OverwriteBlender, cfg).stitch_into(views, sink),
-        "hard" => StitchPipeline::new(aligner, FeatherBlender::with_max_width(ramp, 0), cfg)
-            .stitch_into(views, sink),
-        _ => {
-            let blender = match blend_width {
-                Some(bw) => FeatherBlender::with_max_width(ramp, bw),
-                None => FeatherBlender::new(ramp),
-            };
-            StitchPipeline::new(aligner, blender, cfg).stitch_into(views, sink)
-        }
-    }
-}
-
-fn run_stitch_to_memory<A: Aligner>(
-    views: &[ImageView<'_>],
-    aligner: A,
-    curve: &str,
-    blend_width: Option<usize>,
-    low_band_width: Option<usize>,
-    cfg: StitchConfig,
-) -> Result<(ImageBuf, Vec<Alignment>), StitchError> {
-    let mut canvas = MemoryCanvas::new();
-    let alignments = dispatch_stitch_into(views, aligner, &mut canvas, curve, blend_width, low_band_width, cfg)?;
-    Ok((canvas.into_image()?, alignments))
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mars_isp_stitch_free_v1(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
@@ -264,8 +196,8 @@ pub unsafe extern "C" fn mars_isp_stitch_fixed_v1(
         Err(code) => return MarsStitchResult::error(code),
     };
     let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
-    let (cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
-    match run_stitch_to_memory(&views, FixedStepAligner::new(dx, dy), curve, bw, lbw, cfg) {
+    let (cfg, blender) = build_stitch_config(raw_cfg);
+    match StitchPipeline::new(FixedStepAligner::new(dx, dy), blender, cfg).stitch_to_memory(&views) {
         Ok((img, _)) => MarsStitchResult::from_image(img),
         Err(_) => MarsStitchResult::error(-5),
     }
@@ -313,13 +245,13 @@ unsafe fn stitch_fixed_to_file_common<S: FileFrameSink>(
         Err(code) => return code,
     };
     let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
-    let (cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
+    let (cfg, blender) = build_stitch_config(raw_cfg);
 
     let mut sink = match S::create_file(path_str) {
         Ok(s) => s,
         Err(_) => return -6,
     };
-    if dispatch_stitch_into(&views, FixedStepAligner::new(dx, dy), &mut sink, curve, bw, lbw, cfg).is_err() {
+    if StitchPipeline::new(FixedStepAligner::new(dx, dy), blender, cfg).stitch_into(&views, &mut sink).is_err() {
         return -5;
     }
     if sink.finish_file().is_err() {
@@ -394,7 +326,7 @@ pub unsafe extern "C" fn mars_isp_stitch_sad_v1(
         Err(code) => return MarsStitchResult::error(code),
     };
     let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
-    let (mut cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
+    let (mut cfg, blender) = build_stitch_config(raw_cfg);
     let aligner = SadAligner {
         min_overlap_x,
         max_overlap_x,
@@ -407,14 +339,14 @@ pub unsafe extern "C" fn mars_isp_stitch_sad_v1(
     };
 
     let res = if cfg.axis == Axis::Horizontal {
-        run_stitch_to_memory(&views, aligner, curve, bw, lbw, cfg)
+        StitchPipeline::new(aligner, blender, cfg).stitch_to_memory(&views)
     } else {
         let transposed: Result<Vec<ImageBuf>, StitchError> = views.iter().copied().map(transpose_view).collect();
         match transposed {
             Ok(t_bufs) => {
                 let t_views: Vec<ImageView<'_>> = t_bufs.iter().map(ImageBuf::as_view).collect();
                 cfg.axis = Axis::Horizontal;
-                run_stitch_to_memory(&t_views, aligner, curve, bw, lbw, cfg).and_then(|(stitched_t, als)| {
+                StitchPipeline::new(aligner, blender, cfg).stitch_to_memory(&t_views).and_then(|(stitched_t, als)| {
                     let img = transpose_view(stitched_t.as_view())?;
                     let mapped = als
                         .into_iter()
@@ -464,35 +396,9 @@ pub unsafe extern "C" fn mars_isp_stitch_placed_v1(
     let coords_raw = unsafe { slice::from_raw_parts(placements_xy, frame_count * 2) };
     let placements: Vec<(isize, isize)> = coords_raw.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
     let raw_cfg = if cfg_ptr.is_null() { MarsStitchConfig::default() } else { unsafe { *cfg_ptr } };
-    let (cfg, curve, bw, lbw) = build_stitch_config(raw_cfg);
-    let ramp = if curve == "linear" { RampCurve::Linear } else { RampCurve::Cosine };
-
-    let res = match curve {
-        "hard" => StitchPipeline::new(FixedStepAligner::new(0, 0), HardCutBlender, cfg)
-            .stitch_placed_to_memory(&views, &placements),
-        "overwrite" => StitchPipeline::new(FixedStepAligner::new(0, 0), OverwriteBlender, cfg)
-            .stitch_placed_to_memory(&views, &placements),
-        "multiband" => StitchPipeline::new(
-            FixedStepAligner::new(0, 0),
-            MultiBandBlender::new(lbw.unwrap_or(32), bw.unwrap_or(8)),
-            cfg,
-        )
-        .stitch_placed_to_memory(&views, &placements),
-        "twoband" => StitchPipeline::new(
-            FixedStepAligner::new(0, 0),
-            TwoBandBlender::new(lbw.unwrap_or(32), bw.unwrap_or(8)),
-            cfg,
-        )
-        .stitch_placed_to_memory(&views, &placements),
-        _ => {
-            let blender = match bw {
-                Some(w) => FeatherBlender::with_max_width(ramp, w),
-                None => FeatherBlender::new(ramp),
-            };
-            StitchPipeline::new(FixedStepAligner::new(0, 0), blender, cfg)
-                .stitch_placed_to_memory(&views, &placements)
-        }
-    };
+    let (cfg, blender) = build_stitch_config(raw_cfg);
+    let res = StitchPipeline::new(FixedStepAligner::new(0, 0), blender, cfg)
+        .stitch_placed_to_memory(&views, &placements);
     match res {
         Ok(img) => MarsStitchResult::from_image(img),
         Err(_) => MarsStitchResult::error(-5),

@@ -69,373 +69,30 @@ pub(crate) fn reflect_cfa(i: isize, len: usize) -> usize {
 }
 
 
-#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn malvar_row_u16_avx2(
-    r_m2: &[u16],
-    r_m1: &[u16],
-    r_0: &[u16],
-    r_p1: &[u16],
-    r_p2: &[u16],
-    out_row: &mut [u16],
-    width: usize,
-    red_row: bool,
-    first_is_green: bool,
-) -> usize {
-    use core::arch::x86_64::*;
-    let inner = width - 4;
-    let chunks = inner / 8;
-    let chroma_mask = if first_is_green {
-        _mm256_setr_epi32(0, -1, 0, -1, 0, -1, 0, -1)
-    } else {
-        _mm256_setr_epi32(-1, 0, -1, 0, -1, 0, -1, 0)
-    };
-    let zero = _mm256_setzero_si256();
-    let max_v = _mm256_set1_epi32(65535);
-    let eight = _mm256_set1_epi32(8);
-
-    #[inline(always)]
-    unsafe fn load8_u16(ptr: *const u16) -> __m256i {
-        unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.cast::<__m128i>())) }
-    }
-
-    #[cfg(not(target_os = "android"))]
-    let legacy = crate::settings::legacy_malvar();
-    #[cfg(target_os = "android")]
-    let legacy = false;
-    for k in 0..chunks {
-        let x = 2 + k * 8;
-        unsafe {
-            let c = load8_u16(r_0.as_ptr().add(x));
-            let u = load8_u16(r_m1.as_ptr().add(x));
-            let d = load8_u16(r_p1.as_ptr().add(x));
-            let l = load8_u16(r_0.as_ptr().add(x - 1));
-            let r = load8_u16(r_0.as_ptr().add(x + 1));
-            let uu = load8_u16(r_m2.as_ptr().add(x));
-            let dd = load8_u16(r_p2.as_ptr().add(x));
-            let ll = load8_u16(r_0.as_ptr().add(x - 2));
-            let rr = load8_u16(r_0.as_ptr().add(x + 2));
-            let ul = load8_u16(r_m1.as_ptr().add(x - 1));
-            let ur = load8_u16(r_m1.as_ptr().add(x + 1));
-            let bl = load8_u16(r_p1.as_ptr().add(x - 1));
-            let br = load8_u16(r_p1.as_ptr().add(x + 1));
-
-            let ud = _mm256_add_epi32(u, d);
-            let lr = _mm256_add_epi32(l, r);
-            let uudd = _mm256_add_epi32(uu, dd);
-            let llrr = _mm256_add_epi32(ll, rr);
-            let cross = _mm256_add_epi32(uudd, llrr);
-            let diag = _mm256_add_epi32(_mm256_add_epi32(ul, ur), _mm256_add_epi32(bl, br));
-
-            let g_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_sub_epi32(
-                    _mm256_add_epi32(_mm256_slli_epi32::<2>(_mm256_add_epi32(ud, lr)), _mm256_slli_epi32::<3>(c)),
-                    _mm256_slli_epi32::<1>(cross),
-                ),
-                eight,
-            ));
-            let o_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_sub_epi32(
-                    _mm256_add_epi32(_mm256_slli_epi32::<2>(diag), _mm256_mullo_epi32(c, _mm256_set1_epi32(12))),
-                    _mm256_mullo_epi32(cross, _mm256_set1_epi32(3)),
-                ),
-                eight,
-            ));
-            let ten_c = _mm256_mullo_epi32(c, _mm256_set1_epi32(10));
-            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
-            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
-            let h_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_add_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(lr)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, horizontal2)),
-                    ),
-                    vertical2,
-                ),
-                eight,
-            ));
-            let v_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_add_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(ud)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, vertical2)),
-                    ),
-                    horizontal2,
-                ),
-                eight,
-            ));
-
-            let g = _mm256_min_epi32(_mm256_max_epi32(_mm256_blendv_epi8(c, g_at_c, chroma_mask), zero), max_v);
-            let (rv, bv) = if red_row {
-                (_mm256_blendv_epi8(h_val, c, chroma_mask), _mm256_blendv_epi8(v_val, o_at_c, chroma_mask))
-            } else {
-                (_mm256_blendv_epi8(v_val, o_at_c, chroma_mask), _mm256_blendv_epi8(h_val, c, chroma_mask))
-            };
-            let r_cl = _mm256_min_epi32(_mm256_max_epi32(rv, zero), max_v);
-            let b_cl = _mm256_min_epi32(_mm256_max_epi32(bv, zero), max_v);
-
-            let mut r_arr = [0i32; 8];
-            let mut g_arr = [0i32; 8];
-            let mut b_arr = [0i32; 8];
-            _mm256_storeu_si256(r_arr.as_mut_ptr().cast::<__m256i>(), r_cl);
-            _mm256_storeu_si256(g_arr.as_mut_ptr().cast::<__m256i>(), g);
-            _mm256_storeu_si256(b_arr.as_mut_ptr().cast::<__m256i>(), b_cl);
-            let dst = out_row.as_mut_ptr().add(x * 3);
-            for i in 0..8 {
-                *dst.add(i * 3) = r_arr[i] as u16;
-                *dst.add(i * 3 + 1) = g_arr[i] as u16;
-                *dst.add(i * 3 + 2) = b_arr[i] as u16;
-            }
-        }
-    }
-    chunks * 8
+/// Widen exactly one vector of Bayer samples to signed lanes.
+/// Callers guarantee enough input samples and the required CPU features.
+pub(crate) trait MalvarLoad: Sized {
+    const MAX_DN: i32;
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    unsafe fn load8(ptr: *const Self) -> core::arch::x86_64::__m256i;
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn load4(ptr: *const Self) -> core::arch::aarch64::int32x4_t;
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn malvar_row_u8_avx2(
-    r_m2: &[u8],
-    r_m1: &[u8],
-    r_0: &[u8],
-    r_p1: &[u8],
-    r_p2: &[u8],
-    out_row: &mut [u8],
-    width: usize,
-    red_row: bool,
-    first_is_green: bool,
-) -> usize {
-    use core::arch::x86_64::*;
-    let inner = width - 4;
-    let chunks = inner / 8;
-    let chroma_mask = if first_is_green {
-        _mm256_setr_epi32(0, -1, 0, -1, 0, -1, 0, -1)
-    } else {
-        _mm256_setr_epi32(-1, 0, -1, 0, -1, 0, -1, 0)
-    };
-    let zero = _mm256_setzero_si256();
-    let max_v = _mm256_set1_epi32(255);
-    let eight = _mm256_set1_epi32(8);
+impl MalvarLoad for u8 {
+    const MAX_DN: i32 = u8::MAX as i32;
 
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
     #[inline(always)]
-    unsafe fn load8_u8(ptr: *const u8) -> __m256i {
+    unsafe fn load8(ptr: *const u8) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::*;
         unsafe { _mm256_cvtepu8_epi32(_mm_loadl_epi64(ptr.cast::<__m128i>())) }
     }
 
-    #[cfg(not(target_os = "android"))]
-    let legacy = crate::settings::legacy_malvar();
-    #[cfg(target_os = "android")]
-    let legacy = false;
-    for k in 0..chunks {
-        let x = 2 + k * 8;
-        unsafe {
-            let c = load8_u8(r_0.as_ptr().add(x));
-            let u = load8_u8(r_m1.as_ptr().add(x));
-            let d = load8_u8(r_p1.as_ptr().add(x));
-            let l = load8_u8(r_0.as_ptr().add(x - 1));
-            let r = load8_u8(r_0.as_ptr().add(x + 1));
-            let uu = load8_u8(r_m2.as_ptr().add(x));
-            let dd = load8_u8(r_p2.as_ptr().add(x));
-            let ll = load8_u8(r_0.as_ptr().add(x - 2));
-            let rr = load8_u8(r_0.as_ptr().add(x + 2));
-            let ul = load8_u8(r_m1.as_ptr().add(x - 1));
-            let ur = load8_u8(r_m1.as_ptr().add(x + 1));
-            let bl = load8_u8(r_p1.as_ptr().add(x - 1));
-            let br = load8_u8(r_p1.as_ptr().add(x + 1));
-
-            let ud = _mm256_add_epi32(u, d);
-            let lr = _mm256_add_epi32(l, r);
-            let uudd = _mm256_add_epi32(uu, dd);
-            let llrr = _mm256_add_epi32(ll, rr);
-            let cross = _mm256_add_epi32(uudd, llrr);
-            let diag = _mm256_add_epi32(_mm256_add_epi32(ul, ur), _mm256_add_epi32(bl, br));
-
-            let g_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_sub_epi32(
-                    _mm256_add_epi32(_mm256_slli_epi32::<2>(_mm256_add_epi32(ud, lr)), _mm256_slli_epi32::<3>(c)),
-                    _mm256_slli_epi32::<1>(cross),
-                ),
-                eight,
-            ));
-            let o_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_sub_epi32(
-                    _mm256_add_epi32(_mm256_slli_epi32::<2>(diag), _mm256_mullo_epi32(c, _mm256_set1_epi32(12))),
-                    _mm256_mullo_epi32(cross, _mm256_set1_epi32(3)),
-                ),
-                eight,
-            ));
-            let ten_c = _mm256_mullo_epi32(c, _mm256_set1_epi32(10));
-            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
-            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
-            let h_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_add_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(lr)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, horizontal2)),
-                    ),
-                    vertical2,
-                ),
-                eight,
-            ));
-            let v_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
-                _mm256_add_epi32(
-                    _mm256_sub_epi32(
-                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(ud)),
-                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, vertical2)),
-                    ),
-                    horizontal2,
-                ),
-                eight,
-            ));
-
-            let g = _mm256_min_epi32(_mm256_max_epi32(_mm256_blendv_epi8(c, g_at_c, chroma_mask), zero), max_v);
-            let (rv, bv) = if red_row {
-                (_mm256_blendv_epi8(h_val, c, chroma_mask), _mm256_blendv_epi8(v_val, o_at_c, chroma_mask))
-            } else {
-                (_mm256_blendv_epi8(v_val, o_at_c, chroma_mask), _mm256_blendv_epi8(h_val, c, chroma_mask))
-            };
-            let r_cl = _mm256_min_epi32(_mm256_max_epi32(rv, zero), max_v);
-            let b_cl = _mm256_min_epi32(_mm256_max_epi32(bv, zero), max_v);
-
-            let mut r_arr = [0i32; 8];
-            let mut g_arr = [0i32; 8];
-            let mut b_arr = [0i32; 8];
-            _mm256_storeu_si256(r_arr.as_mut_ptr().cast::<__m256i>(), r_cl);
-            _mm256_storeu_si256(g_arr.as_mut_ptr().cast::<__m256i>(), g);
-            _mm256_storeu_si256(b_arr.as_mut_ptr().cast::<__m256i>(), b_cl);
-            let dst = out_row.as_mut_ptr().add(x * 3);
-            for i in 0..8 {
-                *dst.add(i * 3) = r_arr[i] as u8;
-                *dst.add(i * 3 + 1) = g_arr[i] as u8;
-                *dst.add(i * 3 + 2) = b_arr[i] as u8;
-            }
-        }
-    }
-    chunks * 8
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(super) unsafe fn malvar_row_u16_neon(
-    r_m2: &[u16],
-    r_m1: &[u16],
-    r_0: &[u16],
-    r_p1: &[u16],
-    r_p2: &[u16],
-    out_row: &mut [u16],
-    width: usize,
-    red_row: bool,
-    first_is_green: bool,
-) -> usize {
-    use core::arch::aarch64::*;
-    let inner = width - 4;
-    let chunks = inner / 4;
-    let mask_arr: [u32; 4] = if first_is_green { [0, !0, 0, !0] } else { [!0, 0, !0, 0] };
-    let chroma_mask = unsafe { vld1q_u32(mask_arr.as_ptr()) };
-    let zero = unsafe { vdupq_n_s32(0) };
-    let max_v = unsafe { vdupq_n_s32(65535) };
-    let eight = unsafe { vdupq_n_s32(8) };
-
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    unsafe fn load4_u16(ptr: *const u16) -> int32x4_t {
-        unsafe { vreinterpretq_s32_u32(vmovl_u16(vld1_u16(ptr))) }
-    }
-
-    #[cfg(not(target_os = "android"))]
-    let legacy = crate::settings::legacy_malvar();
-    #[cfg(target_os = "android")]
-    let legacy = false;
-    for k in 0..chunks {
-        let x = 2 + k * 4;
-        unsafe {
-            let c = load4_u16(r_0.as_ptr().add(x));
-            let u = load4_u16(r_m1.as_ptr().add(x));
-            let d = load4_u16(r_p1.as_ptr().add(x));
-            let l = load4_u16(r_0.as_ptr().add(x - 1));
-            let r = load4_u16(r_0.as_ptr().add(x + 1));
-            let uu = load4_u16(r_m2.as_ptr().add(x));
-            let dd = load4_u16(r_p2.as_ptr().add(x));
-            let ll = load4_u16(r_0.as_ptr().add(x - 2));
-            let rr = load4_u16(r_0.as_ptr().add(x + 2));
-            let ul = load4_u16(r_m1.as_ptr().add(x - 1));
-            let ur = load4_u16(r_m1.as_ptr().add(x + 1));
-            let bl = load4_u16(r_p1.as_ptr().add(x - 1));
-            let br = load4_u16(r_p1.as_ptr().add(x + 1));
-
-            let ud = vaddq_s32(u, d);
-            let lr = vaddq_s32(l, r);
-            let uudd = vaddq_s32(uu, dd);
-            let llrr = vaddq_s32(ll, rr);
-            let cross = vaddq_s32(uudd, llrr);
-            let diag = vaddq_s32(vaddq_s32(ul, ur), vaddq_s32(bl, br));
-
-            let g_at_c = vshrq_n_s32::<4>(vaddq_s32(
-                vsubq_s32(vaddq_s32(vshlq_n_s32::<2>(vaddq_s32(ud, lr)), vshlq_n_s32::<3>(c)), vshlq_n_s32::<1>(cross)),
-                eight,
-            ));
-            let o_at_c = vshrq_n_s32::<4>(vaddq_s32(
-                vsubq_s32(vaddq_s32(vshlq_n_s32::<2>(diag), vmulq_n_s32(c, 12)), vmulq_n_s32(cross, 3)),
-                eight,
-            ));
-            let ten_c = vmulq_n_s32(c, 10);
-            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
-            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
-            let h_val = vshrq_n_s32::<4>(vaddq_s32(
-                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(lr)), vshlq_n_s32::<1>(vaddq_s32(diag, horizontal2))), vertical2),
-                eight,
-            ));
-            let v_val = vshrq_n_s32::<4>(vaddq_s32(
-                vaddq_s32(vsubq_s32(vaddq_s32(ten_c, vshlq_n_s32::<3>(ud)), vshlq_n_s32::<1>(vaddq_s32(diag, vertical2))), horizontal2),
-                eight,
-            ));
-
-            let g = vminq_s32(vmaxq_s32(vbslq_s32(chroma_mask, g_at_c, c), zero), max_v);
-            let (rv, bv) = if red_row {
-                (vbslq_s32(chroma_mask, c, h_val), vbslq_s32(chroma_mask, o_at_c, v_val))
-            } else {
-                (vbslq_s32(chroma_mask, o_at_c, v_val), vbslq_s32(chroma_mask, c, h_val))
-            };
-            let r_cl = vminq_s32(vmaxq_s32(rv, zero), max_v);
-            let b_cl = vminq_s32(vmaxq_s32(bv, zero), max_v);
-
-            let mut ra = [0i32; 4];
-            let mut ga = [0i32; 4];
-            let mut ba = [0i32; 4];
-            vst1q_s32(ra.as_mut_ptr(), r_cl);
-            vst1q_s32(ga.as_mut_ptr(), g);
-            vst1q_s32(ba.as_mut_ptr(), b_cl);
-            let dst = out_row.as_mut_ptr().add(x * 3);
-            for i in 0..4 {
-                *dst.add(i * 3) = ra[i] as u16;
-                *dst.add(i * 3 + 1) = ga[i] as u16;
-                *dst.add(i * 3 + 2) = ba[i] as u16;
-            }
-        }
-    }
-    chunks * 4
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(super) unsafe fn malvar_row_u8_neon(
-    r_m2: &[u8],
-    r_m1: &[u8],
-    r_0: &[u8],
-    r_p1: &[u8],
-    r_p2: &[u8],
-    out_row: &mut [u8],
-    width: usize,
-    red_row: bool,
-    first_is_green: bool,
-) -> usize {
-    use core::arch::aarch64::*;
-    let inner = width - 4;
-    let chunks = inner / 4;
-    let mask_arr: [u32; 4] = if first_is_green { [0, !0, 0, !0] } else { [!0, 0, !0, 0] };
-    let chroma_mask = unsafe { vld1q_u32(mask_arr.as_ptr()) };
-    let zero = unsafe { vdupq_n_s32(0) };
-    let max_v = unsafe { vdupq_n_s32(255) };
-    let eight = unsafe { vdupq_n_s32(8) };
-
-    #[inline(always)]
-    unsafe fn load4_u8(ptr: *const u8) -> int32x4_t {
+    unsafe fn load4(ptr: *const u8) -> core::arch::aarch64::int32x4_t {
+        use core::arch::aarch64::*;
         unsafe {
             let b = [
                 i32::from(*ptr),
@@ -446,6 +103,163 @@ pub(super) unsafe fn malvar_row_u8_neon(
             vld1q_s32(b.as_ptr())
         }
     }
+}
+
+impl MalvarLoad for u16 {
+    const MAX_DN: i32 = u16::MAX as i32;
+
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    #[inline(always)]
+    unsafe fn load8(ptr: *const u16) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::*;
+        unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.cast::<__m128i>())) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn load4(ptr: *const u16) -> core::arch::aarch64::int32x4_t {
+        use core::arch::aarch64::*;
+        unsafe { vreinterpretq_s32_u32(vmovl_u16(vld1_u16(ptr))) }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn malvar_row_avx2<T: Sample>(
+    r_m2: &[T],
+    r_m1: &[T],
+    r_0: &[T],
+    r_p1: &[T],
+    r_p2: &[T],
+    out_row: &mut [T],
+    width: usize,
+    red_row: bool,
+    first_is_green: bool,
+) -> usize {
+    use core::arch::x86_64::*;
+    let inner = width - 4;
+    let chunks = inner / 8;
+    let chroma_mask = if first_is_green {
+        _mm256_setr_epi32(0, -1, 0, -1, 0, -1, 0, -1)
+    } else {
+        _mm256_setr_epi32(-1, 0, -1, 0, -1, 0, -1, 0)
+    };
+    let zero = _mm256_setzero_si256();
+    let max_v = _mm256_set1_epi32(T::MAX_DN);
+    let eight = _mm256_set1_epi32(8);
+
+    #[cfg(not(target_os = "android"))]
+    let legacy = crate::settings::legacy_malvar();
+    #[cfg(target_os = "android")]
+    let legacy = false;
+    for k in 0..chunks {
+        let x = 2 + k * 8;
+        unsafe {
+            let c = T::load8(r_0.as_ptr().add(x));
+            let u = T::load8(r_m1.as_ptr().add(x));
+            let d = T::load8(r_p1.as_ptr().add(x));
+            let l = T::load8(r_0.as_ptr().add(x - 1));
+            let r = T::load8(r_0.as_ptr().add(x + 1));
+            let uu = T::load8(r_m2.as_ptr().add(x));
+            let dd = T::load8(r_p2.as_ptr().add(x));
+            let ll = T::load8(r_0.as_ptr().add(x - 2));
+            let rr = T::load8(r_0.as_ptr().add(x + 2));
+            let ul = T::load8(r_m1.as_ptr().add(x - 1));
+            let ur = T::load8(r_m1.as_ptr().add(x + 1));
+            let bl = T::load8(r_p1.as_ptr().add(x - 1));
+            let br = T::load8(r_p1.as_ptr().add(x + 1));
+
+            let ud = _mm256_add_epi32(u, d);
+            let lr = _mm256_add_epi32(l, r);
+            let uudd = _mm256_add_epi32(uu, dd);
+            let llrr = _mm256_add_epi32(ll, rr);
+            let cross = _mm256_add_epi32(uudd, llrr);
+            let diag = _mm256_add_epi32(_mm256_add_epi32(ul, ur), _mm256_add_epi32(bl, br));
+
+            let g_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_add_epi32(_mm256_slli_epi32::<2>(_mm256_add_epi32(ud, lr)), _mm256_slli_epi32::<3>(c)),
+                    _mm256_slli_epi32::<1>(cross),
+                ),
+                eight,
+            ));
+            let o_at_c = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_add_epi32(_mm256_slli_epi32::<2>(diag), _mm256_mullo_epi32(c, _mm256_set1_epi32(12))),
+                    _mm256_mullo_epi32(cross, _mm256_set1_epi32(3)),
+                ),
+                eight,
+            ));
+            let ten_c = _mm256_mullo_epi32(c, _mm256_set1_epi32(10));
+            // At green, the distance-two weights are -2 along the interpolation axis and +1 across.
+            let (horizontal2, vertical2) = if legacy { (uudd, llrr) } else { (llrr, uudd) };
+            let h_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(lr)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, horizontal2)),
+                    ),
+                    vertical2,
+                ),
+                eight,
+            ));
+            let v_val = _mm256_srai_epi32::<4>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_add_epi32(ten_c, _mm256_slli_epi32::<3>(ud)),
+                        _mm256_slli_epi32::<1>(_mm256_add_epi32(diag, vertical2)),
+                    ),
+                    horizontal2,
+                ),
+                eight,
+            ));
+
+            let g = _mm256_min_epi32(_mm256_max_epi32(_mm256_blendv_epi8(c, g_at_c, chroma_mask), zero), max_v);
+            let (rv, bv) = if red_row {
+                (_mm256_blendv_epi8(h_val, c, chroma_mask), _mm256_blendv_epi8(v_val, o_at_c, chroma_mask))
+            } else {
+                (_mm256_blendv_epi8(v_val, o_at_c, chroma_mask), _mm256_blendv_epi8(h_val, c, chroma_mask))
+            };
+            let r_cl = _mm256_min_epi32(_mm256_max_epi32(rv, zero), max_v);
+            let b_cl = _mm256_min_epi32(_mm256_max_epi32(bv, zero), max_v);
+
+            let mut r_arr = [0i32; 8];
+            let mut g_arr = [0i32; 8];
+            let mut b_arr = [0i32; 8];
+            _mm256_storeu_si256(r_arr.as_mut_ptr().cast::<__m256i>(), r_cl);
+            _mm256_storeu_si256(g_arr.as_mut_ptr().cast::<__m256i>(), g);
+            _mm256_storeu_si256(b_arr.as_mut_ptr().cast::<__m256i>(), b_cl);
+            let dst = out_row.as_mut_ptr().add(x * 3);
+            for i in 0..8 {
+                *dst.add(i * 3) = T::from_u32(r_arr[i] as u32);
+                *dst.add(i * 3 + 1) = T::from_u32(g_arr[i] as u32);
+                *dst.add(i * 3 + 2) = T::from_u32(b_arr[i] as u32);
+            }
+        }
+    }
+    chunks * 8
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) unsafe fn malvar_row_neon<T: Sample>(
+    r_m2: &[T],
+    r_m1: &[T],
+    r_0: &[T],
+    r_p1: &[T],
+    r_p2: &[T],
+    out_row: &mut [T],
+    width: usize,
+    red_row: bool,
+    first_is_green: bool,
+) -> usize {
+    use core::arch::aarch64::*;
+    let inner = width - 4;
+    let chunks = inner / 4;
+    let mask_arr: [u32; 4] = if first_is_green { [0, !0, 0, !0] } else { [!0, 0, !0, 0] };
+    let chroma_mask = unsafe { vld1q_u32(mask_arr.as_ptr()) };
+    let zero = unsafe { vdupq_n_s32(0) };
+    let max_v = unsafe { vdupq_n_s32(T::MAX_DN) };
+    let eight = unsafe { vdupq_n_s32(8) };
 
     #[cfg(not(target_os = "android"))]
     let legacy = crate::settings::legacy_malvar();
@@ -454,19 +268,19 @@ pub(super) unsafe fn malvar_row_u8_neon(
     for k in 0..chunks {
         let x = 2 + k * 4;
         unsafe {
-            let c = load4_u8(r_0.as_ptr().add(x));
-            let u = load4_u8(r_m1.as_ptr().add(x));
-            let d = load4_u8(r_p1.as_ptr().add(x));
-            let l = load4_u8(r_0.as_ptr().add(x - 1));
-            let r = load4_u8(r_0.as_ptr().add(x + 1));
-            let uu = load4_u8(r_m2.as_ptr().add(x));
-            let dd = load4_u8(r_p2.as_ptr().add(x));
-            let ll = load4_u8(r_0.as_ptr().add(x - 2));
-            let rr = load4_u8(r_0.as_ptr().add(x + 2));
-            let ul = load4_u8(r_m1.as_ptr().add(x - 1));
-            let ur = load4_u8(r_m1.as_ptr().add(x + 1));
-            let bl = load4_u8(r_p1.as_ptr().add(x - 1));
-            let br = load4_u8(r_p1.as_ptr().add(x + 1));
+            let c = T::load4(r_0.as_ptr().add(x));
+            let u = T::load4(r_m1.as_ptr().add(x));
+            let d = T::load4(r_p1.as_ptr().add(x));
+            let l = T::load4(r_0.as_ptr().add(x - 1));
+            let r = T::load4(r_0.as_ptr().add(x + 1));
+            let uu = T::load4(r_m2.as_ptr().add(x));
+            let dd = T::load4(r_p2.as_ptr().add(x));
+            let ll = T::load4(r_0.as_ptr().add(x - 2));
+            let rr = T::load4(r_0.as_ptr().add(x + 2));
+            let ul = T::load4(r_m1.as_ptr().add(x - 1));
+            let ur = T::load4(r_m1.as_ptr().add(x + 1));
+            let bl = T::load4(r_p1.as_ptr().add(x - 1));
+            let br = T::load4(r_p1.as_ptr().add(x + 1));
 
             let ud = vaddq_s32(u, d);
             let lr = vaddq_s32(l, r);
@@ -512,9 +326,9 @@ pub(super) unsafe fn malvar_row_u8_neon(
             vst1q_s32(ba.as_mut_ptr(), b_cl);
             let dst = out_row.as_mut_ptr().add(x * 3);
             for i in 0..4 {
-                *dst.add(i * 3) = ra[i] as u8;
-                *dst.add(i * 3 + 1) = ga[i] as u8;
-                *dst.add(i * 3 + 2) = ba[i] as u8;
+                *dst.add(i * 3) = T::from_u32(ra[i] as u32);
+                *dst.add(i * 3 + 1) = T::from_u32(ga[i] as u32);
+                *dst.add(i * 3 + 2) = T::from_u32(ba[i] as u32);
             }
         }
     }

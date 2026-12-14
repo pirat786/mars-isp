@@ -47,6 +47,37 @@ impl Default for StitchConfig {
     }
 }
 
+fn validate_frames(frames: &[ImageView<'_>]) -> Result<(), StitchError> {
+    let expected = frames.first().ok_or(StitchError::EmptyInput)?.format;
+    for frame in &frames[1..] {
+        if frame.format != expected {
+            return Err(StitchError::FormatMismatch { expected, actual: frame.format });
+        }
+    }
+    Ok(())
+}
+
+/// Both placement modes translate the top-left corner to the canvas origin.
+fn init_canvas(
+    sink: &mut impl FrameSink,
+    frames: &[ImageView<'_>],
+    positions: impl ExactSizeIterator<Item = (isize, isize)>,
+) -> Result<(isize, isize), StitchError> {
+    if positions.len() != frames.len() { return Err(StitchError::EmptyInput); }
+    let (mut left, mut top) = (isize::MAX, isize::MAX);
+    let (mut right, mut bottom) = (isize::MIN, isize::MIN);
+    for ((x, y), frame) in positions.zip(frames) {
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x.checked_add_unsigned(frame.width).ok_or(StitchError::OutOfBounds)?);
+        bottom = bottom.max(y.checked_add_unsigned(frame.height).ok_or(StitchError::OutOfBounds)?);
+    }
+    let width = right.checked_sub(left).ok_or(StitchError::OutOfBounds)?;
+    let height = bottom.checked_sub(top).ok_or(StitchError::OutOfBounds)?;
+    sink.init(width as usize, height as usize, frames[0].format)?;
+    Ok((left, top))
+}
+
 /// Composable stitching pipeline.
 pub struct StitchPipeline<A: Aligner, B: Blender> {
     pub aligner: A,
@@ -64,11 +95,10 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
     }
 
     /// Stitches a sequence of frames into an `ImageBuf` in memory.
-    #[allow(dead_code)]
-    pub fn stitch_to_memory(&self, frames: &[ImageView<'_>]) -> Result<ImageBuf, StitchError> {
+    pub fn stitch_to_memory(&self, frames: &[ImageView<'_>]) -> Result<(ImageBuf, Vec<Alignment>), StitchError> {
         let mut canvas = MemoryCanvas::new();
-        self.stitch_into(frames, &mut canvas)?;
-        canvas.into_image()
+        let alignments = self.stitch_into(frames, &mut canvas)?;
+        Ok((canvas.into_image()?, alignments))
     }
 
     /// Stitches frames at explicit `(x, y)` placements into an `ImageBuf` in memory.
@@ -92,37 +122,9 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
         placements: &[(isize, isize)],
         sink: &mut S,
     ) -> Result<(), StitchError> {
-        if frames.is_empty() || frames.len() != placements.len() {
-            return Err(StitchError::EmptyInput);
-        }
+        validate_frames(frames)?;
         let format = frames[0].format;
-        for f in frames.iter().skip(1) {
-            if f.format != format {
-                return Err(StitchError::FormatMismatch {
-                    expected: format,
-                    actual: f.format,
-                });
-            }
-        }
-
-        let min_x = placements.iter().map(|p| p.0).min().unwrap_or(0);
-        let min_y = placements.iter().map(|p| p.1).min().unwrap_or(0);
-        let max_x = placements
-            .iter()
-            .zip(frames.iter())
-            .map(|(p, f)| p.0 + f.width as isize)
-            .max()
-            .unwrap_or(0);
-        let max_y = placements
-            .iter()
-            .zip(frames.iter())
-            .map(|(p, f)| p.1 + f.height as isize)
-            .max()
-            .unwrap_or(0);
-
-        let total_w = (max_x - min_x).max(1) as usize;
-        let total_h = (max_y - min_y).max(1) as usize;
-        sink.init(total_w, total_h, format)?;
+        let (min_x, min_y) = init_canvas(sink, frames, placements.iter().copied())?;
 
         let mut placed: Vec<(isize, isize, usize, usize)> = Vec::with_capacity(frames.len());
         for (&(px, py), &frame) in placements.iter().zip(frames.iter()) {
@@ -175,20 +177,7 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
         frames: &[ImageView<'_>],
         sink: &mut S,
     ) -> Result<Vec<Alignment>, StitchError> {
-        if frames.is_empty() {
-            return Err(StitchError::EmptyInput);
-        }
-
-        let format = frames[0].format;
-        for f in frames.iter().skip(1) {
-            if f.format != format {
-                return Err(StitchError::FormatMismatch {
-                    expected: format,
-                    actual: f.format,
-                });
-            }
-        }
-
+        validate_frames(frames)?;
         let mut placements: Vec<(isize, isize, usize)> = Vec::with_capacity(frames.len());
         let mut alignments: Vec<Alignment> = Vec::with_capacity(frames.len().saturating_sub(1));
 
@@ -202,45 +191,18 @@ impl<A: Aligner, B: Blender> StitchPipeline<A, B> {
             let align = self.aligner.align(prev, next)?;
             alignments.push(align);
 
-            match self.config.axis {
-                Axis::Horizontal => {
-                    let prev_end = cur_x + prev.width as isize;
-                    cur_x += align.dx;
-                    cur_y += align.dy;
-                    let overlap_x = (prev_end - cur_x).max(0) as usize;
-                    placements.push((cur_x, cur_y, overlap_x));
-                }
-                Axis::Vertical => {
-                    let prev_end_y = cur_y + prev.height as isize;
-                    cur_x += align.dx;
-                    cur_y += align.dy;
-                    let overlap_y = (prev_end_y - cur_y).max(0) as usize;
-                    placements.push((cur_x, cur_y, overlap_y));
-                }
-            }
+            cur_x = cur_x.checked_add(align.dx).ok_or(StitchError::OutOfBounds)?;
+            cur_y = cur_y.checked_add(align.dy).ok_or(StitchError::OutOfBounds)?;
+            let (size, step) = match self.config.axis {
+                Axis::Horizontal => (prev.width, align.dx),
+                Axis::Vertical => (prev.height, align.dy),
+            };
+            let overlap = size.saturating_add_signed(step.saturating_neg());
+            placements.push((cur_x, cur_y, overlap));
         }
 
-        let min_x = placements.iter().map(|p| p.0).min().unwrap_or(0);
-        let min_y = placements.iter().map(|p| p.1).min().unwrap_or(0);
-
-        let max_x = placements
-            .iter()
-            .zip(frames.iter())
-            .map(|(p, f)| p.0 + f.width as isize)
-            .max()
-            .unwrap_or(0);
-        let max_y = placements
-            .iter()
-            .zip(frames.iter())
-            .map(|(p, f)| p.1 + f.height as isize)
-            .max()
-            .unwrap_or(0);
-
-        let total_w = (max_x - min_x).max(1) as usize;
-        let total_h = (max_y - min_y).max(1) as usize;
-
-        sink.init(total_w, total_h, format)?;
-
+        let origins = placements.iter().map(|&(x, y, _)| (x, y));
+        let (min_x, min_y) = init_canvas(sink, frames, origins)?;
         let mut series = SeriesGain::new();
         for (idx, ((px, py, overlap), frame)) in
             placements.into_iter().zip(frames.iter().copied()).enumerate()
@@ -285,24 +247,7 @@ impl SeriesGain {
         );
         if config.gain_match && previous.is_some() && overlap > 0 {
             let prev = previous.unwrap();
-            let local = match config.axis {
-                Axis::Horizontal => compute_overlap_gains(
-                    prev,
-                    frame,
-                    overlap,
-                    dy,
-                    config.gain_mode,
-                    (g_min, g_max),
-                ),
-                Axis::Vertical => compute_overlap_gains_vertical(
-                    prev,
-                    frame,
-                    overlap,
-                    dx,
-                    config.gain_mode,
-                    (g_min, g_max),
-                ),
-            };
+            let local = compute_overlap_gains(prev, frame, config, overlap, dx, dy, (g_min, g_max));
             let anchor = config.gain_anchor.clamp(0.0, 1.0);
             for c in 0..4 {
                 let g = (gains[c] * local[c]).powf(1.0 - anchor);
@@ -396,77 +341,36 @@ fn finalize_overlap_gains(
 }
 
 fn compute_overlap_gains(
-    prev: ImageView<'_>,
-    next: ImageView<'_>,
-    overlap_x: usize,
-    dy: isize,
-    mode: GainMode,
-    clamp_range: (f32, f32),
+    prev: ImageView<'_>, next: ImageView<'_>, config: StitchConfig,
+    overlap: usize, dx: isize, dy: isize, clamp: (f32, f32),
 ) -> [f32; 4] {
-    let ov = overlap_x.min(prev.width).min(next.width);
-    if ov == 0 {
-        return [1.0; 4];
-    }
-    let y_start = 0isize.max(dy) as usize;
-    let y_end = (prev.height as isize).min(next.height as isize + dy).max(0) as usize;
-    if y_end <= y_start {
-        return [1.0; 4];
-    }
+    // Along the stitch axis use the trailing strip. Across it account for drift.
+    let along = |a: usize, b: usize| {
+        let n = overlap.min(a).min(b);
+        (a - n, 0, n)
+    };
+    let across = |a: usize, b: usize, delta: isize| {
+        let p = delta.max(0) as usize;
+        let q = delta.min(0).unsigned_abs();
+        (p, q, a.saturating_sub(p).min(b.saturating_sub(q)))
+    };
+    let ((px, nx, width), (py, ny, height)) = match config.axis {
+        Axis::Horizontal => (along(prev.width, next.width), across(prev.height, next.height, dy)),
+        Axis::Vertical => (across(prev.width, next.width, dx), along(prev.height, next.height)),
+    };
+    if width == 0 || height == 0 { return [1.0; 4]; }
     let channels = prev.format.channels();
-    let prev_x0 = prev.width - ov;
     let mut sum_prev = [0u64; 4];
     let mut sum_next = [0u64; 4];
-
-    for y in (y_start..y_end).step_by(2) {
-        let p_row = prev.row(y);
-        let n_row = next.row((y as isize - dy) as usize);
-        for x in (0..ov).step_by(2) {
-            let pi = (prev_x0 + x) * channels;
-            let ni = x * channels;
+    for y in (0..height).step_by(2) {
+        let a = &prev.row(py + y)[px * channels..];
+        let b = &next.row(ny + y)[nx * channels..];
+        for x in (0..width).step_by(2) {
             for c in 0..channels {
-                sum_prev[c] += p_row[pi + c] as u64;
-                sum_next[c] += n_row[ni + c] as u64;
+                sum_prev[c] += a[x * channels + c] as u64;
+                sum_next[c] += b[x * channels + c] as u64;
             }
         }
     }
-
-    finalize_overlap_gains(&sum_prev, &sum_next, channels, mode, clamp_range)
-}
-
-fn compute_overlap_gains_vertical(
-    prev: ImageView<'_>,
-    next: ImageView<'_>,
-    overlap_y: usize,
-    dx: isize,
-    mode: GainMode,
-    clamp_range: (f32, f32),
-) -> [f32; 4] {
-    let ov = overlap_y.min(prev.height).min(next.height);
-    if ov == 0 {
-        return [1.0; 4];
-    }
-    let x_start = 0isize.max(dx) as usize;
-    let x_end = (prev.width as isize).min(next.width as isize + dx).max(0) as usize;
-    if x_end <= x_start {
-        return [1.0; 4];
-    }
-    let channels = prev.format.channels();
-    let prev_y0 = prev.height - ov;
-    let mut sum_prev = [0u64; 4];
-    let mut sum_next = [0u64; 4];
-
-    for y in (0..ov).step_by(2) {
-        let p_row = prev.row(prev_y0 + y);
-        let n_row = next.row(y);
-        for x in (x_start..x_end).step_by(2) {
-            let pi = x * channels;
-            let ni = (x as isize - dx) as usize * channels;
-            for c in 0..channels {
-                sum_prev[c] += p_row[pi + c] as u64;
-                sum_next[c] += n_row[ni + c] as u64;
-            }
-        }
-    }
-
-    finalize_overlap_gains(&sum_prev, &sum_next, channels, mode, clamp_range)
+    finalize_overlap_gains(&sum_prev, &sum_next, channels, config.gain_mode, clamp)
 }
