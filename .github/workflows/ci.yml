@@ -59,7 +59,17 @@ jobs:
       - name: Configure Zig GLIBC linkers
         run: |
           printf '#!/bin/sh\nexec python -m ziglang cc -target x86_64-linux-gnu.2.17 "$@"\n' > /tmp/zig-x86_64-cc
-          printf '#!/bin/sh\nexec python -m ziglang cc -target aarch64-linux-gnu.2.31 "$@"\n' > /tmp/zig-aarch64-cc
+          cat <<'EOF' > /tmp/zig-aarch64-cc
+          #!/usr/bin/env bash
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              -Wl,--fix-cortex-a53-843419|--fix-cortex-a53-843419) continue ;;
+            esac
+            args+=("$a")
+          done
+          exec python -m ziglang cc -target aarch64-linux-gnu.2.31 "${args[@]}"
+          EOF
           chmod +x /tmp/zig-x86_64-cc /tmp/zig-aarch64-cc
       - run: cargo test --locked
       - name: Build Linux x86_64 (.so against GLIBC 2.17)
