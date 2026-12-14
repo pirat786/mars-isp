@@ -438,7 +438,7 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
             let eff_mode = if mode == 5 { 0 } else { mode };
             #[allow(unused_variables)]
             let use_avx2 = crate::has_avx2();
-            parallel_zip_rows(s, d, array_chunk(), array_chunk(), rows, len, 131_072, |_, sc, dc| {
+            parallel_zip_rows(s, d, array_chunk(), array_chunk(), rows, len, 524_288, |_, sc, dc| {
                 #[allow(unused_mut)]
                 let mut i = 0usize;
                 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
@@ -462,6 +462,27 @@ pub unsafe extern "C" fn mars_isp_threshold_v1(
                         k
                     }
                     i = unsafe { thresh_bin_avx2(sc, dc, thr_val, mv) };
+                }
+                #[cfg(all(target_arch = "aarch64", not(target_os = "android")))]
+                if eff_mode == 0 && crate::settings::current().disable_avx2 == 0 {
+                    #[target_feature(enable = "neon")]
+                    unsafe fn thresh_bin_neon(sc: &[u8], dc: &mut [u8], thr: u8, mv: u8) -> usize {
+                        use core::arch::aarch64::*;
+                        let t_v = vdupq_n_u8(thr);
+                        let m_v = vdupq_n_u8(mv);
+                        let mut k = 0usize;
+                        let sp = sc.as_ptr();
+                        let dp = dc.as_mut_ptr();
+                        while k + 16 <= sc.len() {
+                            let v = unsafe { vld1q_u8(sp.add(k)) };
+                            let gt = vcgtq_u8(v, t_v);
+                            let out = vandq_u8(gt, m_v);
+                            unsafe { vst1q_u8(dp.add(k), out) };
+                            k += 16;
+                        }
+                        k
+                    }
+                    i = unsafe { thresh_bin_neon(sc, dc, thr_val, mv) };
                 }
                 for (&v, out) in sc[i..].iter().zip(dc[i..].iter_mut()) {
                     *out = match eff_mode {

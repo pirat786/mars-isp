@@ -22,7 +22,14 @@ fn median_blur_typed<T: Copy + Ord + Into<u16> + Send + Sync>(
 ) {
     let row_elems = w * ch;
     let row = |y: usize| &src[y * row_elems..][..row_elems];
-    parallel_rows_mut(dst, row_elems, h, w * h, 16_384, |y0, d_chunk| {
+    let min_pixels = if ksize == 3 && size_of::<T>() == 1 && ch == 1 {
+        262_144
+    } else if ksize == 3 {
+        65_536
+    } else {
+        16_384
+    };
+    parallel_rows_mut(dst, row_elems, h, w * h, min_pixels, |y0, d_chunk| {
         for (dy, d_row) in d_chunk.chunks_exact_mut(row_elems).enumerate() {
             let y = y0 + dy;
             if ksize == 3 {

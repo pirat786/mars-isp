@@ -47,15 +47,20 @@ fn unlab([l, a, b]: [f64; 3]) -> [f64; 3] {
     [x * WHITE[0], y, z * WHITE[2]]
 }
 
+const INV_255: f64 = 1.0 / 255.0;
+const INV_0877: f64 = 1.0 / 0.877;
+const INV_0492: f64 = 1.0 / 0.492;
+const INV_0587: f64 = 1.0 / 0.587;
+
 fn yuv([r, g, b]: [f64; 3]) -> [f64; 3] {
     let y = crate::rgb_to_y_bt601(r as f32, g as f32, b as f32) as f64;
     [y, 0.492 * (b - y), 0.877 * (r - y)]
 }
 
 fn unyuv([y, u, v]: [f64; 3]) -> [f64; 3] {
-    let r = y + v / 0.877;
-    let b = y + u / 0.492;
-    let g = (y - 0.299 * r - 0.114 * b) / 0.587;
+    let r = y + v * INV_0877;
+    let b = y + u * INV_0492;
+    let g = (y - 0.299 * r - 0.114 * b) * INV_0587;
     [r, g, b].map(|v| v.clamp(0.0, 1.0))
 }
 
@@ -101,11 +106,300 @@ fn pixels<S: Channel, D: Channel>(
     if invalid.into_inner() { -2 } else { 0 }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn store4_f64_triples_f32(
+    dst: *mut f32,
+    c0: core::arch::x86_64::__m256d,
+    c1: core::arch::x86_64::__m256d,
+    c2: core::arch::x86_64::__m256d,
+) {
+    use core::arch::x86_64::*;
+    let p0: [f32; 4] = unsafe { core::mem::transmute(_mm256_cvtpd_ps(c0)) };
+    let p1: [f32; 4] = unsafe { core::mem::transmute(_mm256_cvtpd_ps(c1)) };
+    let p2: [f32; 4] = unsafe { core::mem::transmute(_mm256_cvtpd_ps(c2)) };
+    for k in 0..4 {
+        unsafe {
+            *dst.add(k * 3) = p0[k];
+            *dst.add(k * 3 + 1) = p1[k];
+            *dst.add(k * 3 + 2) = p2[k];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgb_u8_to_yuv_avx2(src: &[u8], dst: &mut [f32]) -> usize {
+    use core::arch::x86_64::*;
+    let inv = _mm256_set1_pd(INV_255);
+    let kr = _mm256_set1_pd(0.299);
+    let kg = _mm256_set1_pd(0.587);
+    let kb = _mm256_set1_pd(0.114);
+    let ku = _mm256_set1_pd(0.492);
+    let kv = _mm256_set1_pd(0.877);
+    let n = src.len() / 3;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let b_off = i * 3;
+        unsafe {
+            let r = _mm256_mul_pd(_mm256_set_pd(src[b_off + 9] as f64, src[b_off + 6] as f64, src[b_off + 3] as f64, src[b_off] as f64), inv);
+            let g = _mm256_mul_pd(_mm256_set_pd(src[b_off + 10] as f64, src[b_off + 7] as f64, src[b_off + 4] as f64, src[b_off + 1] as f64), inv);
+            let b = _mm256_mul_pd(_mm256_set_pd(src[b_off + 11] as f64, src[b_off + 8] as f64, src[b_off + 5] as f64, src[b_off + 2] as f64), inv);
+            let y = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(kr, r), _mm256_mul_pd(kg, g)), _mm256_mul_pd(kb, b));
+            let u = _mm256_mul_pd(ku, _mm256_sub_pd(b, y));
+            let v = _mm256_mul_pd(kv, _mm256_sub_pd(r, y));
+            store4_f64_triples_f32(dst.as_mut_ptr().add(b_off), y, u, v);
+        }
+        i += 4;
+    }
+    i * 3
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rgb_u8_to_yuv_neon(src: &[u8], dst: &mut [f32]) -> usize {
+    use core::arch::aarch64::*;
+    let inv = vdupq_n_f64(INV_255);
+    let kr = vdupq_n_f64(0.299);
+    let kg = vdupq_n_f64(0.587);
+    let kb = vdupq_n_f64(0.114);
+    let ku = vdupq_n_f64(0.492);
+    let kv = vdupq_n_f64(0.877);
+    let n = src.len() / 3;
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let o = i * 3;
+        let r = vmulq_f64(vcombine_f64(vdup_n_f64(src[o] as f64), vdup_n_f64(src[o + 3] as f64)), inv);
+        let g = vmulq_f64(vcombine_f64(vdup_n_f64(src[o + 1] as f64), vdup_n_f64(src[o + 4] as f64)), inv);
+        let b = vmulq_f64(vcombine_f64(vdup_n_f64(src[o + 2] as f64), vdup_n_f64(src[o + 5] as f64)), inv);
+        let y = vfmaq_f64(vfmaq_f64(vmulq_f64(kr, r), kg, g), kb, b);
+        let u = vmulq_f64(ku, vsubq_f64(b, y));
+        let v = vmulq_f64(kv, vsubq_f64(r, y));
+        let py = vcvt_f32_f64(y);
+        let pu = vcvt_f32_f64(u);
+        let pv = vcvt_f32_f64(v);
+        dst[o] = vget_lane_f32::<0>(py);
+        dst[o + 1] = vget_lane_f32::<0>(pu);
+        dst[o + 2] = vget_lane_f32::<0>(pv);
+        dst[o + 3] = vget_lane_f32::<1>(py);
+        dst[o + 4] = vget_lane_f32::<1>(pu);
+        dst[o + 5] = vget_lane_f32::<1>(pv);
+        i += 2;
+    }
+    i * 3
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgb_f32_to_yuv_avx2(src: &[f32], dst: &mut [f32]) -> (usize, bool) {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let kr = _mm256_set1_pd(0.299);
+    let kg = _mm256_set1_pd(0.587);
+    let kb = _mm256_set1_pd(0.114);
+    let ku = _mm256_set1_pd(0.492);
+    let kv = _mm256_set1_pd(0.877);
+    let abs_mask = _mm256_set1_pd(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF));
+    let inf = _mm256_set1_pd(f64::INFINITY);
+    let n = src.len() / 3;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let o = i * 3;
+        unsafe {
+            let r_raw = _mm256_set_pd(src[o + 9] as f64, src[o + 6] as f64, src[o + 3] as f64, src[o] as f64);
+            let g_raw = _mm256_set_pd(src[o + 10] as f64, src[o + 7] as f64, src[o + 4] as f64, src[o + 1] as f64);
+            let b_raw = _mm256_set_pd(src[o + 11] as f64, src[o + 8] as f64, src[o + 5] as f64, src[o + 2] as f64);
+            let ok_r = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(r_raw, abs_mask), inf);
+            let ok_g = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(g_raw, abs_mask), inf);
+            let ok_b = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(b_raw, abs_mask), inf);
+            if _mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(ok_r, ok_g), ok_b)) != 0xF {
+                return (o, true);
+            }
+            let r = _mm256_min_pd(one, _mm256_max_pd(zero, r_raw));
+            let g = _mm256_min_pd(one, _mm256_max_pd(zero, g_raw));
+            let b = _mm256_min_pd(one, _mm256_max_pd(zero, b_raw));
+            let y = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(kr, r), _mm256_mul_pd(kg, g)), _mm256_mul_pd(kb, b));
+            let u = _mm256_mul_pd(ku, _mm256_sub_pd(b, y));
+            let v = _mm256_mul_pd(kv, _mm256_sub_pd(r, y));
+            store4_f64_triples_f32(dst.as_mut_ptr().add(o), y, u, v);
+        }
+        i += 4;
+    }
+    (i * 3, false)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn yuv_f32_to_rgb_f32_avx2(src: &[f32], dst: &mut [f32]) -> (usize, bool) {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let inv_v = _mm256_set1_pd(INV_0877);
+    let inv_u = _mm256_set1_pd(INV_0492);
+    let inv_g = _mm256_set1_pd(INV_0587);
+    let kr = _mm256_set1_pd(0.299);
+    let kb = _mm256_set1_pd(0.114);
+    let abs_mask = _mm256_set1_pd(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF));
+    let inf = _mm256_set1_pd(f64::INFINITY);
+    let n = src.len() / 3;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let o = i * 3;
+        unsafe {
+            let y = _mm256_set_pd(src[o + 9] as f64, src[o + 6] as f64, src[o + 3] as f64, src[o] as f64);
+            let u = _mm256_set_pd(src[o + 10] as f64, src[o + 7] as f64, src[o + 4] as f64, src[o + 1] as f64);
+            let v = _mm256_set_pd(src[o + 11] as f64, src[o + 8] as f64, src[o + 5] as f64, src[o + 2] as f64);
+            let ok_y = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(y, abs_mask), inf);
+            let ok_u = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(u, abs_mask), inf);
+            let ok_v = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(v, abs_mask), inf);
+            if _mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(ok_y, ok_u), ok_v)) != 0xF {
+                return (o, true);
+            }
+            let r_raw = _mm256_add_pd(y, _mm256_mul_pd(v, inv_v));
+            let b_raw = _mm256_add_pd(y, _mm256_mul_pd(u, inv_u));
+            let g_raw = _mm256_mul_pd(_mm256_sub_pd(_mm256_sub_pd(y, _mm256_mul_pd(kr, r_raw)), _mm256_mul_pd(kb, b_raw)), inv_g);
+            let r = _mm256_min_pd(one, _mm256_max_pd(zero, r_raw));
+            let g = _mm256_min_pd(one, _mm256_max_pd(zero, g_raw));
+            let b = _mm256_min_pd(one, _mm256_max_pd(zero, b_raw));
+            store4_f64_triples_f32(dst.as_mut_ptr().add(o), r, g, b);
+        }
+        i += 4;
+    }
+    (i * 3, false)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn yuv_f32_to_rgb_f32_neon(src: &[f32], dst: &mut [f32]) -> (usize, bool) {
+    use core::arch::aarch64::*;
+    let zero = vdupq_n_f64(0.0);
+    let one = vdupq_n_f64(1.0);
+    let inv_v = vdupq_n_f64(INV_0877);
+    let inv_u = vdupq_n_f64(INV_0492);
+    let inv_g = vdupq_n_f64(INV_0587);
+    let kr = vdupq_n_f64(0.299);
+    let kb = vdupq_n_f64(0.114);
+    let n = src.len() / 3;
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let o = i * 3;
+        if !src[o..o + 6].iter().all(|x| x.is_finite()) {
+            return (o, true);
+        }
+        let y = vcombine_f64(vdup_n_f64(src[o] as f64), vdup_n_f64(src[o + 3] as f64));
+        let u = vcombine_f64(vdup_n_f64(src[o + 1] as f64), vdup_n_f64(src[o + 4] as f64));
+        let v = vcombine_f64(vdup_n_f64(src[o + 2] as f64), vdup_n_f64(src[o + 5] as f64));
+        let r_raw = vfmaq_f64(y, v, inv_v);
+        let b_raw = vfmaq_f64(y, u, inv_u);
+        let g_raw = vmulq_f64(vsubq_f64(vsubq_f64(y, vmulq_f64(kr, r_raw)), vmulq_f64(kb, b_raw)), inv_g);
+        let r = vminq_f64(one, vmaxq_f64(zero, r_raw));
+        let g = vminq_f64(one, vmaxq_f64(zero, g_raw));
+        let b = vminq_f64(one, vmaxq_f64(zero, b_raw));
+        let pr = vcvt_f32_f64(r);
+        let pg = vcvt_f32_f64(g);
+        let pb = vcvt_f32_f64(b);
+        dst[o] = vget_lane_f32::<0>(pr);
+        dst[o + 1] = vget_lane_f32::<0>(pg);
+        dst[o + 2] = vget_lane_f32::<0>(pb);
+        dst[o + 3] = vget_lane_f32::<1>(pr);
+        dst[o + 4] = vget_lane_f32::<1>(pg);
+        dst[o + 5] = vget_lane_f32::<1>(pb);
+        i += 2;
+    }
+    (i * 3, false)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgb_u8_to_xyz_avx2(src: &[u8], dst: &mut [f32], lut: &[f64]) -> usize {
+    use core::arch::x86_64::*;
+    let m00 = _mm256_set1_pd(XYZ[0][0]);
+    let m01 = _mm256_set1_pd(XYZ[0][1]);
+    let m02 = _mm256_set1_pd(XYZ[0][2]);
+    let m10 = _mm256_set1_pd(XYZ[1][0]);
+    let m11 = _mm256_set1_pd(XYZ[1][1]);
+    let m12 = _mm256_set1_pd(XYZ[1][2]);
+    let m20 = _mm256_set1_pd(XYZ[2][0]);
+    let m21 = _mm256_set1_pd(XYZ[2][1]);
+    let m22 = _mm256_set1_pd(XYZ[2][2]);
+    let n = src.len() / 3;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let o = i * 3;
+        unsafe {
+            let r = _mm256_set_pd(lut[src[o + 9] as usize], lut[src[o + 6] as usize], lut[src[o + 3] as usize], lut[src[o] as usize]);
+            let g = _mm256_set_pd(lut[src[o + 10] as usize], lut[src[o + 7] as usize], lut[src[o + 4] as usize], lut[src[o + 1] as usize]);
+            let b = _mm256_set_pd(lut[src[o + 11] as usize], lut[src[o + 8] as usize], lut[src[o + 5] as usize], lut[src[o + 2] as usize]);
+            let x = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(m00, r), _mm256_mul_pd(m01, g)), _mm256_mul_pd(m02, b));
+            let y = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(m10, r), _mm256_mul_pd(m11, g)), _mm256_mul_pd(m12, b));
+            let z = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(m20, r), _mm256_mul_pd(m21, g)), _mm256_mul_pd(m22, b));
+            store4_f64_triples_f32(dst.as_mut_ptr().add(o), x, y, z);
+        }
+        i += 4;
+    }
+    i * 3
+}
+
 fn forward<S: Channel>(s: &[S], d: &mut [f32], mode: u32) -> i32 {
     if mode == 2 {
+        if size_of::<S>() == 1 {
+            let s_u8 = unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len()) };
+            let n = s_u8.len() / 3;
+            parallel_zip_rows(s_u8, d, array_chunk() * 3, array_chunk() * 3, n.div_ceil(array_chunk()), n, 131_072, |_, a, b| {
+                let start = crate::simd_dispatch!(
+                    avx2 => unsafe { rgb_u8_to_yuv_avx2(a, b) },
+                    neon => unsafe { rgb_u8_to_yuv_neon(a, b) },
+                    fallback => 0,
+                );
+                for (&p, q) in a[start..].as_chunks::<3>().0.iter().zip(b[start..].as_chunks_mut::<3>().0) {
+                    *q = yuv(p.map(|v| (v as f64) * INV_255)).map(|v| v as f32);
+                }
+            });
+            return 0;
+        }
+        if size_of::<S>() == 4 {
+            let s_f32 = unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<f32>(), s.len()) };
+            let n = s_f32.len() / 3;
+            let invalid = AtomicBool::new(false);
+            parallel_zip_rows(s_f32, d, array_chunk() * 3, array_chunk() * 3, n.div_ceil(array_chunk()), n, 131_072, |_, a, b| {
+                let (start, bad) = crate::simd_dispatch!(
+                    avx2 => unsafe { rgb_f32_to_yuv_avx2(a, b) },
+                    fallback => (0, false),
+                );
+                if bad {
+                    invalid.store(true, Ordering::Relaxed);
+                    return;
+                }
+                for (&p, q) in a[start..].as_chunks::<3>().0.iter().zip(b[start..].as_chunks_mut::<3>().0) {
+                    let v = p.map(f64::from);
+                    if !v.iter().all(|x| x.is_finite()) {
+                        invalid.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    *q = yuv(v.map(|x| x.clamp(0.0, 1.0))).map(|x| x as f32);
+                }
+            });
+            return if invalid.into_inner() { -2 } else { 0 };
+        }
         return pixels(s, d, |p| yuv(p.map(|v| (v / S::MAXIMUM).clamp(0.0, 1.0))));
     }
     let lut = if size_of::<S>() < 4 { decode_table(size_of::<S>()) } else { &[] };
+    if mode == 0 && size_of::<S>() == 1 {
+        let s_u8 = unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len()) };
+        let n = s_u8.len() / 3;
+        parallel_zip_rows(s_u8, d, array_chunk() * 3, array_chunk() * 3, n.div_ceil(array_chunk()), n, 131_072, |_, a, b| {
+            let start = crate::simd_dispatch!(
+                avx2 => unsafe { rgb_u8_to_xyz_avx2(a, b, lut) },
+                fallback => 0,
+            );
+            for (&p, q) in a[start..].as_chunks::<3>().0.iter().zip(b[start..].as_chunks_mut::<3>().0) {
+                let rgb = p.map(|v| lut[v as usize]);
+                *q = transform(&XYZ, rgb).map(|v| v as f32);
+            }
+        });
+        return 0;
+    }
     pixels(s, d, |p| {
         let rgb = p.map(|v| {
             if size_of::<S>() < 4 { lut[v as usize] } else { linear(v.clamp(0.0, 1.0)) }
@@ -116,7 +410,34 @@ fn forward<S: Channel>(s: &[S], d: &mut [f32], mode: u32) -> i32 {
 }
 
 fn inverse<D: Channel>(s: &[f32], d: &mut [D], mode: u32) -> i32 {
-    if mode == 3 { return pixels(s, d, unyuv); }
+    if mode == 3 {
+        if size_of::<D>() == 4 {
+            let d_f32 = unsafe { core::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<f32>(), d.len()) };
+            let n = s.len() / 3;
+            let invalid = AtomicBool::new(false);
+            parallel_zip_rows(s, d_f32, array_chunk() * 3, array_chunk() * 3, n.div_ceil(array_chunk()), n, 131_072, |_, a, b| {
+                let (start, bad) = crate::simd_dispatch!(
+                    avx2 => unsafe { yuv_f32_to_rgb_f32_avx2(a, b) },
+                    neon => unsafe { yuv_f32_to_rgb_f32_neon(a, b) },
+                    fallback => (0, false),
+                );
+                if bad {
+                    invalid.store(true, Ordering::Relaxed);
+                    return;
+                }
+                for (&p, q) in a[start..].as_chunks::<3>().0.iter().zip(b[start..].as_chunks_mut::<3>().0) {
+                    let v = p.map(f64::from);
+                    if !v.iter().all(|x| x.is_finite()) {
+                        invalid.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    *q = unyuv(v).map(|x| x as f32);
+                }
+            });
+            return if invalid.into_inner() { -2 } else { 0 };
+        }
+        return pixels(s, d, unyuv);
+    }
     pixels(s, d, |p| transform(&RGB, if mode == 5 { unlab(p) } else { p }).map(encode))
 }
 

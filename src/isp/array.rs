@@ -59,7 +59,14 @@ unsafe fn binary_op<T: Copy + Send + Sync>(
         return -1;
     };
     let rows = len.div_ceil(array_chunk());
-    parallel_zip_rows(sa, d, array_chunk(), array_chunk(), rows, len, 131_072, |r0, ca, cd| {
+    let min_pixels = if weights.is_none() && size_of::<T>() == 1 {
+        524_288
+    } else if weights.is_none() && size_of::<T>() == 2 {
+        262_144
+    } else {
+        131_072
+    };
+    parallel_zip_rows(sa, d, array_chunk(), array_chunk(), rows, len, min_pixels, |r0, ca, cd| {
         let cb = &sb[r0 * array_chunk()..r0 * array_chunk() + ca.len()];
         let first = match weights {
             Some(_weights) if size_of::<T>() <= 2 => crate::simd_dispatch!(
@@ -201,6 +208,140 @@ pub(super) fn map_integer<S, D, const N: usize>(
     });
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn clamp_u8_avx2(src: &[u8], dst: &mut [u8], lo: u8, hi: u8) -> usize {
+    use core::arch::x86_64::*;
+    let vlo = _mm256_set1_epi8(lo as i8);
+    let vhi = _mm256_set1_epi8(hi as i8);
+    let mut i = 0;
+    while i + 32 <= dst.len() {
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let c = _mm256_min_epu8(_mm256_max_epu8(v, vlo), vhi);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), c);
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn clamp_u8_neon(src: &[u8], dst: &mut [u8], lo: u8, hi: u8) -> usize {
+    use core::arch::aarch64::*;
+    let vlo = vdupq_n_u8(lo);
+    let vhi = vdupq_n_u8(hi);
+    let mut i = 0;
+    while i + 16 <= dst.len() {
+        unsafe {
+            let v = vld1q_u8(src.as_ptr().add(i));
+            let c = vminq_u8(vmaxq_u8(v, vlo), vhi);
+            vst1q_u8(dst.as_mut_ptr().add(i), c);
+        }
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn clamp_u16_avx2(src: &[u16], dst: &mut [u16], lo: u16, hi: u16) -> usize {
+    use core::arch::x86_64::*;
+    let vlo = _mm256_set1_epi16(lo as i16);
+    let vhi = _mm256_set1_epi16(hi as i16);
+    let mut i = 0;
+    while i + 16 <= dst.len() {
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let c = _mm256_min_epu16(_mm256_max_epu16(v, vlo), vhi);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), c);
+        }
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn clamp_u16_neon(src: &[u16], dst: &mut [u16], lo: u16, hi: u16) -> usize {
+    use core::arch::aarch64::*;
+    let vlo = vdupq_n_u16(lo);
+    let vhi = vdupq_n_u16(hi);
+    let mut i = 0;
+    while i + 8 <= dst.len() {
+        unsafe {
+            let v = vld1q_u16(src.as_ptr().add(i));
+            let c = vminq_u16(vmaxq_u16(v, vlo), vhi);
+            vst1q_u16(dst.as_mut_ptr().add(i), c);
+        }
+        i += 8;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn clamp_f32_avx2(src: &[f32], dst: &mut [f32], lo: f32, hi: f32) -> usize {
+    use core::arch::x86_64::*;
+    let vlo = _mm256_set1_ps(lo);
+    let vhi = _mm256_set1_ps(hi);
+    let mut i = 0;
+    while i + 8 <= dst.len() {
+        unsafe {
+            let v = _mm256_loadu_ps(src.as_ptr().add(i));
+            let c = _mm256_min_ps(vhi, _mm256_max_ps(vlo, v));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), c);
+        }
+        i += 8;
+    }
+    i
+}
+
+fn clamp_u8_fast(src: &[u8], dst: &mut [u8], lo: u8, hi: u8) {
+    let chunk = array_chunk().max(65_536);
+    let rows = src.len().div_ceil(chunk);
+    parallel_zip_rows(src, dst, chunk, chunk, rows, src.len(), 262_144, |_, sc, dc| {
+        let i = crate::simd_dispatch!(
+            avx2 => unsafe { clamp_u8_avx2(sc, dc, lo, hi) },
+            neon => unsafe { clamp_u8_neon(sc, dc, lo, hi) },
+            fallback => 0,
+        );
+        for (&v, out) in sc[i..].iter().zip(&mut dc[i..]) {
+            *out = v.clamp(lo, hi);
+        }
+    });
+}
+
+fn clamp_u16_fast(src: &[u16], dst: &mut [u16], lo: u16, hi: u16) {
+    let chunk = array_chunk().max(32_768);
+    let rows = src.len().div_ceil(chunk);
+    parallel_zip_rows(src, dst, chunk, chunk, rows, src.len(), 131_072, |_, sc, dc| {
+        let i = crate::simd_dispatch!(
+            avx2 => unsafe { clamp_u16_avx2(sc, dc, lo, hi) },
+            neon => unsafe { clamp_u16_neon(sc, dc, lo, hi) },
+            fallback => 0,
+        );
+        for (&v, out) in sc[i..].iter().zip(&mut dc[i..]) {
+            *out = v.clamp(lo, hi);
+        }
+    });
+}
+
+fn clamp_f32_fast(src: &[f32], dst: &mut [f32], lo: f32, hi: f32) {
+    let chunk = array_chunk().max(32_768);
+    let rows = src.len().div_ceil(chunk);
+    parallel_zip_rows(src, dst, chunk, chunk, rows, src.len(), 131_072, |_, sc, dc| {
+        let i = crate::simd_dispatch!(
+            avx2 => unsafe { clamp_f32_avx2(sc, dc, lo, hi) },
+            fallback => 0,
+        );
+        for (&v, out) in sc[i..].iter().zip(&mut dc[i..]) {
+            *out = v.clamp(lo, hi);
+        }
+    });
+}
+
 /// Fused `(src * gain + bias).clamp(lo, hi)` with optional dtype conversion (`1`=`u8`, `2`=`u16`, `4`=`f32`).
 ///
 /// # Safety
@@ -220,11 +361,16 @@ pub unsafe extern "C" fn mars_isp_scale_clamp_v1(
     if len == 0 || lo.is_nan() || hi.is_nan() || lo > hi {
         return -1;
     }
+    let pure_clamp = gain == 1.0 && bias == 0.0;
     unsafe {
         match (src_bytes, dst_bytes) {
             (1, 1) => {
                 let (Some(s), Some(d)) = (ffi_slice(src, len), ffi_slice_mut(dst, len)) else { return -1; };
-                map_integer::<_, _, 256>(s, d, |x| u8::from_f32_clamped(x as f32 * gain + bias, lo, hi));
+                if pure_clamp && lo.fract() == 0.0 && hi.fract() == 0.0 && lo >= 0.0 && hi <= 255.0 {
+                    clamp_u8_fast(s, d, lo as u8, hi as u8);
+                } else {
+                    map_integer::<_, _, 256>(s, d, |x| u8::from_f32_clamped(x as f32 * gain + bias, lo, hi));
+                }
             }
             (1, 2) => {
                 let (Some(s), Some(d)) = (ffi_slice(src, len), ffi_slice_mut(dst.cast::<u16>(), len)) else { return -1; };
@@ -240,7 +386,11 @@ pub unsafe extern "C" fn mars_isp_scale_clamp_v1(
             }
             (2, 2) => {
                 let (Some(s), Some(d)) = (ffi_slice(src.cast::<u16>(), len), ffi_slice_mut(dst.cast::<u16>(), len)) else { return -1; };
-                map_integer::<_, _, 65536>(s, d, |x| u16::from_f32_clamped(x as f32 * gain + bias, lo, hi));
+                if pure_clamp && lo.fract() == 0.0 && hi.fract() == 0.0 && lo >= 0.0 && hi <= 65535.0 {
+                    clamp_u16_fast(s, d, lo as u16, hi as u16);
+                } else {
+                    map_integer::<_, _, 65536>(s, d, |x| u16::from_f32_clamped(x as f32 * gain + bias, lo, hi));
+                }
             }
             (2, 4) => {
                 let (Some(s), Some(d)) = (ffi_slice(src.cast::<u16>(), len), ffi_slice_mut(dst.cast::<f32>(), len)) else { return -1; };
@@ -256,7 +406,11 @@ pub unsafe extern "C" fn mars_isp_scale_clamp_v1(
             }
             (4, 4) => {
                 let (Some(s), Some(d)) = (ffi_slice(src.cast::<f32>(), len), ffi_slice_mut(dst.cast::<f32>(), len)) else { return -1; };
-                scale_clamp_typed(s, d, gain, bias, lo, hi);
+                if pure_clamp {
+                    clamp_f32_fast(s, d, lo, hi);
+                } else {
+                    scale_clamp_typed(s, d, gain, bias, lo, hi);
+                }
             }
             _ => return -1,
         }
@@ -572,8 +726,9 @@ pub unsafe extern "C" fn mars_isp_minmax_v1(
 
 pub(crate) fn histogram<T: Copy + Into<usize> + Sync>(src: &[T], bins: &mut [u32]) {
     let len = src.len();
+    let min_pixels = if size_of::<T>() == 1 { 524_288 } else { 131_072 };
     // Bound the cost of zeroing and merging the larger 16-bit tables.
-    let threads = parallel_threads(len.div_ceil(array_chunk()), len, 131_072)
+    let threads = parallel_threads(len.div_ceil(array_chunk()), len, min_pixels)
         .min((len / (4 * bins.len())).max(1));
     let count = |samples: &[T], hist: &mut [u32]| {
         // Independent counters break the dependency chain on flat images.

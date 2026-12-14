@@ -1,5 +1,5 @@
 //! Packed arrays are split into outer blocks, axis elements and inner lanes.
-use crate::{ffi_slice, ffi_slice_mut, parallel_rows_mut, parallel_zip_rows};
+use crate::{ffi_slice, ffi_slice_mut, parallel_for, parallel_rows_mut, parallel_threads, parallel_zip_rows};
 use crate::pool::array_chunk;
 
 const PARALLEL: usize = 131_072;
@@ -41,6 +41,36 @@ unsafe fn axis<T: Sample>(
     let s = unsafe { ffi_slice(src.cast::<T>(), len) }?;
     if op == 1 {
         let d = unsafe { ffi_slice_mut(dst.cast::<T::Sum>(), len) }?;
+        if outer == 1 && inner >= 64 && len >= PARALLEL {
+            const STRIP: usize = 256;
+            let n_strips = inner.div_ceil(STRIP);
+            let threads = parallel_threads(n_strips, len, PARALLEL);
+            if threads > 1 {
+                #[derive(Clone, Copy)]
+                struct SendMut<U>(*mut U);
+                unsafe impl<U> Send for SendMut<U> {}
+                unsafe impl<U> Sync for SendMut<U> {}
+                let d_ptr = SendMut(d.as_mut_ptr());
+                parallel_for(n_strips, threads, |strip_idx| {
+                    let c0 = strip_idx * STRIP;
+                    let c1 = (c0 + STRIP).min(inner);
+                    let dp = d_ptr;
+                    for c in c0..c1 {
+                        unsafe { *dp.0.add(c) = T::Sum::from(s[c]); }
+                    }
+                    for row in 1..n {
+                        let base = row * inner;
+                        let prev = base - inner;
+                        for c in c0..c1 {
+                            unsafe {
+                                *dp.0.add(base + c) = *dp.0.add(prev + c) + T::Sum::from(s[base + c]);
+                            }
+                        }
+                    }
+                });
+                return Some(());
+            }
+        }
         parallel_zip_rows(s, d, block, block, outer, len, PARALLEL, |_, a, b| {
             for (input, output) in a.chunks_exact(block).zip(b.chunks_exact_mut(block)) {
                 for i in 0..inner { output[i] = T::Sum::from(input[i]); }
@@ -52,6 +82,37 @@ unsafe fn axis<T: Sample>(
     } else {
         let out_block = if op == 0 { block - inner } else { block };
         let d = unsafe { ffi_slice_mut(dst.cast::<T>(), outer * out_block) }?;
+        if outer == 1 && len >= PARALLEL {
+            let chunk = array_chunk().max(65_536);
+            if op == 0 {
+                parallel_rows_mut(d, chunk, out_block.div_ceil(chunk), out_block, PARALLEL, |r0, sub| {
+                    let start = r0 * chunk;
+                    for (i, dst) in sub.iter_mut().enumerate() {
+                        *dst = s[start + i + inner].diff(s[start + i]);
+                    }
+                });
+            } else {
+                let cut = (n - shift) * inner;
+                let split = block - cut;
+                parallel_rows_mut(d, chunk, block.div_ceil(chunk), block, PARALLEL, |r0, sub| {
+                    let start = r0 * chunk;
+                    let end = start + sub.len();
+                    if start < split {
+                        let left_end = end.min(split);
+                        let left_len = left_end - start;
+                        sub[..left_len].copy_from_slice(&s[cut + start..cut + left_end]);
+                        if end > split {
+                            let right_len = end - split;
+                            sub[left_len..].copy_from_slice(&s[..right_len]);
+                        }
+                    } else {
+                        let r_start = start - split;
+                        sub.copy_from_slice(&s[r_start..r_start + sub.len()]);
+                    }
+                });
+            }
+            return Some(());
+        }
         parallel_zip_rows(s, d, block, out_block, outer, len, PARALLEL, |_, a, b| {
             for (input, output) in a.chunks_exact(block).zip(b.chunks_exact_mut(out_block)) {
                 if op == 0 {
@@ -228,6 +289,22 @@ pub unsafe extern "C" fn mars_isp_join_v1(
     for (&ptr, &size) in ptrs.iter().zip(sizes) {
         let Some(s) = (unsafe { ffi_slice(ptr, rows * size) }) else { return -1 };
         inputs.push(s);
+    }
+    if rows == 1 {
+        let chunk = array_chunk().max(65_536);
+        let mut offset = 0usize;
+        for (s, &size) in inputs.iter().zip(sizes) {
+            let dst_slice = &mut d[offset..offset + size];
+            if size >= PARALLEL {
+                parallel_zip_rows(s, dst_slice, chunk, chunk, size.div_ceil(chunk), size, PARALLEL, |_, a, b| {
+                    b.copy_from_slice(a);
+                });
+            } else {
+                dst_slice.copy_from_slice(s);
+            }
+            offset += size;
+        }
+        return 0;
     }
     parallel_rows_mut(d, stride, rows, len, PARALLEL, |start, sub| {
         for (i, row) in sub.chunks_exact_mut(stride).enumerate() {

@@ -104,8 +104,35 @@ fn unpack_row(format: u32, row: &[u8], dst: &mut [u16]) {
                 }
             }
         }
-        112 => unpack_lsb::<12>(row, dst),
-        114 => unpack_lsb::<14>(row, dst),
+        112 => {
+            let (chunks, rem_in) = row.as_chunks::<3>();
+            let pairs = chunks.len().min(dst.len() / 2);
+            for (p, d) in chunks[..pairs].iter().zip(dst[..pairs * 2].as_chunks_mut::<2>().0) {
+                d[0] = u16::from(p[0]) | (u16::from(p[1] & 0x0F) << 8);
+                d[1] = (u16::from(p[1]) >> 4) | (u16::from(p[2]) << 4);
+            }
+            if pairs * 2 < dst.len() {
+                let consumed = pairs * 3;
+                let tail_in = if consumed < row.len() { &row[consumed..] } else { rem_in };
+                unpack_lsb::<12>(tail_in, &mut dst[pairs * 2..]);
+            }
+        }
+        114 => {
+            let (chunks, rem_in) = row.as_chunks::<7>();
+            let quads = chunks.len().min(dst.len() / 4);
+            for (p, d) in chunks[..quads].iter().zip(dst[..quads * 4].as_chunks_mut::<4>().0) {
+                let w = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], 0]);
+                d[0] = (w & 0x3FFF) as u16;
+                d[1] = ((w >> 14) & 0x3FFF) as u16;
+                d[2] = ((w >> 28) & 0x3FFF) as u16;
+                d[3] = ((w >> 42) & 0x3FFF) as u16;
+            }
+            if quads * 4 < dst.len() {
+                let consumed = quads * 7;
+                let tail_in = if consumed < row.len() { &row[consumed..] } else { rem_in };
+                unpack_lsb::<14>(tail_in, &mut dst[quads * 4..]);
+            }
+        }
         _ => unreachable!(),
     }
 }
@@ -167,6 +194,27 @@ fn packed_raw_checks_bounds_before_writing() {
         assert_eq!(mars_isp_unpack_raw_v1(src.as_ptr(), 8, p, 4, 2, 2, 5, 12), 0);
     }
     assert_eq!(dst, [0x123, 0xabc, 0, 4095]);
+}
+
+#[cfg(test)]
+#[test]
+fn block_raw12le_raw14le_match_bitstream() {
+    let bytes: Vec<u8> = (0u8..=255).cycle().take(64).collect();
+    for width in [1usize, 2, 3, 4, 5, 7, 16, 17] {
+        let mut expected12 = vec![0u16; width];
+        let mut actual12 = vec![0u16; width];
+        let row_bytes12 = (width * 12).div_ceil(8);
+        unpack_lsb::<12>(&bytes[..row_bytes12], &mut expected12);
+        unpack_row(112, &bytes[..row_bytes12], &mut actual12);
+        assert_eq!(actual12, expected12, "raw12le width={width}");
+
+        let mut expected14 = vec![0u16; width];
+        let mut actual14 = vec![0u16; width];
+        let row_bytes14 = (width * 14).div_ceil(8);
+        unpack_lsb::<14>(&bytes[..row_bytes14], &mut expected14);
+        unpack_row(114, &bytes[..row_bytes14], &mut actual14);
+        assert_eq!(actual14, expected14, "raw14le width={width}");
+    }
 }
 
 fn bayer_cells_rows<T: Sample>(
